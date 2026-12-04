@@ -78,7 +78,7 @@ final class ConnectionFactory
     /**
      * Build the shared connection layer from the given endpoints and options.
      *
-     * @param string[] $pdEndpoints  PD cluster addresses
+     * @param mixed[] $pdEndpoints  PD cluster addresses
      * @param array<string, mixed> $options  Client options (see OPT_ constants
      *                                       on RawKvClient / TxnKvClient).
      *                                       Transport options: 'tls',
