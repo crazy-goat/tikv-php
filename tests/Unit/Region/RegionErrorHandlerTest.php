@@ -2,27 +2,43 @@
 
 declare(strict_types=1);
 
-namespace CrazyGoat\TiKV\Tests\Unit\RawKv;
+namespace CrazyGoat\TiKV\Tests\Unit\Region;
 
 use CrazyGoat\Proto\Errorpb\EpochNotMatch;
 use CrazyGoat\Proto\Errorpb\Error;
 use CrazyGoat\Proto\Errorpb\NotLeader;
 use CrazyGoat\Proto\Kvrpcpb\BatchGetResponse;
+use CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse;
+use CrazyGoat\Proto\Kvrpcpb\CheckSecondaryLocksResponse;
+use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
+use CrazyGoat\Proto\Kvrpcpb\CommitResponse;
 use CrazyGoat\Proto\Kvrpcpb\Deadlock;
+use CrazyGoat\Proto\Kvrpcpb\GetResponse;
 use CrazyGoat\Proto\Kvrpcpb\KeyError;
 use CrazyGoat\Proto\Kvrpcpb\KvPair;
 use CrazyGoat\Proto\Kvrpcpb\LockInfo;
+use CrazyGoat\Proto\Kvrpcpb\PessimisticLockResponse;
+use CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse;
+use CrazyGoat\Proto\Kvrpcpb\PrewriteResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchDeleteResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchGetResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchPutResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchScanResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawCASResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawChecksumResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawDeleteRangeResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawDeleteResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawGetResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawPutResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
+use CrazyGoat\Proto\Kvrpcpb\ResolveLockResponse;
 use CrazyGoat\Proto\Kvrpcpb\ScanResponse;
+use CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatResponse;
 use CrazyGoat\Proto\Kvrpcpb\WriteConflict;
 use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
@@ -79,9 +95,8 @@ class RegionErrorHandlerTest extends TestCase
             $this->fail('Expected RegionException');
         } catch (RegionException $e) {
             $this->assertNotNull($e->notLeader);
-            $this->assertNotNull($e->notLeader->getLeader());
-            $this->assertSame(3, (int) $e->notLeader->getLeader()->getStoreId());
-            $this->assertSame(42, (int) $e->notLeader->getRegionId());
+            $this->assertSame(3, $e->notLeader->leaderStoreId);
+            $this->assertSame(42, $e->notLeader->regionId);
         }
     }
 
@@ -102,7 +117,7 @@ class RegionErrorHandlerTest extends TestCase
             $this->fail('Expected RegionException');
         } catch (RegionException $e) {
             $this->assertNotNull($e->notLeader);
-            $this->assertNull($e->notLeader->getLeader());
+            $this->assertNull($e->notLeader->leaderStoreId);
         }
     }
 
@@ -138,7 +153,8 @@ class RegionErrorHandlerTest extends TestCase
     // regionInvalidated() metric itself. At executor-owned call sites
     // (default) NotLeader oneofs are left cached for
     // RetryExecutor::handleNotLeader() — its drops alone; every other
-    // region error invalidates here as 'region_error'. Un-owned sites pass
+    // routing region error invalidates here as 'region_error:<kind>' and an
+    // unclassified one as 'region_error' (issue #245). Un-owned sites pass
     // notLeaderOwnedByRetryExecutor: false so a NotLeader error still
     // self-invalidates ('not_leader') instead of stranding a stale entry.
     // ========================================================================
@@ -191,7 +207,7 @@ class RegionErrorHandlerTest extends TestCase
         }
     }
 
-    public function testRegionErrorInvalidatesWithPlainRegionErrorReasonOtherwise(): void
+    public function testRegionErrorInvalidatesWithKindTaggedReasonOtherwise(): void
     {
         $error = new Error();
         $error->setMessage('epoch not match');
@@ -203,7 +219,7 @@ class RegionErrorHandlerTest extends TestCase
         $cache = $this->createMock(RegionCacheInterface::class);
         $cache->expects($this->once())
             ->method('invalidate')
-            ->with(7, 'region_error');
+            ->with(7, 'region_error:epoch_not_match');
 
         try {
             RegionErrorHandler::check($response, $cache, 7);
@@ -230,7 +246,7 @@ class RegionErrorHandlerTest extends TestCase
         $cache = $this->createMock(RegionCacheInterface::class);
         $cache->expects($this->once())
             ->method('invalidate')
-            ->with(42, 'region_error')
+            ->with(42, 'region_error:epoch_not_match')
             ->willReturnCallback(static function () use (&$invalidatedBeforeThrow): void {
                 $invalidatedBeforeThrow = true;
             });
@@ -257,6 +273,24 @@ class RegionErrorHandlerTest extends TestCase
         $this->expectExceptionMessage('epoch not match');
 
         RegionErrorHandler::check($response, null, 42);
+    }
+
+    public function testNotLeaderWithoutCacheDoesNotThrowFromInvalidation(): void
+    {
+        $notLeader = new NotLeader();
+        $notLeader->setRegionId(42);
+
+        $error = new Error();
+        $error->setMessage('not leader');
+        $error->setNotLeader($notLeader);
+
+        $response = new RawGetResponse();
+        $response->setRegionError($error);
+
+        $this->expectException(RegionException::class);
+        $this->expectExceptionMessage('not leader');
+
+        RegionErrorHandler::check($response, null, 42, notLeaderOwnedByRetryExecutor: false);
     }
 
     // ========================================================================
@@ -341,7 +375,7 @@ class RegionErrorHandlerTest extends TestCase
         try {
             RegionErrorHandler::check($response);
             $this->fail('Expected RegionException for per-pair KeyError');
-        } catch (RegionException $e) {
+        } catch (KeyErrorException $e) {
             self::assertStringContainsString('BatchGet', $e->getMessage());
             self::assertStringContainsString($expectedFragment, $e->getMessage());
             // Raw key bytes must never reach the exception message; only the
@@ -458,7 +492,7 @@ class RegionErrorHandlerTest extends TestCase
         try {
             RegionErrorHandler::check($response);
             $this->fail('Expected RegionException for per-pair KeyError');
-        } catch (RegionException $e) {
+        } catch (KeyErrorException $e) {
             $message = $e->getMessage();
             $this->assertStringNotContainsString($rawKey, $message);
             $this->assertStringContainsString(KeyRedactor::redact($rawKey), $message);
@@ -483,7 +517,7 @@ class RegionErrorHandlerTest extends TestCase
         $response = new RawBatchGetResponse();
         $response->setPairs([$okPair, $errPair]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
         $this->expectExceptionMessage('retryable: too old');
 
         RegionErrorHandler::check($response);
@@ -496,6 +530,15 @@ class RegionErrorHandlerTest extends TestCase
         $pair = new KvPair();
         $pair->setKey($key);
         $pair->setError($keyError);
+
+        return $pair;
+    }
+
+    private function kvPair(string $key, string $value): KvPair
+    {
+        $pair = new KvPair();
+        $pair->setKey($key);
+        $pair->setValue($value);
 
         return $pair;
     }
@@ -534,7 +577,7 @@ class RegionErrorHandlerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$this->errorPair('scan-key')]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
         $this->expectExceptionMessage('per-pair error');
 
         RegionErrorHandler::check($response);
@@ -545,7 +588,7 @@ class RegionErrorHandlerTest extends TestCase
         $response = new RawBatchScanResponse();
         $response->setKvs([$this->errorPair('scan-key')]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
 
         RegionErrorHandler::check($response);
     }
@@ -555,7 +598,7 @@ class RegionErrorHandlerTest extends TestCase
         $response = new ScanResponse();
         $response->setPairs([$this->errorPair('txn-key')]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
         $this->expectExceptionMessage('per-pair error');
 
         RegionErrorHandler::check($response);
@@ -566,7 +609,7 @@ class RegionErrorHandlerTest extends TestCase
         $response = new BatchGetResponse();
         $response->setPairs([$this->errorPair('txn-key')]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
 
         RegionErrorHandler::check($response);
     }
@@ -594,5 +637,220 @@ class RegionErrorHandlerTest extends TestCase
         $this->expectException(RegionException::class);
 
         RegionErrorHandler::check($response, keyErrorsHandledByCaller: true);
+    }
+
+    // ========================================================================
+    // Issue #303 (PERF-16): one traversal for the batch-get pair check and
+    // value collection, and no reflection on the response path.
+    // ========================================================================
+
+    public function testCheckAndCollectBatchGetReturnsKeyValueMap(): void
+    {
+        $response = new RawBatchGetResponse();
+        $response->setPairs([$this->kvPair('k1', 'v1'), $this->kvPair('k2', 'v2')]);
+
+        self::assertSame(
+            ['k1' => 'v1', 'k2' => 'v2'],
+            RegionErrorHandler::checkAndCollectBatchGet($response),
+        );
+    }
+
+    public function testCheckAndCollectBatchGetThrowsOnPerPairError(): void
+    {
+        $response = new RawBatchGetResponse();
+        $response->setPairs([$this->kvPair('ok', 'v'), $this->errorPair('bad')]);
+
+        $this->expectException(KeyErrorException::class);
+        $this->expectExceptionMessage('BatchGet failed');
+
+        RegionErrorHandler::checkAndCollectBatchGet($response);
+    }
+
+    public function testCheckAndCollectBatchGetChecksTheRegionErrorBeforeThePairs(): void
+    {
+        $error = new Error();
+        $error->setMessage('epoch not match');
+        $error->setEpochNotMatch(new EpochNotMatch());
+
+        $response = new RawBatchGetResponse();
+        $response->setRegionError($error);
+        $response->setPairs([$this->errorPair('bad')]);
+
+        $this->expectException(RegionException::class);
+        $this->expectExceptionMessage('epoch not match');
+
+        RegionErrorHandler::checkAndCollectBatchGet($response);
+    }
+
+    public function testCheckCanDeferThePairCheckToTheCollector(): void
+    {
+        $response = new RawBatchGetResponse();
+        $response->setPairs([$this->errorPair('bad')]);
+
+        // Deferred: the caller's collection loop owns the per-pair check.
+        RegionErrorHandler::check($response, checkPairErrors: false);
+
+        $this->expectException(KeyErrorException::class);
+        RegionErrorHandler::collectBatchGetPairs($response);
+    }
+
+    public function testCollectBatchGetPairsReturnsTheValues(): void
+    {
+        $response = new RawBatchGetResponse();
+        $response->setPairs([$this->kvPair('k1', 'v1')]);
+
+        self::assertSame(['k1' => 'v1'], RegionErrorHandler::collectBatchGetPairs($response));
+    }
+
+    public function testRegionErrorHandlerSourceHasNoMethodExistsLookup(): void
+    {
+        $file = (new \ReflectionClass(RegionErrorHandler::class))->getFileName();
+        self::assertIsString($file);
+        $source = file_get_contents($file);
+        self::assertIsString($source);
+
+        self::assertStringNotContainsString(
+            'method_exists(',
+            $source,
+            'Issue #303: the response path must use instanceof, not reflection.',
+        );
+    }
+
+    // ========================================================================
+    // Issue #303: the closed set is enumerated, so dropping a response type
+    // from either match fails the suite instead of silently treating that
+    // type's region/top-level error as clean.
+    // ========================================================================
+
+    /**
+     * The 24 response types the region-error match in
+     * RegionErrorHandler::check() covers, in the same order as the match.
+     *
+     * The list is typed as `class-string` and the setter is invoked through
+     * reflection on purpose: the generated protobuf classes share no
+     * interface, and the point of the test is the list, not a static type.
+     *
+     * @return iterable<string, array{object}>
+     */
+    public static function regionErrorResponseProvider(): iterable
+    {
+        $error = new Error();
+        $error->setMessage('region boom');
+
+        /** @var list<class-string> $types */
+        $types = [
+            RawGetResponse::class,
+            RawPutResponse::class,
+            RawDeleteResponse::class,
+            RawGetKeyTTLResponse::class,
+            RawCASResponse::class,
+            RawDeleteRangeResponse::class,
+            RawChecksumResponse::class,
+            RawScanResponse::class,
+            RawBatchGetResponse::class,
+            RawBatchPutResponse::class,
+            RawBatchDeleteResponse::class,
+            RawBatchScanResponse::class,
+            GetResponse::class,
+            BatchGetResponse::class,
+            ScanResponse::class,
+            CommitResponse::class,
+            BatchRollbackResponse::class,
+            CheckTxnStatusResponse::class,
+            CheckSecondaryLocksResponse::class,
+            ResolveLockResponse::class,
+            TxnHeartBeatResponse::class,
+            PrewriteResponse::class,
+            PessimisticLockResponse::class,
+            PessimisticRollbackResponse::class,
+        ];
+
+        foreach ($types as $type) {
+            yield $type => [self::responseWith($type, 'setRegionError', $error)];
+        }
+    }
+
+    /**
+     * The 18 response types that expose a singular getError(): nine carry a
+     * string error and nine a KeyError.
+     *
+     * @return iterable<string, array{object}>
+     */
+    public static function topLevelErrorResponseProvider(): iterable
+    {
+        /** @var list<class-string> $stringTypes */
+        $stringTypes = [
+            RawGetResponse::class,
+            RawPutResponse::class,
+            RawDeleteResponse::class,
+            RawGetKeyTTLResponse::class,
+            RawCASResponse::class,
+            RawDeleteRangeResponse::class,
+            RawChecksumResponse::class,
+            RawBatchPutResponse::class,
+            RawBatchDeleteResponse::class,
+        ];
+
+        foreach ($stringTypes as $type) {
+            yield $type . ' (string)' => [self::responseWith($type, 'setError', 'top-level boom')];
+        }
+
+        $keyError = new KeyError();
+        $keyError->setRetryable('too old');
+
+        /** @var list<class-string> $keyErrorTypes */
+        $keyErrorTypes = [
+            GetResponse::class,
+            BatchGetResponse::class,
+            ScanResponse::class,
+            CommitResponse::class,
+            BatchRollbackResponse::class,
+            CheckTxnStatusResponse::class,
+            CheckSecondaryLocksResponse::class,
+            ResolveLockResponse::class,
+            TxnHeartBeatResponse::class,
+        ];
+
+        foreach ($keyErrorTypes as $type) {
+            yield $type . ' (KeyError)' => [self::responseWith($type, 'setError', $keyError)];
+        }
+    }
+
+    /**
+     * @param class-string $type
+     */
+    private static function responseWith(string $type, string $setter, Error|string|KeyError $value): object
+    {
+        $response = new $type();
+        (new \ReflectionMethod($type, $setter))->invoke($response, $value);
+
+        return $response;
+    }
+
+    #[DataProvider('regionErrorResponseProvider')]
+    public function testEveryRegionErrorResponseTypeThrows(object $response): void
+    {
+        $this->expectException(RegionException::class);
+        $this->expectExceptionMessage('region boom');
+
+        RegionErrorHandler::check($response);
+    }
+
+    #[DataProvider('topLevelErrorResponseProvider')]
+    public function testEveryTopLevelErrorResponseTypeThrows(object $response): void
+    {
+        $this->expectException(RegionException::class);
+
+        RegionErrorHandler::check($response);
+    }
+
+    public function testRegionErrorClosedSetHas24Types(): void
+    {
+        self::assertCount(24, iterator_to_array(self::regionErrorResponseProvider()));
+    }
+
+    public function testTopLevelErrorClosedSetHas18Types(): void
+    {
+        self::assertCount(18, iterator_to_array(self::topLevelErrorResponseProvider()));
     }
 }

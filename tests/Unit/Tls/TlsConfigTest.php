@@ -93,65 +93,103 @@ class TlsConfigTest extends TestCase
 
     public function testConstructionWithClientCertOnlyThrows(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Both clientCert and clientKey must be provided together');
-
-        new TlsConfig(clientCert: 'cert-only');
+        try {
+            new TlsConfig(clientCert: 'cert-only');
+            $this->fail('Expected InvalidArgumentException was not thrown');
+        } catch (InvalidArgumentException $e) {
+            $this->assertSame(
+                'TlsConfig requires $clientCert and $clientKey together; '
+                . 'got $clientCert=true, $clientKey=false',
+                $e->getMessage(),
+            );
+        }
     }
 
     public function testConstructionWithClientKeyOnlyThrows(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Both clientCert and clientKey must be provided together');
-
-        new TlsConfig(clientKey: 'key-only');
+        try {
+            new TlsConfig(clientKey: 'key-only');
+            $this->fail('Expected InvalidArgumentException was not thrown');
+        } catch (InvalidArgumentException $e) {
+            $this->assertSame(
+                'TlsConfig requires $clientCert and $clientKey together; '
+                . 'got $clientCert=false, $clientKey=true',
+                $e->getMessage(),
+            );
+        }
     }
 
     public function testConstructionWithClientCertAndKeyWithoutCaThrows(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Partial TLS configuration');
+        try {
+            new TlsConfig(clientCert: self::CERT_PEM, clientKey: self::KEY_PEM);
+            $this->fail('Expected InvalidArgumentException was not thrown');
+        } catch (InvalidArgumentException $e) {
+            $this->assertSame(
+                'Partial TLS configuration: $clientCert and $clientKey are set but '
+                . '$caCert is not. A CA certificate is required to verify the server '
+                . 'certificate. Provide one with caCertFile (or caCertPem), or remove '
+                . 'the client certificate and key ($clientCert and $clientKey) if you '
+                . 'intend to use an insecure connection.',
+                $e->getMessage(),
+            );
+        }
+    }
 
-        new TlsConfig(clientCert: self::CERT_PEM, clientKey: self::KEY_PEM);
+    /**
+     * Issue #688: the messages must not name a bare deprecated option key.
+     *
+     * `caCert`, `clientCert` and `clientKey` are both the TlsConfig property
+     * names and the deprecated `options['tls']` keys, so a message that names
+     * one bare leaves the reader guessing which it means. The properties carry
+     * a `$`, and the only option key a message names is a supported one.
+     */
+    public function testMessagesDoNotNameBareDeprecatedOptionKeys(): void
+    {
+        $messages = [];
+
+        try {
+            new TlsConfig(clientCert: self::CERT_PEM);
+            $this->fail('Expected InvalidArgumentException was not thrown');
+        } catch (InvalidArgumentException $e) {
+            $messages[] = $e->getMessage();
+        }
+
+        try {
+            new TlsConfig(clientCert: self::CERT_PEM, clientKey: self::KEY_PEM);
+            $this->fail('Expected InvalidArgumentException was not thrown');
+        } catch (InvalidArgumentException $e) {
+            $messages[] = $e->getMessage();
+        }
+
+        $this->assertCount(2, $messages);
+
+        foreach ($messages as $message) {
+            $this->assertDoesNotMatchRegularExpression('/(?<![$\w])(caCert|clientCert|clientKey)\b/', $message);
+        }
+
+        $this->assertStringContainsString('caCertFile', implode("\n", $messages));
     }
 
     // ========================================================================
-    // close() key-zeroing
+    // SEC-12: no in-memory scrubbing
     // ========================================================================
 
-    public function testCloseZeroesClientKey(): void
+    /**
+     * PHP strings are immutable and copy-on-write, so a "zero the key"
+     * method only rebinds the property to a new string: the original buffer
+     * and the copy already handed to gRPC stay in memory. Such a method also
+     * breaks reconnection when a caller uses it as documented, because the
+     * transport rebuilds the credentials from this object after eviction
+     * (issue #315, SEC-12). Do not reintroduce one.
+     */
+    public function testThereIsNoCloseMethodThatClaimsToScrubCredentials(): void
     {
-        $config = new TlsConfig(caCert: self::CA_PEM, clientCert: self::CERT_PEM, clientKey: self::KEY_PEM);
-
-        $config->close();
-
-        $this->assertNotNull($config->clientKey);
-        $this->assertSame(strlen(self::KEY_PEM), strlen($config->clientKey));
-        $this->assertSame(str_repeat("\0", strlen(self::KEY_PEM)), $config->clientKey);
-    }
-
-    public function testCloseWithNullClientKeyDoesNotCrash(): void
-    {
-        $config = new TlsConfig(caCert: self::CA_PEM);
-
-        // Should not throw
-        $config->close();
-
-        $this->assertNull($config->clientKey);
-    }
-
-    public function testCloseDoesNotAffectCaCertOrClientCert(): void
-    {
-        $config = new TlsConfig(
-            caCert: self::CA_PEM,
-            clientCert: self::CERT_PEM,
-            clientKey: "-----BEGIN PRIVATE KEY-----\nsensitive-key\n-----END PRIVATE KEY-----",
+        $this->assertFalse(
+            (new \ReflectionClass(TlsConfig::class))->hasMethod('close'),
+            'TlsConfig must not expose a credential-scrubbing close(): PHP cannot zero a string, '
+            . 'and zeroing clientKey would break channel re-creation after eviction',
         );
-
-        $config->close();
-
-        $this->assertSame(self::CA_PEM, $config->caCert);
-        $this->assertSame(self::CERT_PEM, $config->clientCert);
     }
 
     // ========================================================================
@@ -161,7 +199,7 @@ class TlsConfigTest extends TestCase
     public function testNonPemCaCertThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('caCert does not contain PEM data');
+        $this->expectExceptionMessage('$caCert does not contain PEM data');
 
         new TlsConfig(caCert: '/path/to/ca.crt');
     }
@@ -169,7 +207,7 @@ class TlsConfigTest extends TestCase
     public function testNonPemClientCertThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('clientCert does not contain PEM data');
+        $this->expectExceptionMessage('$clientCert does not contain PEM data');
 
         new TlsConfig(caCert: self::SHORT_CA_PEM, clientCert: 'not-pem', clientKey: self::SHORT_KEY_PEM);
     }
@@ -177,7 +215,7 @@ class TlsConfigTest extends TestCase
     public function testNonPemClientKeyThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('clientKey does not contain PEM data');
+        $this->expectExceptionMessage('$clientKey does not contain PEM data');
 
         new TlsConfig(caCert: self::SHORT_CA_PEM, clientCert: self::SHORT_CERT_PEM, clientKey: 'not-pem');
     }

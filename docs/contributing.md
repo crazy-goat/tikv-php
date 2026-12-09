@@ -21,6 +21,8 @@ Before you start developing, ensure you have:
 - **PHP >= 8.2** with extensions:
   - `grpc` - gRPC extension (1.57 or newer)
   - `protobuf` - Protocol Buffers extension
+  - `pcov` (optional) - coverage driver for `composer test:coverage`
+    (see [Coverage Lane](development.md#coverage-lane))
 - **Composer** - PHP dependency manager
 - **Docker & Docker Compose** - For running TiKV cluster locally
 - **Git** - Version control
@@ -67,8 +69,9 @@ Before you start developing, ensure you have:
 Read these files to understand the codebase:
 
 - `README.md` - Project overview and usage
-- `docs/architecture.md` - System architecture (if exists)
-- `docs/superpowers/plans/README.md` - Implementation roadmap
+- `docs/architecture.md` - System architecture
+- `docs/workflow.md` - Issue-to-merge development process
+- [GitHub Issues](https://github.com/crazy-goat/tikv-php/issues) - Roadmap and implementation plans
 - `composer.json` - Dependencies and scripts
 
 ### 2. Set Up Your Development Environment
@@ -112,13 +115,25 @@ make test-e2e       # E2E tests (requires TiKV)
 composer test:e2e   # the same end-to-end run, through composer
 ```
 
-Expected output includes a non-zero Unit and E2E test count (the exact count
-changes as E2E coverage is added):
+Both runs should end without failures or errors. The exact test count changes
+with every commit, so do not read it as a health signal — check that the
+summary reports no failures and no errors:
 
 ```
 OK (... tests, ... assertions)  # Unit tests
-OK (... tests, ... assertions) # E2E tests
+OK (... tests, ... assertions)  # E2E tests
 ```
+
+PHPUnit may also end with `OK, but some tests were skipped!` or
+`OK, but there were issues!` when it skipped tests or raised warnings and
+deprecations. That is not a failure. The `Unit` suite excludes the
+gRPC-dependent files and runs clean without `ext-grpc`; the `Integration` suite
+skips its gRPC tests when the extension is missing, and the `Grpc` suite
+(`composer test:grpc`) is the strict one: it runs those tests and treats a skip
+as a failure. A skipped transport test is never silent: `phpunit.xml` enables
+the skipped-test and warning details, and the gRPC gate emits one warning per
+skipped class, so the run summary names the test class, its reason and
+`pecl install grpc` (issue #284).
 
 ### 4. Explore the Codebase
 
@@ -154,8 +169,15 @@ composer run cs-fix
 # Run static analysis
 composer run phpstan
 
-# Run all linting
+# Run every check: PHPCS, Rector (dry run), PHPStan, shellcheck and hadolint
 composer run lint
+
+# Apply the automatic fixes (Rector and phpcbf) first, then run every check
+composer run lint:fix
+
+# Rector only: check, or rewrite the files in place
+composer run rector
+composer run rector:fix
 ```
 
 ### 6. Create a Branch
@@ -186,7 +208,7 @@ Branch naming conventions:
 
 1. **Write tests first** (TDD approach):
    ```bash
-   # Add test to tests/Unit/ or tests/E2E/
+   # Add test to tests/Unit/, tests/Integration/ or tests/E2E/
    # Run just your new test
    vendor/bin/phpunit --filter YourTestName
    ```
@@ -245,8 +267,7 @@ immediate retry, reducing server load.
 ### Before Committing Checklist
 
 - [ ] Tests pass (`make test`)
-- [ ] Code style passes (`composer run cs`)
-- [ ] Static analysis passes (`composer run phpstan`)
+- [ ] All checks pass (`composer run lint`; `composer run lint:fix` fixes what it can)
 - [ ] Documentation updated (if needed)
 - [ ] Examples work (if applicable)
 - [ ] Commit message follows convention
@@ -259,34 +280,95 @@ immediate retry, reducing server load.
 src/
 ├── Client/
 │   ├── Batch/           # Parallel batch execution
+│   │   └── BatchCommands/   # BatchCommands transport
 │   ├── Cache/           # Region and store caching
-│   ├── Connection/      # PD client
+│   ├── Codec/           # MVCC key/value codecs for API V1 and V2
+│   ├── Connection/      # PD client, connection factory, keyspace resolution
 │   ├── Exception/       # Custom exceptions
-│   ├── Grpc/            # gRPC wrapper
-│   ├── RawKv/           # RawKV client and DTOs
-│   ├── Retry/           # Retry logic
-│   └── Tls/             # TLS configuration
-└── Proto/               # Generated protobuf classes
+│   ├── Grpc/            # gRPC wrappers for RawKV and API V2
+│   ├── Observability/   # Metrics and tracing
+│   ├── RawKv/           # RawKV client, scanner and SST ingest
+│   │   └── Dto/         # RawKV result and option DTOs
+│   ├── Region/          # Region routing, grouping and cache warming
+│   │   └── Dto/         # Region and store DTOs
+│   ├── Retry/           # Retry budgets, classification and backoff
+│   ├── Tls/             # TLS configuration
+│   ├── TxnKv/           # TxnKV client, transactions and lock resolver
+│   │   └── Exception/   # Transactional exceptions
+│   └── Util/            # Key ordering and redaction helpers
+└── Proto/               # Generated protobuf and gRPC classes
+    ├── Backup/
     ├── Coprocessor/
     ├── Deadlock/
+    ├── Disaggregated/
+    ├── DiskUsage/
+    ├── Encryptionpb/
+    ├── Eraftpb/
     ├── Errorpb/
-    ├── Kvrpcpb/         # RawKV protocol
+    ├── GPBMetadata/
+    ├── ImportSstpb/     # SST ingest protocol
+    ├── Keyspacepb/
+    ├── Kvrpcpb/         # RawKV and TxnKV protocol
     ├── Metapb/          # Metadata
+    ├── Mpp/
     ├── Pdpb/            # PD protocol
-    └── Tikvpb/          # TiKV services
+    ├── RaftServerpb/
+    ├── ReplicationModepb/
+    ├── ResourceManager/
+    ├── Tikvpb/          # TiKV services
+    └── Tracepb/
 ```
+
+`src/Proto/` is generated by `make proto-generate`; do not edit it by hand.
 
 ### Tests (`tests/`)
 
 ```
 tests/
 ├── Unit/                # Unit tests (no TiKV needed)
-│   ├── RawKv/
-│   ├── Connection/
-│   └── ...
-└── E2E/                 # End-to-end tests (needs TiKV)
-    └── RawKvE2ETest.php
+│   ├── Batch/           # Batch execution and BatchCommands
+│   ├── Bin/             # Guards for the scripts in bin/
+│   ├── Cache/           # Region and store caches
+│   ├── Ci/              # CI runners and PHPUnit configuration guards
+│   ├── Codec/           # MVCC codecs
+│   ├── Connection/      # PD client, connection factory, keyspaces
+│   ├── Docs/            # Documentation guards
+│   ├── Exception/       # Exception behaviour
+│   ├── Grpc/            # gRPC-dependent tests (the Grpc suite)
+│   ├── Observability/   # Metrics and tracing
+│   ├── Phpstan/         # Fixtures for the custom PHPStan rules
+│   ├── RawKv/           # RawKV client and operations
+│   │   └── Dto/         # RawKV DTO tests
+│   ├── Region/          # Region routing and cache warming
+│   ├── Retry/           # Retry and backoff
+│   ├── Security/        # Redaction guards
+│   ├── Support/         # Shared test doubles and helpers
+│   ├── Tls/             # TLS configuration
+│   ├── TxnKv/           # Transactions and lock resolution
+│   └── Util/            # Key ordering and redaction
+├── Integration/         # Integration tests (no TiKV needed)
+│   └── LoggingIntegrationTest.php
+├── E2E/                 # End-to-end tests (need a TiKV cluster)
+│   ├── ApiV2E2ETest.php
+│   ├── BatchCommandsConnectionE2ETest.php
+│   ├── ClusterProbe.php
+│   ├── FastCommitModesE2ETest.php
+│   ├── GcSafePointE2ETest.php
+│   ├── PdFailoverE2ETest.php
+│   ├── RawKvE2ETest.php
+│   ├── ReplicaReadE2ETest.php
+│   ├── ResourceControlRawKvE2ETest.php
+│   ├── ResourceControlTxnKvE2ETest.php
+│   ├── ResourceGroupAdmin.php
+│   └── TxnKvE2ETest.php
+└── phpstan/
+    └── bootstrap.php    # Bootstrap for the custom PHPStan rules
 ```
+
+The suites are selected in `phpunit.xml`: `Unit` (no TiKV, no `ext-grpc`),
+`Grpc` (needs `ext-grpc`), `Integration` (no cluster; its gRPC tests skip
+without `ext-grpc`), and `E2E-RawKV`, `E2E-TxnKV` and `E2E-ApiV2` (each needs
+its own cluster mode).
 
 ### Documentation (`docs/`)
 
@@ -298,11 +380,13 @@ docs/
 ├── operations.md        # Operations reference
 ├── advanced.md          # Advanced patterns
 ├── architecture.md      # System architecture
+├── error-handling.md    # Exception hierarchy and retry safety
 ├── troubleshooting.md   # Common issues
+├── development.md       # Implementation guide
+├── workflow.md          # Issue-to-merge process
+├── release-workflow.md  # Release process
 ├── contributing.md      # This file
-└── superpowers/         # Implementation plans
-    ├── plans/
-    └── specs/
+└── helpers/             # FAQ and recorded decisions
 ```
 
 ## Testing
@@ -318,10 +402,7 @@ make test-unit
 # Run specific test
 vendor/bin/phpunit --filter RawKvClientTest
 
-# Run with coverage
-vendor/bin/phpunit --coverage-html coverage/
-
-# Run the suites CI measures, then check the coverage floor
+# Run the suites CI measures under a coverage driver, then check the floor
 composer test:coverage
 ```
 
@@ -356,7 +437,12 @@ class MyFeatureTest extends TestCase
 
 E2E tests use Docker and switch between two cluster modes. The
 `make test-e2e` runner manages that lifecycle (and removes its temporary
-volumes on exit), so a separate `make up` is not required for the full run:
+volumes on exit), so a separate `make up` is not required for the full run.
+It waits until all four service containers are running and PD reports all
+three TiKV stores `Up` — a healthy PD alone is not enough, because the test
+container reaches the stores by their Compose service names. On a failed run
+it prints `compose ps` and the container logs before tearing the cluster
+down, so the `down -v` does not erase the evidence:
 
 ```bash
 # Run RawKV E2E, then switch to V1 and run TxnKV E2E
@@ -368,7 +454,7 @@ composer test:e2e
 # Or manually run the RawKV suite inside the Compose network
 # (start the default V1TTL cluster first)
 make up
-docker-compose run --rm php-client \
+docker compose run --rm --no-deps php-client \
   vendor/bin/phpunit --testsuite E2E-RawKV --no-coverage
 
 # TxnKV uses the V1 cluster override and is run by make test-e2e
@@ -400,6 +486,20 @@ and resolves only inside the compose network; on the host use the published PD p
 ```bash
 PD_ENDPOINTS=localhost:${PD_PORT:-2379} composer test:e2e:raw
 ```
+
+Before PHPUnit starts, each per-mode script checks that the cluster is in the
+storage mode its suite needs (`bin/cluster-mode.php`). A cluster in the wrong
+mode stops the run with `Wrong cluster mode` and exit code 2 instead of failing
+later with a TTL or API-version error from inside the client. The check is
+best-effort: when it cannot determine the mode — for example on a host that
+cannot reach the stores PD advertises by their compose service names — it
+warns and lets the suite run.
+
+The published PD and TiKV ports are bound to `127.0.0.1`, not to every host interface,
+because the development cluster has no authentication or transport security. The
+`localhost` form above is therefore the only host-side address that works; reaching the
+cluster from another machine needs an SSH tunnel or a compose override that opts in
+deliberately (issue #318, SEC-15).
 
 The API V2 lane needs a second keyspace that already exists in the cluster (the
 suite proves that the same user key stays isolated per keyspace). Create it once
@@ -544,7 +644,9 @@ Document all public methods:
  * Get the remaining TTL for a key.
  *
  * @param string $key The key to check
- * @return int|null Remaining TTL in seconds, or null if not found/no TTL
+ * @return int|null Remaining TTL in seconds, or null both when the key does
+ *         not exist and when it exists without an expiry; use
+ *         getKeyTTLResult() to tell the two apart
  */
 public function getKeyTTL(string $key): ?int;
 ```
@@ -561,6 +663,9 @@ public function getKeyTTL(string $key): ?int;
 
 ### Pull Request Process
 
+The full issue-to-merge process lives in [`workflow.md`](workflow.md); this
+section is the short version for contributors.
+
 1. **Push your branch**:
    ```bash
    git push origin feature/my-feature
@@ -569,23 +674,25 @@ public function getKeyTTL(string $key): ?int;
 2. **Create Pull Request** on GitHub:
    - Use clear title following commit convention
    - Fill in the PR template
-   - Link related issues
+   - Link related issues (`Closes #<N>`)
 
 3. **PR Checklist**:
    - [ ] Tests pass
    - [ ] Code style passes
    - [ ] Documentation updated
-   - [ ] CHANGELOG.md updated (if applicable)
+   - [ ] `CHANGELOG.md` updated under `## [Unreleased]` (never under a released
+         version heading) when the change is user-visible
    - [ ] Examples updated (if applicable)
 
 4. **Code Review**:
    - Address reviewer comments
    - Keep commits clean (squash if needed)
-   - Rebase on master if there are conflicts
+   - Merge or rebase `master` into your branch if there are conflicts
 
 5. **Merge**:
-   - Maintainers will merge when approved
-   - Use "Squash and merge" for clean history
+   - Maintainers merge once `ci-ok` is green and the branch is up to date with
+     `master`
+   - Squash merge only: `gh pr merge --squash --delete-branch`
 
 ### What to Include
 
@@ -613,7 +720,7 @@ public function getKeyTTL(string $key): ?int;
 - **Documentation**: Browse `docs/` directory
 - **Examples**: Check `examples/` directory
 - **Tests**: See `tests/` for usage patterns
-- **Plans**: See `docs/superpowers/plans/` for roadmap
+- **Roadmap**: See [GitHub Issues](https://github.com/crazy-goat/tikv-php/issues) for open work and implementation plans
 
 ### Communication
 
@@ -633,6 +740,13 @@ make up
 ```bash
 # Solution: Auto-fix code style
 composer run cs-fix
+```
+
+**Issue: Rector reports changes during `composer run lint`**
+```bash
+# Solution: Let Rector rewrite the files, then re-run the checks
+composer run rector:fix
+composer run lint
 ```
 
 **Issue: PHPStan errors**
@@ -655,6 +769,13 @@ version check.
 ### Debugging
 
 Enable verbose logging:
+
+> **Monolog is optional.** This snippet uses Monolog for illustration. It is a
+> **dev-only** dependency (`require-dev`), so `composer install` installs it but
+> `composer install --no-dev` does not and the snippet then fails with
+> `Class "Monolog\Logger" not found`. Install it with
+> `composer require monolog/monolog`, or pass any PSR-3 `LoggerInterface`
+> implementation instead — the client itself only depends on `psr/log`.
 
 ```php
 use Monolog\Logger;
@@ -706,10 +827,27 @@ make clean && make up
 make shell
 ```
 
+The `php-client` and `php-test` containers run as an unprivileged `app` user
+that owns the bind-mounted checkout. `make` and the E2E scripts detect the
+host owner with `id -u` / `id -g`; when you call `docker compose` directly,
+pass the same IDs and rebuild after changing them:
+
+```bash
+export HOST_UID=$(id -u) HOST_GID=$(id -g)
+docker compose build
+docker compose run --rm --no-deps php-client vendor/bin/phpunit --testsuite Unit
+```
+
+If you built the image before the non-root change, `vendor/` and
+`.phpunit.cache/` may still be owned by root; the first run as `app` then fails
+with `Permission denied`. Fix it once with
+`sudo chown -R "$(id -u):$(id -g)" vendor .phpunit.cache`, or remove both and
+let Composer and PHPUnit recreate them. `docs/helpers/faq.md` also covers the
+build-time GID/UID collision fallbacks.
+
 ## Recognition
 
 Contributors will be:
-- Listed in CONTRIBUTORS.md
 - Mentioned in release notes
 - Credited in relevant documentation
 

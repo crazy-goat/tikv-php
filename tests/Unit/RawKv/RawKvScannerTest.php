@@ -21,9 +21,9 @@ use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
-use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
 use CrazyGoat\TiKV\Client\TxnKv\TxnReader;
@@ -132,6 +132,9 @@ class RawKvScannerTest extends TestCase
         $this->regionCache->method('getByKey')->willReturnCallback(
             static fn(string $key): ?RegionInfo => self::findRegion($regions, $key),
         );
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => self::findRegionBelow($regions, $key),
+        );
     }
 
     /**
@@ -146,6 +149,50 @@ class RawKvScannerTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * The region a reverse scan reads next: the one holding the greatest key
+     * strictly less than $key (the same choice RegionCache::getRegionBelow()
+     * makes, including its gap guard).
+     *
+     * @param RegionInfo[] $regions
+     */
+    private static function findRegionBelow(array $regions, string $key): ?RegionInfo
+    {
+        $best = null;
+        foreach ($regions as $region) {
+            if (KeyOrder::gte($region->startKey, $key)) {
+                continue;
+            }
+            if ($region->endKey !== '' && KeyOrder::lte($region->endKey, $region->startKey)) {
+                continue;
+            }
+            if ($best === null || KeyOrder::gte($region->startKey, $best->startKey)) {
+                $best = $region;
+            }
+        }
+
+        if ($best === null) {
+            return null;
+        }
+        if ($best->endKey !== '' && KeyOrder::lt($best->endKey, $key)) {
+            return null;
+        }
+
+        return $best;
+    }
+
+    /**
+     * Pin that a rejected argument never reaches the wire: neither PD nor a
+     * store may be asked for anything (issue #310).
+     */
+    private function expectNoRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->pdClient->expects($this->never())->method('getStore');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
     }
 
     // ========================================================================
@@ -180,6 +227,42 @@ class RawKvScannerTest extends TestCase
         $this->assertSame('val1', $result[0]['value']);
         $this->assertSame('key2', $result[1]['key']);
         $this->assertSame('val2', $result[1]['value']);
+    }
+
+    public function testScanSingleKeyRangeSendsTheSuccessorBoundAndReturnsOneKey(): void
+    {
+        $region = $this->defaultRegion('a', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pair = new KvPair();
+        $pair->setKey('k');
+        $pair->setValue('v');
+        $response = new RawScanResponse();
+        $response->setKvs([$pair]);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($response): RawScanResponse {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $this->assertSame('k', $request->getStartKey());
+                    $this->assertSame("k\x00", $request->getEndKey());
+
+                    return $response;
+                },
+            );
+
+        $result = $this->scanner->scan('k', "k\x00", 100, false);
+
+        $this->assertSame([['key' => 'k', 'value' => 'v']], $result);
     }
 
     public function testScanMultipleRegionsMergesResultsInOrder(): void
@@ -655,6 +738,7 @@ class RawKvScannerTest extends TestCase
     #[DataProvider('negativeLimitProvider')]
     public function testNegativeScanLimitThrows(int $limit): void
     {
+        $this->expectNoRpc();
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Scan limit must be 0 or greater');
 
@@ -671,6 +755,7 @@ class RawKvScannerTest extends TestCase
 
     public function testReverseScanNegativeLimitThrows(): void
     {
+        $this->expectNoRpc();
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Scan limit must be 0 or greater');
 
@@ -679,6 +764,7 @@ class RawKvScannerTest extends TestCase
 
     public function testScanPrefixNegativeLimitThrows(): void
     {
+        $this->expectNoRpc();
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Scan limit must be 0 or greater');
 
@@ -786,6 +872,36 @@ class RawKvScannerTest extends TestCase
         $this->assertSame(RawKvScanner::MAX_SCAN_LIMIT, $capturedRequests[0]->getLimit());
     }
 
+    /**
+     * `limit: 0` means "the whole range" and pages internally since issue
+     * #191, but every page must still carry the MAX_SCAN_LIMIT row budget on
+     * the wire. A zero or negative wire limit is what makes a RawScan
+     * unbounded (issue #310).
+     */
+    public function testScanLimitZeroSendsMaxScanLimitAsThePerPageBudget(): void
+    {
+        $region = $this->defaultRegion('a', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        /** @var list<RawScanRequest> $requests */
+        $requests = [];
+        $this->grpc->method('call')->willReturnCallback(
+            function (string $address, string $service, string $method, Message $request) use (&$requests): Message {
+                /** @var RawScanRequest $request */
+                $requests[] = $request;
+
+                return new RawScanResponse();
+            },
+        );
+
+        $this->assertSame([], $this->scanner->scan('a', 'z', 0, false));
+        $this->assertCount(1, $requests);
+        $this->assertSame(RawKvScanner::MAX_SCAN_LIMIT, $requests[0]->getLimit());
+    }
+
     // ========================================================================
     // scanLimit validation – RawKvScanner and TxnReader agree (issue #332)
     //
@@ -831,7 +947,7 @@ class RawKvScannerTest extends TestCase
             $this->regionResolver,
             new NullLogger(),
         );
-        $classifier = static fn(): ?BackoffType => null;
+        $classifier = static fn(): RetryVerdict => RetryVerdict::pass();
 
         $txnReaderMessage = $this->captureNegativeLimitMessage(
             fn(): array => $txnReader->scan(
@@ -909,6 +1025,89 @@ class RawKvScannerTest extends TestCase
         $this->assertSame('key_a', $result[0]['key']);
         $this->assertSame('key_m', $result[1]['key']);
         $this->assertSame('key_z', $result[2]['key']);
+    }
+
+    public function testScanWithBothBoundsEmptyTreatsTheEmptyEndKeyAsInfinity(): void
+    {
+        $region = $this->defaultRegion('', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pair = new KvPair();
+        $pair->setKey('key_a');
+        $pair->setValue('val_a');
+        $response = new RawScanResponse();
+        $response->setKvs([$pair]);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($response): RawScanResponse {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $this->assertSame('', $request->getStartKey());
+                    $this->assertSame(
+                        'z',
+                        $request->getEndKey(),
+                        'an empty end key means +infinity, not an empty range',
+                    );
+
+                    return $response;
+                },
+            );
+
+        $result = $this->scanner->scan('', '', 100, false);
+
+        $this->assertSame([['key' => 'key_a', 'value' => 'val_a']], $result);
+    }
+
+    public function testReverseScanWithBothBoundsEmptyReturnsNoRowsWithoutRpc(): void
+    {
+        // [end, start) == ['', '') is empty. The clipper's empty-end sentinel
+        // also marks an unbounded region end, so without an explicit guard the
+        // first region would be scanned instead.
+        $this->expectNoRpc();
+
+        $this->assertSame([], $this->scanner->reverseScan('', '', 100, false));
+    }
+
+    public function testReverseScanWithAnEmptyStartKeyAndNonEmptyEndKeyThrowsBeforeRpc(): void
+    {
+        // Reverse scan has no +infinity upper-bound sentinel: an empty start
+        // key is the keyspace minimum, so '' sorts before every non-empty
+        // lower bound and the range is reversed. Reject it instead of issuing
+        // a RawScan whose empty start_key returns nothing (RAW-09, #194).
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('an empty start key is not a valid upper bound');
+
+        $this->scanner->reverseScan('', 'a', 100, false);
+    }
+
+    public function testReverseScanRejectsAnEmptyStartKeyAcrossTwoRegionsBeforeRpc(): void
+    {
+        // REG-23 (#254): the empty upper bound is rejected before the clipper
+        // or any region lookup, so the two-region layout below is configured
+        // only to make the acceptance scenario explicit — it is deliberately
+        // never consulted. Without this entry guard the range would reach the
+        // clipper, which yields no sub-range at all (every region is skipped),
+        // and the caller would silently get no rows.
+        $this->stubRegionLookup([
+            $this->defaultRegion('a', 'm', regionId: 1),
+            $this->defaultRegion('m', 'z', regionId: 2),
+        ]);
+
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('an empty start key is not a valid upper bound');
+
+        $this->scanner->reverseScan('', 'a', 100, false);
     }
 
     // ========================================================================
@@ -1271,6 +1470,9 @@ class RawKvScannerTest extends TestCase
         // The cache serves the stale region for the first resolution and the
         // retry executor's invalidation lookup, then misses so the retry
         // falls back to PD for the post-split region.
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $key === 'z' ? $preSplit : null,
+        );
         $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null);
         $this->regionCache->method('put');
         $this->regionCache->expects($this->atLeastOnce())->method('invalidate');
@@ -1374,6 +1576,9 @@ class RawKvScannerTest extends TestCase
             endKey: 'z',
         );
 
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $key === 'z' ? $preSplit : null,
+        );
         $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null);
         $this->regionCache->method('put');
         $this->regionCache->expects($this->atLeastOnce())->method('invalidate');
@@ -1473,6 +1678,9 @@ class RawKvScannerTest extends TestCase
         // The cache serves the stale region for the first resolution and the
         // retry executor's invalidation lookup, then misses so the retry
         // falls back to PD for the post-split region.
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $key === 'z' ? $preSplit : null,
+        );
         $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null);
         $this->regionCache->method('put');
         $this->regionCache->expects($this->atLeastOnce())->method('invalidate');
@@ -1578,6 +1786,9 @@ class RawKvScannerTest extends TestCase
             endKey: 'z',
         );
 
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $key === 'z' ? $preSplit : null,
+        );
         $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null);
         $this->regionCache->method('put');
         $this->regionCache->expects($this->atLeastOnce())->method('invalidate');

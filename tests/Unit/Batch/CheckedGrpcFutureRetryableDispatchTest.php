@@ -17,6 +17,8 @@ use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use Google\Protobuf\Internal\Message;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -169,7 +171,7 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->region());
         $this->regionCache->expects($this->once())
             ->method('invalidate')
-            ->with(1, 'retry_region_error');
+            ->with(1, 'retry_region_error:epoch_not_match');
 
         $future = CheckedGrpcFuture::fromRetryableDispatch($dispatch, $this->createRetryExecutor(), 'k1');
 
@@ -187,7 +189,7 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
     {
         $ok = new RawBatchGetResponse();
         $attempts = 0;
-        $dispatchError = new RegionException('dispatch', 'StaleCommand');
+        $dispatchError = new RegionException('dispatch', 'RegionNotFound', errorKind: ErrorKind::RegionNotFound);
 
         $dispatch = function () use (&$attempts, $ok, $dispatchError): CheckedGrpcFuture {
             $attempts++;
@@ -215,7 +217,11 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
     public function testNonRetryableErrorPropagatesWithoutRetry(): void
     {
         $attempts = 0;
-        $terminal = new RegionException('RegionError', 'RaftEntryTooLarge');
+        $terminal = new RegionException(
+            'RegionError',
+            'RaftEntryTooLarge',
+            errorKind: ErrorKind::RaftEntryTooLarge,
+        );
 
         $dispatch = function () use (&$attempts, $terminal): CheckedGrpcFuture {
             $attempts++;
@@ -271,8 +277,8 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         try {
             $future->waitForExecutor();
             self::fail('Expected the retry budget to be exhausted');
-        } catch (TiKvException $e) {
-            self::assertInstanceOf(RegionException::class, $e);
+        } catch (RetryBudgetExhaustedException $e) {
+            self::assertInstanceOf(RegionException::class, $e->getPrevious());
         }
 
         self::assertGreaterThanOrEqual(3, $attempts);
@@ -280,42 +286,37 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
     }
 
     /**
-     * Documents the intentional current contract behind the #183 wait-phase
-     * retry. `RegionErrorHandler::check()` raises a bare
-     * `RegionException('BatchRequest', $serverError)` for a top-level
-     * non-region `error` string on RawBatchPut/RawBatchDelete responses —
-     * with no `errorKind` — and `ErrorClassifier` falls back to
-     * `BackoffType::RegionMiss` for any kind-less RegionException. A
-     * permanent server string such as "ttl is not enabled …" is therefore
-     * retried for up to the backoff budget. This mirrors the pre-existing
-     * single-key paths (`RawKvCrud::getKeyTTL`, `RawKvAtomic::compareAndSwap`)
-     * and is deliberately NOT reclassified in #183; the test pins it so a
-     * future classification change is a conscious decision (see CHANGELOG).
+     * A bare `RegionException('BatchRequest', $serverError)` raised for a
+     * top-level non-region `error` string on RawBatchPut/RawBatchDelete
+     * responses carries no `errorKind` and is not an errorpb.Error, so
+     * `ErrorClassifier` treats it as fatal (issue #251, REG-20; the bounded
+     * retry for an unknown variant applies only to errorpb errors, issue
+     * #444). A permanent server string such as "ttl is not enabled …"
+     * therefore fails after a single attempt instead of being retried up to
+     * the budget.
      */
-    public function testBareBatchErrorStringRegionExceptionIsRetriedAsRegionMiss(): void
+    public function testBareBatchErrorStringRegionExceptionIsFatal(): void
     {
         $attempts = 0;
         $terminal = new RegionException('BatchRequest', 'ttl is not enabled, but get put request with ttl');
-        $ok = new RawBatchGetResponse();
 
-        $dispatch = function () use (&$attempts, $terminal, $ok): CheckedGrpcFuture {
+        $dispatch = function () use (&$attempts, $terminal): CheckedGrpcFuture {
             $attempts++;
-            if ($attempts === 1) {
-                return $this->throwingFuture($terminal);
-            }
-
-            return $this->successFuture($ok);
+            return $this->throwingFuture($terminal);
         };
 
         $this->regionCache->method('getByKey')->willReturn($this->region());
-        // RegionMiss classification runs the standard retry_region_error
-        // invalidation path once, before the second attempt succeeds.
-        $this->regionCache->expects($this->once())->method('invalidate');
 
         $future = CheckedGrpcFuture::fromRetryableDispatch($dispatch, $this->createRetryExecutor(), 'k1');
 
-        self::assertSame($ok, $future->waitForExecutor());
-        self::assertSame(2, $attempts, 'a bare BatchRequest RegionException is retried as RegionMiss');
+        try {
+            $future->waitForExecutor();
+            self::fail('Expected the fatal RegionException to propagate');
+        } catch (RegionException $e) {
+            self::assertSame($terminal->getMessage(), $e->getMessage());
+        }
+
+        self::assertSame(1, $attempts, 'an unmapped BatchRequest RegionException is fatal and not retried');
     }
 
     /**
@@ -343,7 +344,9 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         $dispatch = function () use (&$attempts): CheckedGrpcFuture {
             $attempts++;
             if ($attempts === 1) {
-                return $this->throwingFuture(new RegionException('RegionError', 'StaleCommand'));
+                return $this->throwingFuture(
+                    new RegionException('RegionError', 'RegionNotFound', errorKind: ErrorKind::RegionNotFound),
+                );
             }
 
             throw new \RuntimeException('redispatch boom');

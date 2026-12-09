@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\TxnKv;
 
+use CrazyGoat\Proto\Errorpb\EpochNotMatch;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
 use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\CommitRequest;
@@ -20,10 +21,16 @@ use CrazyGoat\Proto\Kvrpcpb\PessimisticLockRequest;
 use CrazyGoat\Proto\Kvrpcpb\PessimisticLockResponse;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteRequest;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteResponse;
+use CrazyGoat\Proto\Kvrpcpb\PrimaryMismatch;
+use CrazyGoat\Proto\Kvrpcpb\ResolveLockRequest;
 use CrazyGoat\Proto\Kvrpcpb\ResolveLockResponse;
 use CrazyGoat\Proto\Kvrpcpb\ScanRequest;
 use CrazyGoat\Proto\Kvrpcpb\ScanResponse;
+use CrazyGoat\Proto\Kvrpcpb\TxnLockNotFound;
+use CrazyGoat\Proto\Kvrpcpb\TxnNotFound;
+use CrazyGoat\Proto\Kvrpcpb\WriteConflict;
 use CrazyGoat\Proto\Metapb\Peer;
+use CrazyGoat\Proto\Metapb\Region;
 use CrazyGoat\Proto\Metapb\RegionEpoch;
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
@@ -35,7 +42,11 @@ use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\DeadlockException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\LockWaitTimeoutException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException;
@@ -45,12 +56,19 @@ use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
 use CrazyGoat\TiKV\Client\TxnKv\Transaction;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionStatus;
+use CrazyGoat\TiKV\Client\TxnKv\TwoPhaseCommitter;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\ShutdownState;
+use CrazyGoat\TiKV\Tests\Unit\Support\ContextRecordingLogger;
+use CrazyGoat\TiKV\Tests\Unit\Support\RecordingLogger;
+use CrazyGoat\TiKV\Tests\Unit\Support\RegionFixtures;
 use CrazyGoat\TiKV\Tests\Unit\Support\StubRegionCache;
+use CrazyGoat\TiKV\Tests\Unit\Support\ThrowingLogger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 
 class TransactionTest extends TestCase
 {
@@ -65,16 +83,7 @@ class TransactionTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->testRegion = new RegionInfo(
-            regionId: 1,
-            leaderPeerId: 1,
-            leaderStoreId: 1,
-            epochConfVer: 1,
-            epochVersion: 1,
-            startKey: '',
-            endKey: '',
-            peers: [],
-        );
+        $this->testRegion = RegionFixtures::region();
 
         $this->pdClient = $this->createMock(PdClientInterface::class);
         $this->grpc = $this->createMock(GrpcClientInterface::class);
@@ -92,6 +101,11 @@ class TransactionTest extends TestCase
         );
     }
 
+    protected function tearDown(): void
+    {
+        ShutdownState::resetForTests();
+    }
+
     /**
      * @param array{
      *     txnId?: string,
@@ -100,6 +114,11 @@ class TransactionTest extends TestCase
      *     priority?: int,
      *     maxBackoffMs?: int,
      *     eagerPessimisticLocks?: bool,
+     *     trackReadSet?: bool,
+     *     resourceControl?: ResourceControl,
+     *     logger?: LoggerInterface,
+     *     maxTxnBatchSize?: int,
+     *     maxTxnBatchCount?: int,
      * } $options
      */
     private function createTransaction(array $options = []): Transaction
@@ -115,9 +134,14 @@ class TransactionTest extends TestCase
             lockResolver: $this->lockResolver,
             regionResolver: $this->regionResolver,
             maxBackoffMs: $options['maxBackoffMs'] ?? 20000,
+            logger: $options['logger'] ?? new \Psr\Log\NullLogger(),
             // Existing tests cover the legacy commit-time pass; eager-lock
             // regressions opt in explicitly below.
             eagerPessimisticLocks: $options['eagerPessimisticLocks'] ?? false,
+            maxTxnBatchSize: $options['maxTxnBatchSize'] ?? TwoPhaseCommitter::DEFAULT_TXN_BATCH_SIZE,
+            maxTxnBatchCount: $options['maxTxnBatchCount'] ?? TwoPhaseCommitter::DEFAULT_TXN_BATCH_COUNT,
+            trackReadSet: $options['trackReadSet'] ?? false,
+            resourceControl: $options['resourceControl'] ?? new ResourceControl(),
         );
     }
 
@@ -499,6 +523,123 @@ class TransactionTest extends TestCase
         ];
     }
 
+    /**
+     * A scan reads every row at the transaction's snapshot, so one TSO covers
+     * the whole scan and every returned key is a read of that snapshot: a
+     * later `set()` of a scanned key must lock at the scan's timestamp instead
+     * of minting a fresh one, or TiKV cannot see a commit that happened
+     * between the scan and the write (issue #724, the scan-side counterpart
+     * of the #209 protection for `get()`/`batchGet()`).
+     *
+     * Dropping the per-row `readTsByKey` assignment in `Transaction::scan()`
+     * makes this test fail: each write then fetches its own TSO (1200, 1300)
+     * and the locks carry those instead of the scan's 1100.
+     */
+    public function testEagerPessimisticWriteAfterScanReusesTheScansTimestamp(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $tsoCalls = 0;
+        $this->pdClient->method('getTimestamp')->willReturnCallback(
+            static function () use (&$tsoCalls): int {
+                $tsoCalls++;
+
+                return 1000 + (100 * $tsoCalls);
+            },
+        );
+
+        $scanResponse = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']);
+        $lockRequests = [];
+        $forUpdateTsList = [];
+        $this->grpc->method('call')->willReturnCallback(
+            function (
+                string $addr,
+                string $service,
+                string $method,
+                mixed $request,
+            ) use (
+                &$lockRequests,
+                &$forUpdateTsList,
+                $scanResponse,
+            ): object {
+                if ($method === 'KvPessimisticLock' && $request instanceof PessimisticLockRequest) {
+                    $lockRequests[] = $request;
+                    $forUpdateTsList[] = $request->getForUpdateTs();
+                }
+
+                return match ($method) {
+                    'KvScan' => $scanResponse,
+                    'KvPessimisticLock' => new PessimisticLockResponse(),
+                    'KVPessimisticRollback' => new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse(),
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction([
+            'pessimistic' => true,
+            'eagerPessimisticLocks' => true,
+        ]);
+
+        $rows = $txn->scan('', '');
+        $this->assertSame([
+            ['key' => 'k1', 'value' => 'v1'],
+            ['key' => 'k2', 'value' => 'v2'],
+        ], $rows);
+        $this->assertSame(1, $tsoCalls, 'the scan is the only TSO fetch before the writes');
+
+        $txn->set('k1', 'v1-new');
+        $txn->set('k2', 'v2-new');
+
+        $this->assertCount(2, $lockRequests);
+        $this->assertSame(
+            [1100, 1100],
+            $forUpdateTsList,
+            'every scanned key must lock at the timestamp the scan read it',
+        );
+        $this->assertSame(1, $tsoCalls, 'the writes must reuse the scan timestamp');
+
+        $txn->rollback();
+    }
+
+    /**
+     * A scan is a read, so with `trackReadSet` its rows join the tracked read
+     * set like a `get()` call. A key the transaction hid with its own
+     * buffered write is not a snapshot read and stays out (issue #724).
+     */
+    public function testScanRecordsTheScannedKeysInTheTrackedReadSet(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $scanResponse = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2', 'k3' => 'stale']);
+        $this->grpc->method('call')->willReturnCallback(
+            static fn (string $addr, string $service, string $method): object => match ($method) {
+                'KvScan' => $scanResponse,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false, 'trackReadSet' => true]);
+        $txn->set('k3', 'buffered');
+
+        $rows = $txn->scan('', '');
+
+        $this->assertSame([
+            ['key' => 'k1', 'value' => 'v1'],
+            ['key' => 'k2', 'value' => 'v2'],
+            ['key' => 'k3', 'value' => 'buffered'],
+        ], $rows);
+        $this->assertSame(['k1' => 'v1', 'k2' => 'v2'], $txn->getReadSet());
+        $this->assertSame(2, $txn->getReadSetCount());
+        $this->assertSame(8, $txn->getReadSetSize()); // "k1"+"v1"+"k2"+"v2"
+    }
+
     public function testPessimisticDeleteAcquiresLockBeforeReturning(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
@@ -576,7 +717,7 @@ class TransactionTest extends TestCase
         $this->assertNotContains('KvCommit', $methods);
     }
 
-    public function testFailedEagerLockCleanupCanBeRetried(): void
+    public function testFailedEagerLockCleanupLeavesTransactionTerminal(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
         $this->regionCache->method('put');
@@ -617,18 +758,25 @@ class TransactionTest extends TestCase
             $txn->set('key', 'value');
             $this->fail('Expected TransactionConflictException was not thrown');
         } catch (TransactionConflictException) {
-            $this->assertSame(TransactionStatus::Active, $txn->getStatus());
+            // The cleanup rollback failed, but it still made the transaction
+            // terminal (issue #231): the remaining lock expires with its TTL.
+            $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
         }
 
         try {
             $txn->set('other', 'value');
             $this->fail('A failed eager statement must not be continuable');
         } catch (InvalidStateException $e) {
-            $this->assertStringContainsString('rollback', $e->getMessage());
+            $this->assertSame('Transaction is not active', $e->getMessage());
         }
 
-        $txn->rollback();
-        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        try {
+            $txn->rollback();
+            $this->fail('A failed cleanup must not be retried');
+        } catch (InvalidStateException $e) {
+            $this->assertSame('Transaction is not active', $e->getMessage());
+        }
+        $this->assertSame(1, $rollbackCalls);
     }
 
     public function testPessimisticLockWaitTimeoutSurfacesFromSet(): void
@@ -701,9 +849,7 @@ class TransactionTest extends TestCase
         // empty value, which would write '' instead of a tombstone.
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -753,9 +899,7 @@ class TransactionTest extends TestCase
         // Op::Del mutations on prewrite.
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -854,9 +998,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         // Without this the batch grouper previously dropped every key
@@ -864,7 +1006,16 @@ class TransactionTest extends TestCase
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
 
         $rollbackResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
-        $this->grpc->method('call')->willReturn($rollbackResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $rollbackResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvBatchRollback' => $rollbackResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('key1', 'value1');
@@ -872,6 +1023,7 @@ class TransactionTest extends TestCase
 
         $txn->rollback();
 
+        $this->assertSame(['KvBatchRollback'], $methods);
         $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
         $this->assertSame([], $txn->getWriteSet());
     }
@@ -888,21 +1040,29 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
         $heartbeatResponse = new \CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatResponse();
         $heartbeatResponse->setLockTtl(15000);
 
-        $this->grpc->method('call')->willReturn($heartbeatResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $heartbeatResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvTxnHeartBeat' => $heartbeatResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('key1', 'value1');
 
         $lockTtl = $txn->heartbeat(10000);
+        $this->assertSame(['KvTxnHeartBeat'], $methods);
         $this->assertSame(15000, $lockTtl);
     }
 
@@ -925,15 +1085,235 @@ class TransactionTest extends TestCase
     }
 
     // ========================================================================
+    // Lifecycle — a terminal transaction cannot be used again
+    // ========================================================================
+
+    /**
+     * Every public operation of a terminal transaction, as a closure so the
+     * same provider drives the post-commit and post-rollback cases.
+     *
+     * @return iterable<string, array{\Closure(Transaction): void}>
+     */
+    public static function postTerminalOperationProvider(): iterable
+    {
+        yield 'commit' => [static function (Transaction $txn): void {
+            $txn->commit();
+        }];
+        yield 'rollback' => [static function (Transaction $txn): void {
+            $txn->rollback();
+        }];
+        yield 'set' => [static function (Transaction $txn): void {
+            $txn->set('k', 'v');
+        }];
+        yield 'delete' => [static function (Transaction $txn): void {
+            $txn->delete('k');
+        }];
+        yield 'get' => [static function (Transaction $txn): void {
+            $txn->get('k');
+        }];
+        yield 'batchGet' => [static function (Transaction $txn): void {
+            $txn->batchGet(['k']);
+        }];
+        yield 'scan' => [static function (Transaction $txn): void {
+            $txn->scan('a', 'z');
+        }];
+        yield 'heartbeat' => [static function (Transaction $txn): void {
+            $txn->heartbeat();
+        }];
+    }
+
+    /**
+     * @param \Closure(Transaction): void $operation
+     */
+    #[DataProvider('postTerminalOperationProvider')]
+    public function testOperationsAfterCommitThrowInvalidState(\Closure $operation): void
+    {
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->commit();
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+
+        $this->expectException(InvalidStateException::class);
+        $this->expectExceptionMessage('Transaction is not active');
+        $operation($txn);
+    }
+
+    /**
+     * @param \Closure(Transaction): void $operation
+     */
+    #[DataProvider('postTerminalOperationProvider')]
+    public function testOperationsAfterRollbackThrowInvalidState(\Closure $operation): void
+    {
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->rollback();
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+
+        $this->expectException(InvalidStateException::class);
+        $this->expectExceptionMessage('Transaction is not active');
+        $operation($txn);
+    }
+
+    public function testDoubleCommitThrowsAndIssuesNoSecondCommitRpc(): void
+    {
+        $methods = [];
+        $this->stubCommitRpcResponses($methods);
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->commit();
+
+        $commitTs = $txn->getCommitTs();
+        $this->assertNotNull($commitTs);
+        $this->assertSame(['KvPrewrite', 'KvCommit'], $methods);
+
+        try {
+            $txn->commit();
+            $this->fail('A second commit() must throw InvalidStateException');
+        } catch (InvalidStateException $e) {
+            $this->assertSame('Transaction is not active', $e->getMessage());
+        }
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertSame($commitTs, $txn->getCommitTs());
+        $this->assertSame(1, count(array_keys($methods, 'KvCommit', true)));
+    }
+
+    public function testRollbackAfterCommitThrowsAndIssuesNoRollbackRpc(): void
+    {
+        $methods = [];
+        $this->stubCommitRpcResponses($methods);
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->commit();
+
+        try {
+            $txn->rollback();
+            $this->fail('rollback() after a successful commit() must throw');
+        } catch (InvalidStateException $e) {
+            $this->assertSame('Transaction is not active', $e->getMessage());
+        }
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertSame(['KvPrewrite', 'KvCommit'], $methods);
+    }
+
+    public function testDoubleRollbackThrowsAndIssuesNoSecondRollbackRpc(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods): object {
+                $methods[] = $method;
+
+                return match ($method) {
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->rollback();
+
+        $this->assertSame(['KvBatchRollback'], $methods);
+
+        try {
+            $txn->rollback();
+            $this->fail('A second rollback() must throw InvalidStateException');
+        } catch (InvalidStateException $e) {
+            $this->assertSame('Transaction is not active', $e->getMessage());
+        }
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame(['KvBatchRollback'], $methods);
+    }
+
+    public function testInspectionGettersRemainUsableAfterCommit(): void
+    {
+        $methods = [];
+        $this->stubCommitRpcResponses($methods);
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->commit();
+
+        // Read-only inspection is the one thing a terminal transaction still
+        // supports: callers read the final status before dropping it.
+        $this->assertSame('test-txn-1', $txn->getTxnId());
+        $this->assertSame(1000, $txn->getStartTs());
+        $this->assertNotNull($txn->getCommitTs());
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertFalse($txn->isPessimistic());
+        $this->assertSame(['k1' => 'v1'], $txn->getWriteSet());
+        $this->assertSame(1, $txn->getWriteSetCount());
+        $this->assertSame(4, $txn->getWriteSetSize());
+    }
+
+    public function testInspectionGettersRemainUsableAfterRollback(): void
+    {
+        $this->setUpRollbackRegionMocking();
+        $this->grpc->method('call')->willReturnCallback(
+            static fn (string $addr, string $svc, string $method): object => match ($method) {
+                'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->rollback();
+
+        $this->assertSame('test-txn-1', $txn->getTxnId());
+        $this->assertSame(1000, $txn->getStartTs());
+        $this->assertNull($txn->getCommitTs());
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertFalse($txn->isPessimistic());
+        $this->assertSame([], $txn->getWriteSet());
+        $this->assertSame(0, $txn->getWriteSetCount());
+        $this->assertSame(0, $txn->getWriteSetSize());
+    }
+
+    /**
+     * Stub the two RPCs of a one-region optimistic commit and record the
+     * RPC methods that reached the transport in $methods.
+     *
+     * @param list<string> $methods
+     */
+    private function stubCommitRpcResponses(array &$methods): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getTimestamp')->willReturn(2000);
+
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods): object {
+                $methods[] = $method;
+
+                return match ($method) {
+                    'KvPrewrite' => new PrewriteResponse(),
+                    'KvCommit' => new CommitResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+    }
+
+    // ========================================================================
     // scan() — limit=0 handling
     // ========================================================================
 
     private function makeStore(): Store
     {
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
-        return $store;
+        return RegionFixtures::store();
     }
 
     private function makeRegion(
@@ -950,6 +1330,48 @@ class TransactionTest extends TestCase
             startKey: $startKey,
             endKey: $endKey,
         );
+    }
+
+    /**
+     * A pre-split region covering every key plus the two regions after a split
+     * at "k4": region 1 ["", "k4"), region 2 ["k4", "").
+     *
+     * @return array{0: RegionInfo, 1: RegionInfo, 2: RegionInfo}
+     */
+    private function splitAtK4Regions(): array
+    {
+        return [
+            new RegionInfo(
+                regionId: 1,
+                leaderPeerId: 1,
+                leaderStoreId: 1,
+                epochConfVer: 1,
+                epochVersion: 1,
+                startKey: '',
+                endKey: '',
+                peers: [],
+            ),
+            new RegionInfo(
+                regionId: 1,
+                leaderPeerId: 1,
+                leaderStoreId: 1,
+                epochConfVer: 1,
+                epochVersion: 5,
+                startKey: '',
+                endKey: 'k4',
+                peers: [],
+            ),
+            new RegionInfo(
+                regionId: 2,
+                leaderPeerId: 2,
+                leaderStoreId: 2,
+                epochConfVer: 1,
+                epochVersion: 5,
+                startKey: 'k4',
+                endKey: '',
+                peers: [],
+            ),
+        ];
     }
 
     /**
@@ -1087,6 +1509,123 @@ class TransactionTest extends TestCase
         $this->assertNotSame('', $result[0]['key']);
     }
 
+    /**
+     * A lock can also arrive as the response-level KeyError instead of a
+     * per-pair one; the scan must resolve it, ask the retry executor to
+     * reissue the same KvScan, and return the complete result set.
+     */
+    public function testScanEncounteringLockResolvesItAndRescans(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $lock = new LockInfo();
+        $lock->setKey('k2');
+        $lock->setPrimaryLock('primary');
+        $lock->setLockVersion(900);
+
+        $keyError = new KeyError();
+        $keyError->setLocked($lock);
+        $scanFail = new ScanResponse();
+        $scanFail->setError($keyError);
+
+        $scanOk = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']);
+        $statusResponse = new CheckTxnStatusResponse();
+        $statusResponse->setCommitVersion(3000);
+
+        $methods = [];
+        $scanCalls = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+        ) use (
+            &$methods,
+            &$scanCalls,
+            $scanFail,
+            $scanOk,
+            $statusResponse,
+        ): object {
+            $methods[] = $method;
+            return match ($method) {
+                'KvScan' => ++$scanCalls === 1 ? $scanFail : $scanOk,
+                'KvCheckTxnStatus' => $statusResponse,
+                'KvResolveLock' => new ResolveLockResponse(),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            };
+        });
+
+        $result = $this->createTransaction(['pessimistic' => false])->scan('', '', 0);
+
+        $this->assertSame([
+            ['key' => 'k1', 'value' => 'v1'],
+            ['key' => 'k2', 'value' => 'v2'],
+        ], $result);
+        $this->assertContains('KvResolveLock', $methods);
+        $this->assertSame(2, $scanCalls, 'the scan must be reissued after the lock is resolved');
+        $this->assertSame(['KvScan', 'KvCheckTxnStatus', 'KvResolveLock', 'KvScan'], $methods);
+    }
+
+    /**
+     * A failing lock-resolution RPC is fatal: the original exception must
+     * surface instead of the scan being reissued against the same lock.
+     */
+    public function testScanLockResolutionFailurePropagates(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+
+        $lock = new LockInfo();
+        $lock->setKey('k2');
+        $lock->setPrimaryLock('primary');
+        $lock->setLockVersion(900);
+
+        $keyError = new KeyError();
+        $keyError->setLocked($lock);
+        $scanFail = new ScanResponse();
+        $scanFail->setError($keyError);
+
+        $methods = [];
+        $scanCalls = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+        ) use (
+            &$methods,
+            &$scanCalls,
+            $scanFail,
+        ): object {
+            $methods[] = $method;
+            return match ($method) {
+                'KvScan' => ++$scanCalls === 1
+                    ? $scanFail
+                    : throw new \RuntimeException('the scan must not be reissued'),
+                'KvCheckTxnStatus' => throw new TiKvException('status check failed'),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            };
+        });
+
+        try {
+            $this->createTransaction(['pessimistic' => false])->scan('', '', 0);
+            self::fail('Expected the lock-resolution failure to surface');
+        } catch (TiKvException $e) {
+            $this->assertSame('status check failed', $e->getMessage());
+        }
+
+        $this->assertSame(1, $scanCalls);
+        $this->assertSame(['KvScan', 'KvCheckTxnStatus'], $methods);
+    }
+
     public function testScanWithLimitZeroUsesMaxScanLimit(): void
     {
         $region = $this->makeRegion(1, '', '');
@@ -1094,6 +1633,7 @@ class TransactionTest extends TestCase
         $this->stubScanRegionLookup([$region]);
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
+        $response = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']);
         $this->grpc->expects($this->once())->method('call')->with(
             $this->anything(),
             $this->anything(),
@@ -1101,7 +1641,12 @@ class TransactionTest extends TestCase
             // Limit=0 is normalized to MAX_SCAN_LIMIT (10240)
             $this->callback(fn(ScanRequest $request): bool => $request->getLimit() === 10240),
             $this->anything(),
-        )->willReturn($this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']));
+        )->willReturnCallback(
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
+                'KvScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '');
@@ -1116,13 +1661,19 @@ class TransactionTest extends TestCase
         $this->stubScanRegionLookup([$region]);
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
+        $response = $this->makeScanResponse(['k1' => 'v1']);
         $this->grpc->expects($this->once())->method('call')->with(
             $this->anything(),
             $this->anything(),
             $this->anything(),
             $this->callback(fn(ScanRequest $request): bool => $request->getLimit() === 5),
             $this->anything(),
-        )->willReturn($this->makeScanResponse(['k1' => 'v1']));
+        )->willReturnCallback(
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
+                'KvScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '', 5);
@@ -1141,7 +1692,23 @@ class TransactionTest extends TestCase
         $response1 = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']);
         $response2 = $this->makeScanResponse(['k3' => 'v3', 'k4' => 'v4']);
 
-        $this->grpc->expects($this->exactly(2))->method('call')->willReturn($response1, $response2);
+        $scanCalls = 0;
+        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            static function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$scanCalls,
+                $response1,
+                $response2,
+            ): object {
+                return match ($method) {
+                    'KvScan' => ++$scanCalls === 1 ? $response1 : $response2,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '');
@@ -1159,7 +1726,12 @@ class TransactionTest extends TestCase
 
         $response1 = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2']);
 
-        $this->grpc->expects($this->once())->method('call')->willReturn($response1);
+        $this->grpc->expects($this->once())->method('call')->willReturnCallback(
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
+                'KvScan' => $response1,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '', 2);
@@ -1179,7 +1751,23 @@ class TransactionTest extends TestCase
         $response1 = $this->makeScanResponse(['k1' => 'v1']);
         $response2 = $this->makeScanResponse(['k2' => 'v2', 'k3' => 'v3']);
 
-        $this->grpc->expects($this->exactly(2))->method('call')->willReturn($response1, $response2);
+        $scanCalls = 0;
+        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            static function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$scanCalls,
+                $response1,
+                $response2,
+            ): object {
+                return match ($method) {
+                    'KvScan' => ++$scanCalls === 1 ? $response1 : $response2,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '', 3);
@@ -1234,12 +1822,22 @@ class TransactionTest extends TestCase
             '10' => 'a',
             'b' => 'c',
         ]);
-        $this->grpc->method('call')->willReturn($scanResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $scanResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $scanResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('9', 'z');
         $result = $txn->scan('', '', 0);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertSame(
             ['10', '9', 'b'],
             array_column($result, 'key'),
@@ -1262,12 +1860,22 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
         $scanResponse = $this->makeScanResponse(['10' => 'a']);
-        $this->grpc->method('call')->willReturn($scanResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $scanResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $scanResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('9', 'z');
         $result = $txn->scan('10', 'b', 0);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertSame(['10', '9'], array_column($result, 'key'));
     }
 
@@ -1282,12 +1890,22 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
         $scanResponse = $this->makeScanResponse(['2' => 'a']);
-        $this->grpc->method('call')->willReturn($scanResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $scanResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $scanResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('19', 'z');
         $result = $txn->scan('2', '3', 0);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertSame(['2'], array_column($result, 'key'));
     }
 
@@ -1309,7 +1927,10 @@ class TransactionTest extends TestCase
             ? $emptyResponse
             : $scanResponse;
         $this->grpc->method('call')->willReturnCallback(
-            static fn (string $addr, string $svc, string $method, ScanRequest $request): object => $respond($request),
+            static fn (string $addr, string $svc, string $method, ScanRequest $request): object => match ($method) {
+                'KvScan' => $respond($request),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
         );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1352,13 +1973,23 @@ class TransactionTest extends TestCase
         $response = new ScanResponse();
         $response->setPairs($pairs);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         // '0' is also in the write set: the normalized string key must find it.
         $txn->set('0', 'local-v0');
         $result = $txn->scan('', '');
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(2, $result);
         $this->assertSame('0', $result[0]['key']);
         $this->assertSame('local-v0', $result[0]['value']);
@@ -1373,7 +2004,14 @@ class TransactionTest extends TestCase
         $this->stubScanRegionLookup([$region]);
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
-        $this->grpc->expects($this->once())->method('call')->willReturn($this->makeScanResponse([]));
+        // The empty answer is re-asked once before it is accepted (issue #512).
+        $response = $this->makeScanResponse([]);
+        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
+                'KvScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '');
@@ -1394,6 +2032,34 @@ class TransactionTest extends TestCase
     public function testScanNegativeLimitThrowsInvalidArgument(): void
     {
         $txn = $this->createTransaction(['pessimistic' => false]);
+
+        // A rejected limit must never reach the scan RPC (issue #310).
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->pdClient->expects($this->never())->method('getStore');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Scan limit must be 0 or greater');
+
+        $txn->scan('a', 'z', -1);
+    }
+
+    /**
+     * A pessimistic transaction refreshes its read timestamp (a PD TSO RPC)
+     * before the reader validates the limit, so "rejected before the scan
+     * RPC" — not "before any RPC" — is the contract. Pin the real ordering:
+     * exactly one getTimestamp, then no scan RPC (issue #310).
+     */
+    public function testPessimisticScanNegativeLimitSendsNoScanRpc(): void
+    {
+        $txn = $this->createTransaction(['pessimistic' => true]);
+
+        $this->pdClient->expects($this->once())->method('getTimestamp')->willReturn(2000);
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->pdClient->expects($this->never())->method('getStore');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
 
         $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
         $this->expectExceptionMessage('Scan limit must be 0 or greater');
@@ -1417,11 +2083,21 @@ class TransactionTest extends TestCase
             'k5' => 'v5',
         ]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->scan('', '', 3);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(3, $result);
         $this->assertSame('k1', $result[0]['key']);
         $this->assertSame('k2', $result[1]['key']);
@@ -1441,13 +2117,23 @@ class TransactionTest extends TestCase
             'k3' => 'scanned-v3',
         ]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('k1', 'local-v1');
         $txn->set('k2', 'local-v2');
         $result = $txn->scan('', '', 10);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(3, $result);
         $this->assertSame('local-v1', $result[0]['value']);
         $this->assertSame('local-v2', $result[1]['value']);
@@ -1462,11 +2148,22 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
         $response = $this->makeScanResponse(['k1' => 'v1']);
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('z-outside', 'should-not-appear');
         $result = $txn->scan('a', 'z');
+
+        $this->assertSame(['KvScan'], $methods);
 
         $this->assertCount(1, $result);
         $this->assertSame('k1', $result[0]['key']);
@@ -1486,15 +2183,70 @@ class TransactionTest extends TestCase
             'k3' => 'v3',
         ]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->delete('k2');
         $result = $txn->scan('', '', 3);
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(2, $result);
         $this->assertSame('k1', $result[0]['key']);
         $this->assertSame('k3', $result[1]['key']);
+    }
+
+    public function testScanMergePlacesWriteSetKeysAroundScannedRows(): void
+    {
+        // The merge places every in-range write-set key relative to the
+        // already-sorted scanned rows (issue #302): before the first row,
+        // between two rows, exactly on a row (override or tombstone) and after
+        // the last row. The write set is deliberately not in key order — only
+        // the write keys are sorted, never the scanned rows.
+        $region = $this->makeRegion(1, '', '');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->stubScanRegionLookup([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $response = $this->makeScanResponse([
+            'k2' => 'scanned-v2',
+            'k4' => 'scanned-v4',
+        ]);
+        $this->grpc->method('call')->willReturnCallback(
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
+                'KvScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k4', 'local-v4');
+        $txn->set('k1', 'local-v1');
+        $txn->delete('k2');
+        $txn->set('k5', 'local-v5');
+        $txn->set('k3', 'local-v3');
+
+        $result = $txn->scan('', '', 0);
+
+        $this->assertSame(['k1', 'k3', 'k4', 'k5'], array_column($result, 'key'));
+        $this->assertSame(
+            ['local-v1', 'local-v3', 'local-v4', 'local-v5'],
+            array_column($result, 'value'),
+        );
+
+        // The limit truncates the merged sequence after tombstones are
+        // dropped, so the deleted 'k2' does not consume one of the two rows.
+        $limited = $txn->scan('', '', 2);
+
+        $this->assertSame(['k1', 'k3'], array_column($limited, 'key'));
     }
 
     // ========================================================================
@@ -1508,7 +2260,12 @@ class TransactionTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('KeyExists'));
+            ->willReturnCallback(
+                static fn(string $addr, string $svc, string $method): object => match ($method) {
+                    'KvGet' => throw new TiKvException('KeyExists'),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('KeyExists');
@@ -1524,7 +2281,12 @@ class TransactionTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('WriteConflict'));
+            ->willReturnCallback(
+                static fn(string $addr, string $svc, string $method): object => match ($method) {
+                    'KvGet' => throw new TiKvException('WriteConflict'),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('WriteConflict');
@@ -1545,14 +2307,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new TxnRetryableException(
-                    'Lock encountered',
-                    BackoffType::TxnLock,
-                )),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new TxnRetryableException('Lock encountered', BackoffType::TxnLock)
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1573,11 +2339,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new TiKvException('StaleCommand')),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new TiKvException('StaleCommand')
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1608,14 +2381,17 @@ class TransactionTest extends TestCase
         $response->setValue('recovered');
 
         $calls = 0;
-        $this->grpc->method('call')->willReturnCallback(function () use (&$calls, $response): GetResponse {
-            $calls++;
-            if ($calls % 3 !== 0) {
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$calls, $response): object {
                 // 1st and 2nd call of each get() fail; the 3rd succeeds.
-                throw new TiKvException('StaleCommand');
-            }
-            return $response;
-        });
+                return match ($method) {
+                    'KvGet' => ++$calls % 3 !== 0
+                        ? throw new TiKvException('StaleCommand')
+                        : $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false, 'maxBackoffMs' => 6]);
 
@@ -1640,11 +2416,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new TiKvException('DiskFull')),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new TiKvException('DiskFull')
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1665,11 +2448,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new TiKvException('EpochNotMatch')),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new TiKvException('EpochNotMatch')
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1690,11 +2480,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new GrpcException('connection reset', 14)),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new GrpcException('connection reset', 14)
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1715,11 +2512,22 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('recovered');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new RegionException('test', 'region miss')),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new RegionException(
+                                'test',
+                                'RegionNotFound',
+                                errorKind: ErrorKind::RegionNotFound,
+                            )
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1745,11 +2553,18 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('ok');
 
+        $getCalls = 0;
         $this->grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturnOnConsecutiveCalls(
-                $this->throwException(new TiKvException('ReadIndexNotReady')),
-                $response,
+            ->willReturnCallback(
+                static function (string $addr, string $svc, string $method) use (&$getCalls, $response): object {
+                    return match ($method) {
+                        'KvGet' => ++$getCalls === 1
+                            ? throw new TiKvException('ReadIndexNotReady')
+                            : $response,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
             );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -1778,16 +2593,28 @@ class TransactionTest extends TestCase
         $response = new PessimisticLockResponse();
         $response->setErrors([$keyError]);
 
-        $this->grpc->method('call')
-            ->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvPessimisticLock' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => true]);
         $txn->set('key', 'value');
 
-        $this->expectException(DeadlockException::class);
-        $this->expectExceptionMessage('Deadlock detected during pessimistic lock');
+        try {
+            $txn->commit();
+            $this->fail('Expected DeadlockException was not thrown');
+        } catch (DeadlockException $e) {
+            $this->assertSame('Deadlock detected during pessimistic lock', $e->getMessage());
+        }
 
-        $txn->commit();
+        $this->assertSame(['KvPessimisticLock'], $methods);
     }
 
     public function testCommitPessimisticLockConflictStillThrowsTransactionConflict(): void
@@ -1805,15 +2632,28 @@ class TransactionTest extends TestCase
         $response = new PessimisticLockResponse();
         $response->setErrors([$keyError]);
 
-        $this->grpc->method('call')
-            ->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvPessimisticLock' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => true]);
         $txn->set('key', 'value');
 
-        $this->expectException(TransactionConflictException::class);
+        try {
+            $txn->commit();
+            $this->fail('Expected TransactionConflictException was not thrown');
+        } catch (TransactionConflictException) {
+            // expected
+        }
 
-        $txn->commit();
+        $this->assertSame(['KvPessimisticLock'], $methods);
     }
 
     /**
@@ -1948,8 +2788,16 @@ class TransactionTest extends TestCase
         $response = new PessimisticLockResponse();
         $response->setErrors([$keyError]);
 
-        $this->grpc->method('call')
-            ->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvPessimisticLock' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => true]);
         $txn->set('key', 'value');
@@ -1962,6 +2810,8 @@ class TransactionTest extends TestCase
             $this->assertSame(42, $e->getDeadlockKeyHash());
             $this->assertSame(777, $e->getLockTs());
         }
+
+        $this->assertSame(['KvPessimisticLock'], $methods);
     }
 
     /**
@@ -2169,6 +3019,256 @@ class TransactionTest extends TestCase
         $this->assertNotContains('KvCommit', $methodSequence);
     }
 
+    /**
+     * Issue #337 (TEST-17): the pessimistic-lock retry loop must reuse the
+     * `for_update_ts` of the locking pass on every retry.
+     *
+     * The audit issue expected a fresh PD timestamp per attempt, but the
+     * implementation deliberately pins the pass timestamp (see the comment
+     * in `TwoPhaseCommitter::lockKeysInternal()`): advancing it after a wait
+     * would let a stale read-modify-write value pass the later prewrite
+     * constraint check, so the caller has to retry the statement to obtain a
+     * new read timestamp. This test pins the current contract instead: the
+     * retried `KvPessimisticLock` carries the same `for_update_ts` as the
+     * first attempt and the retry mints no extra PD timestamp.
+     */
+    public function testPessimisticLockRetryKeepsForUpdateTsAcrossAttempts(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+
+        $tsCalls = 0;
+        $this->pdClient->method('getTimestamp')
+            ->willReturnCallback(static function () use (&$tsCalls): int {
+                ++$tsCalls;
+                return 3000 * $tsCalls; // lock pass, then commit ts
+            });
+
+        $lockInfo = new LockInfo();
+        $lockInfo->setKey('k1');
+        $lockInfo->setPrimaryLock('k1');
+        $lockInfo->setLockVersion(1000);
+        $keyError = new KeyError();
+        $keyError->setLocked($lockInfo);
+        $lockedResponse = new PessimisticLockResponse();
+        $lockedResponse->setErrors([$keyError]);
+
+        // The lock belongs to a transaction that has committed: resolveLock()
+        // help-commits it and the retried lock request then succeeds.
+        $committedStatus = new CheckTxnStatusResponse();
+        $committedStatus->setCommitVersion(2500);
+
+        $forUpdateTsSeen = [];
+        $lockCalls = 0;
+        $this->grpc->method('call')->willReturnCallback(
+            function (
+                string $addr,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (
+                &$forUpdateTsSeen,
+                &$lockCalls,
+                $lockedResponse,
+                $committedStatus,
+            ): object {
+                if ($method === 'KvPessimisticLock' && $request instanceof PessimisticLockRequest) {
+                    ++$lockCalls;
+                    $forUpdateTsSeen[] = $request->getForUpdateTs();
+
+                    return $lockCalls === 1 ? $lockedResponse : new PessimisticLockResponse();
+                }
+
+                return match ($method) {
+                    'KvCheckTxnStatus' => $committedStatus,
+                    'KvResolveLock' => new ResolveLockResponse(),
+                    'KvPrewrite' => new PrewriteResponse(),
+                    'KvCommit' => new CommitResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => true]);
+        $txn->set('k1', 'v1');
+        $txn->commit();
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertSame(6000, $txn->getCommitTs());
+        $this->assertSame(2, $lockCalls, 'the locked attempt and exactly one retry');
+        $this->assertSame(
+            [3000, 3000],
+            $forUpdateTsSeen,
+            'the locking pass timestamp must not advance across retries',
+        );
+        $this->assertSame(
+            2,
+            $tsCalls,
+            'only the locking pass and the commit allocate a timestamp; a retry must not',
+        );
+    }
+
+    /**
+     * Issue #337 (TEST-17): the per-region retry loop sleeps
+     * `min(100 * 2^attempt, 10000)` ms, clipped to the remaining budget.
+     * The loop has no injectable clock, so this pins the computed delay from
+     * the debug record instead of wall-clock timing: the delay doubles and
+     * the last sleep is clipped to what is left, so a retry never overshoots
+     * `maxBackoffMs`.
+     *
+     * @param list<int> $expectedDelaysMs
+     */
+    #[DataProvider('pessimisticLockBackoffProvider')]
+    public function testPessimisticLockRetryDelayGrowsAndIsCappedByBudget(
+        int $maxBackoffMs,
+        array $expectedDelaysMs,
+    ): void {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $regionError = new \CrazyGoat\Proto\Errorpb\Error();
+        $regionError->setMessage('EpochNotMatch');
+        $regionError->setEpochNotMatch(new EpochNotMatch());
+        $staleResponse = new PessimisticLockResponse();
+        $staleResponse->setRegionError($regionError);
+
+        $lockCalls = 0;
+        $this->grpc->method('call')
+            ->willReturnCallback(static function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$lockCalls,
+                $staleResponse,
+            ): object {
+                if ($method === 'KvPessimisticLock') {
+                    ++$lockCalls;
+
+                    return $staleResponse;
+                }
+
+                throw new \RuntimeException("Unexpected method: $method");
+            });
+
+        $logger = new ContextRecordingLogger();
+        $txn = $this->createTransaction([
+            'pessimistic' => true,
+            'maxBackoffMs' => $maxBackoffMs,
+            'logger' => $logger,
+        ]);
+        $txn->set('k1', 'v1');
+
+        $startMs = microtime(true) * 1000;
+        try {
+            $txn->commit();
+            $this->fail('Expected RegionException was not thrown');
+        } catch (RegionException $e) {
+            $this->assertStringContainsString('EpochNotMatch', $e->getMessage());
+        }
+        $elapsedMs = (microtime(true) * 1000) - $startMs;
+
+        $delays = [];
+        foreach ($logger->contextsFor('Pessimistic lock conflict, retrying') as $context) {
+            if (!is_int($context['delayMs'] ?? null)) {
+                $this->fail('The retry debug record must carry an integer delayMs');
+            }
+            $delays[] = $context['delayMs'];
+        }
+        $this->assertSame($expectedDelaysMs, $delays);
+        $this->assertSame(count($expectedDelaysMs), $lockCalls, 'one retry per recorded delay');
+        // The clipped sleeps stay within the budget; generous slack absorbs
+        // a loaded runner while still failing on an uncapped 800 ms sleep.
+        $this->assertLessThan($maxBackoffMs + 1000, $elapsedMs);
+    }
+
+    /**
+     * @return array<string, array{int, list<int>}>
+     */
+    public static function pessimisticLockBackoffProvider(): array
+    {
+        return [
+            'the only retry is clipped to the remaining budget' => [300, [200, 100]],
+            'the delay doubles before the last one is clipped' => [700, [200, 400, 100]],
+        ];
+    }
+
+    /**
+     * Issue #337 (TEST-17): `remainingMs <= 0` is the second exit from the
+     * retry loop (the do-while condition normally wins because the delay is
+     * clipped to the remaining budget). With `maxBackoffMs = 0` the first
+     * Locked response reaches it: the loop logs the warning, breaks, and the
+     * post-loop guard turns the still-pending retry into
+     * `LockWaitTimeoutException` instead of prewriting unlocked keys.
+     */
+    public function testPessimisticLockBudgetGuardLogsAndFailsWithoutPrewrite(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $lockInfo = new LockInfo();
+        $lockInfo->setKey('k1');
+        $lockInfo->setPrimaryLock('k1');
+        $lockInfo->setLockVersion(1000);
+        $keyError = new KeyError();
+        $keyError->setLocked($lockInfo);
+        $lockedResponse = new PessimisticLockResponse();
+        $lockedResponse->setErrors([$keyError]);
+
+        $methods = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(static function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$methods,
+                $lockedResponse,
+            ): object {
+                $methods[] = $method;
+
+                return match ($method) {
+                    'KvPessimisticLock' => $lockedResponse,
+                    'KVPessimisticRollback' => new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $logger = new RecordingLogger();
+        $txn = $this->createTransaction([
+            'pessimistic' => true,
+            'maxBackoffMs' => 0,
+            'logger' => $logger,
+        ]);
+        $txn->set('k1', 'v1');
+
+        try {
+            $txn->commit();
+            $this->fail('Expected LockWaitTimeoutException was not thrown');
+        } catch (LockWaitTimeoutException $e) {
+            $this->assertSame('k1', $e->getKey());
+            $this->assertSame(0, $e->getTimeoutMs());
+        }
+
+        $this->assertContains('Pessimistic lock retry budget exhausted', $logger->messages);
+        $this->assertNotContains('KvPrewrite', $methods);
+        $this->assertNotContains('KvCommit', $methods);
+    }
+
     // ========================================================================
     // batchGet()
     // ========================================================================
@@ -2190,9 +3290,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -2203,13 +3301,23 @@ class TransactionTest extends TestCase
         $pair->setValue('remote-v2');
         $batchGetResponse->setPairs([$pair]);
 
-        $this->grpc->method('call')->willReturn($batchGetResponse);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $batchGetResponse): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvBatchGet' => $batchGetResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('k1', 'local-v1');
 
         $result = $txn->batchGet(['k1', 'k2', 'k3']);
 
+        $this->assertSame(['KvBatchGet'], $methods);
         $this->assertSame('local-v1', $result['k1']);
         $this->assertSame('remote-v2', $result['k2']);
         $this->assertNull($result['k3']);
@@ -2282,6 +3390,87 @@ class TransactionTest extends TestCase
             ['KvBatchGet', 'KvCheckTxnStatus', 'KvResolveLock', 'KvBatchGet'],
             $methods,
         );
+    }
+
+    /**
+     * A per-pair Locked error may omit LockInfo::key; the reader must fall
+     * back to the key it asked for so the lock can still be resolved (the
+     * `$locked->setKey($fallbackKey)` branch), then retry the batch read.
+     */
+    public function testBatchGetLockedPairWithoutKeyResolvesUsingTheRequestKey(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $lock = new LockInfo();
+        $lock->setPrimaryLock('primary');
+        $lock->setLockVersion(900);
+        $keyError = new KeyError();
+        $keyError->setLocked($lock);
+        $errorPair = new KvPair();
+        $errorPair->setError($keyError);
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchGetResponse();
+        $errorResponse->setPairs([$errorPair]);
+
+        $successPair = new KvPair();
+        $successPair->setKey('k1');
+        $successPair->setValue('after-lock');
+        $successResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchGetResponse();
+        $successResponse->setPairs([$successPair]);
+
+        $statusResponse = new CheckTxnStatusResponse();
+        $statusResponse->setCommitVersion(3000);
+
+        $methods = [];
+        $batchCalls = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+            mixed $request,
+        ) use (
+            &$methods,
+            &$batchCalls,
+            $errorResponse,
+            $successResponse,
+            $statusResponse,
+        ): object {
+            $methods[] = $method;
+            return match ($method) {
+                'KvBatchGet' => ++$batchCalls === 1 ? $errorResponse : $successResponse,
+                'KvCheckTxnStatus' => $statusResponse,
+                'KvResolveLock' => $this->resolveLockResponse($request, ['k1']),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            };
+        });
+
+        $result = $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+
+        $this->assertSame(['k1' => 'after-lock'], $result);
+        $this->assertSame(2, $batchCalls);
+        $this->assertSame(
+            ['KvBatchGet', 'KvCheckTxnStatus', 'KvResolveLock', 'KvBatchGet'],
+            $methods,
+        );
+    }
+
+    /**
+     * @param list<string> $expectedKeys
+     */
+    private function resolveLockResponse(mixed $request, array $expectedKeys): ResolveLockResponse
+    {
+        $this->assertInstanceOf(ResolveLockRequest::class, $request);
+        $this->assertSame($expectedKeys, array_map(
+            static fn (string $key): string => $key,
+            iterator_to_array($request->getKeys()),
+        ));
+
+        return new ResolveLockResponse();
     }
 
     public function testBatchGetLockedResponseErrorResolvesLockAndRetries(): void
@@ -2387,16 +3576,75 @@ class TransactionTest extends TestCase
 
         $addresses = [];
         $this->grpc->method('call')->willReturnCallback(
-            function (string $address) use (&$addresses, $errorResponse, $successResponse): object {
+            static function (
+                string $address,
+                string $svc,
+                string $method,
+            ) use (
+                &$addresses,
+                $errorResponse,
+                $successResponse,
+            ): object {
                 $addresses[] = $address;
-                return count($addresses) === 1 ? $errorResponse : $successResponse;
+                return match ($method) {
+                    'KvBatchGet' => count($addresses) === 1 ? $errorResponse : $successResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
         $result = $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
 
         $this->assertSame(['k1' => 'v1'], $result);
+        // Issue #222: the first KvBatchGet failed with NotLeader and the
+        // second one (against the hinted leader) succeeded — exactly two RPCs.
+        $this->assertCount(2, $addresses, 'the NotLeader must be retried exactly once');
         $this->assertSame(['127.0.0.1:20161', '127.0.0.1:20162'], $addresses);
+    }
+
+    /**
+     * Issue #222: a fatal region error must surface without a retry. A
+     * `KeyNotInRegion` says the cached routing information is wrong, so the
+     * executor drops the region (issue #233) and rethrows instead of spending
+     * its retry budget on the same request.
+     */
+    public function testBatchGetDoesNotRetryFatalRegionError(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+        $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
+
+        $keyNotInRegion = new \CrazyGoat\Proto\Errorpb\KeyNotInRegion();
+        $keyNotInRegion->setRegionId($this->testRegion->regionId);
+        $keyNotInRegion->setKey('k1');
+        $regionError = new \CrazyGoat\Proto\Errorpb\Error();
+        $regionError->setKeyNotInRegion($keyNotInRegion);
+        $response = new \CrazyGoat\Proto\Kvrpcpb\BatchGetResponse();
+        $response->setRegionError($regionError);
+
+        $calls = 0;
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$calls, $response): object {
+                $calls++;
+                return match ($method) {
+                    'KvBatchGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        try {
+            $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+            $this->fail('Expected RegionException was not thrown');
+        } catch (RegionException $e) {
+            $this->assertSame(
+                \CrazyGoat\TiKV\Client\Retry\ErrorKind::KeyNotInRegion,
+                $e->errorKind,
+            );
+        }
+
+        $this->assertSame(1, $calls, 'a fatal region error must not be retried');
     }
 
     public function testBatchGetRejectsUnhandledPairKeyError(): void
@@ -2412,11 +3660,25 @@ class TransactionTest extends TestCase
         $pair->setError($keyError);
         $response = new \CrazyGoat\Proto\Kvrpcpb\BatchGetResponse();
         $response->setPairs([$pair]);
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvBatchGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('BatchGet failed: TxnNotFound');
-        $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+        try {
+            $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+            $this->fail('Expected TiKvException was not thrown');
+        } catch (TiKvException $e) {
+            $this->assertSame('BatchGet failed: TxnNotFound', $e->getMessage());
+        }
+
+        $this->assertSame(['KvBatchGet'], $methods);
     }
 
     public function testBatchGetRejectsResponseLevelKeyError(): void
@@ -2430,11 +3692,25 @@ class TransactionTest extends TestCase
         $keyError->setTxnNotFound(new \CrazyGoat\Proto\Kvrpcpb\TxnNotFound());
         $response = new \CrazyGoat\Proto\Kvrpcpb\BatchGetResponse();
         $response->setError($keyError);
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvBatchGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('BatchGet failed: TxnNotFound');
-        $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+        try {
+            $this->createTransaction(['pessimistic' => false])->batchGet(['k1']);
+            $this->fail('Expected TiKvException was not thrown');
+        } catch (TiKvException $e) {
+            $this->assertSame('BatchGet failed: TxnNotFound', $e->getMessage());
+        }
+
+        $this->assertSame(['KvBatchGet'], $methods);
     }
 
     public function testBatchGetAcceptsNumericKeysFromArrayKeys(): void
@@ -2445,9 +3721,7 @@ class TransactionTest extends TestCase
         // and the proto setter (issue #322).
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -2497,20 +3771,28 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
         $response = new GetResponse();
         $response->setNotFound(true);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $result = $txn->get('missing-key');
 
+        $this->assertSame(['KvGet'], $methods);
         $this->assertNull($result);
     }
 
@@ -2520,9 +3802,7 @@ class TransactionTest extends TestCase
         $this->regionCache->method('put');
         $this->regionCache->method('invalidate');
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
@@ -2576,9 +3856,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
@@ -2587,13 +3865,67 @@ class TransactionTest extends TestCase
         $keyError->setRetryable('optimistic lock not found');
         $response->setError($keyError);
 
-        $this->grpc->method('call')->willReturn($response);
-
-        $this->expectException(TransactionConflictException::class);
-        $this->expectExceptionMessage('optimistic lock not found');
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
-        $txn->get('key');
+
+        try {
+            $txn->get('key');
+            $this->fail('Expected TransactionConflictException was not thrown');
+        } catch (TransactionConflictException $e) {
+            $this->assertSame('optimistic lock not found', $e->getMessage());
+        }
+
+        $this->assertSame(['KvGet'], $methods);
+    }
+
+    public function testGetRejectsUnhandledResponseKeyError(): void
+    {
+        // TXN-16: a KeyError variant the read path does not handle must fail
+        // the read instead of falling through to the value extraction and
+        // returning '' (which would also be cached as the key's value).
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+
+        $store = RegionFixtures::store();
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+
+        $response = new GetResponse();
+        $keyError = new KeyError();
+        $keyError->setTxnNotFound(new TxnNotFound());
+        $response->setError($keyError);
+
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false, 'trackReadSet' => true]);
+
+        try {
+            $txn->get('key');
+            $this->fail('Expected TiKvException was not thrown');
+        } catch (TiKvException $e) {
+            $this->assertSame('Get failed: TxnNotFound', $e->getMessage());
+        }
+
+        $this->assertSame(['KvGet'], $methods, 'an unhandled KeyError must not be retried');
+        $this->assertSame([], $txn->getReadSet(), 'a failed read must not be cached');
     }
 
     // ========================================================================
@@ -2604,9 +3936,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3034,6 +4364,146 @@ class TransactionTest extends TestCase
     }
 
     /**
+     * Issue #246: a split between grouping and prewrite must not send a key
+     * that equals the old region's exclusive end to that region. The
+     * EpochNotMatch payload refreshes the cache to [.., k2) + [k2, ..); the
+     * retry must split the group and prewrite k1 to region 1 and k2 to
+     * region 2, instead of replaying both mutations against region 1.
+     */
+    public function testCommitPrewriteRegroupsGroupAfterSplitAtExclusiveEnd(): void
+    {
+        $stale = $this->makeRegion(1, '', '');
+        $left = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: '',
+            endKey: 'k2',
+        );
+        $right = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: 'k2',
+            endKey: '',
+        );
+
+        $cache = $this->stubStatefulRegionCache([$stale]);
+        $this->regionCache->method('invalidate')->willReturnCallback($cache->invalidate(...));
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+        $this->pdClient->method('scanRegions')->willReturn([$stale]);
+        // The payload only carries the left half: the boundary key 'k2' is
+        // not covered by it and must be resolved through PD per key.
+        $this->pdClient->expects($this->once())
+            ->method('getRegion')
+            ->with('k2')
+            ->willReturn($right);
+
+        $epoch = new RegionEpoch();
+        $epoch->setConfVer(1);
+        $epoch->setVersion(2);
+
+        $leftPeer = new Peer();
+        $leftPeer->setId(1);
+        $leftPeer->setStoreId(1);
+        $protoLeft = new Region();
+        $protoLeft->setId(1);
+        $protoLeft->setStartKey('');
+        $protoLeft->setEndKey('k2');
+        $protoLeft->setRegionEpoch($epoch);
+        $protoLeft->setPeers([$leftPeer]);
+
+        $payload = new EpochNotMatch();
+        $payload->setCurrentRegions([$protoLeft]);
+        $regionError = new \CrazyGoat\Proto\Errorpb\Error();
+        $regionError->setMessage('epoch not match');
+        $regionError->setEpochNotMatch($payload);
+
+        $staleResponse = new PrewriteResponse();
+        $staleResponse->setRegionError($regionError);
+        $okResponse = new PrewriteResponse();
+
+        /** @var list<PrewriteRequest> $prewriteRequests */
+        $prewriteRequests = [];
+        $this->grpc->method('call')->willReturnCallback(
+            function (
+                string $address,
+                string $service,
+                string $method,
+                mixed $request,
+            ) use (
+                &$prewriteRequests,
+                $left,
+                $right,
+                $staleResponse,
+                $okResponse,
+            ): object {
+                if ($method === 'KvPrewrite') {
+                    self::assertInstanceOf(PrewriteRequest::class, $request);
+                    $prewriteRequests[] = $request;
+                    if (count($prewriteRequests) === 1) {
+                        return $staleResponse;
+                    }
+
+                    $context = $request->getContext();
+                    $requestRegion = match ($context?->getRegionId()) {
+                        1 => $left,
+                        2 => $right,
+                        default => null,
+                    };
+                    self::assertInstanceOf(
+                        RegionInfo::class,
+                        $requestRegion,
+                        'unexpected request region id: ' . var_export($context?->getRegionId(), true),
+                    );
+                    foreach ($request->getMutations() as $mutation) {
+                        self::assertTrue(
+                            KeyOrder::inRange($mutation->getKey(), $requestRegion->startKey, $requestRegion->endKey),
+                            sprintf(
+                                'prewrite key %s must be inside the request region [%s, %s)',
+                                bin2hex($mutation->getKey()),
+                                bin2hex($requestRegion->startKey),
+                                bin2hex($requestRegion->endKey),
+                            ),
+                        );
+                    }
+
+                    return $okResponse;
+                }
+
+                return match ($method) {
+                    'KvCommit' => new CommitResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->set('k2', 'v2');
+        $txn->commit();
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        // One failed pre-split attempt, then one request per post-split region.
+        $this->assertCount(3, $prewriteRequests);
+
+        $retriedLeft = $prewriteRequests[1];
+        $this->assertSame(1, $retriedLeft->getContext()?->getRegionId());
+        $this->assertCount(1, $retriedLeft->getMutations());
+        $this->assertSame('k1', $retriedLeft->getMutations()[0]->getKey());
+
+        $retriedRight = $prewriteRequests[2];
+        $this->assertSame(2, $retriedRight->getContext()?->getRegionId());
+        $this->assertCount(1, $retriedRight->getMutations());
+        $this->assertSame('k2', $retriedRight->getMutations()[0]->getKey());
+    }
+
+    /**
      * Issue #213 (TXN-08): a `KeyError.locked` on prewrite is resolved and
      * the prewrite is retried inside the RetryExecutor instead of the
      * `TxnRetryableException` escaping to the caller.
@@ -3341,7 +4811,14 @@ class TransactionTest extends TestCase
 
         $this->expectException(InvalidStateException::class);
         $this->expectExceptionMessage('refusing to commit an arbitrary region as primary');
-        $method->invoke($committer, ['k1'], $state, $retryExecutor, static fn (): ?BackoffType => null);
+        $method->invoke(
+            $committer,
+            ['k1'],
+            'other',
+            $state,
+            $retryExecutor,
+            static fn (): RetryVerdict => RetryVerdict::pass(),
+        );
     }
 
     public function testRollbackAfterCommitThrows(): void
@@ -3401,16 +4878,14 @@ class TransactionTest extends TestCase
             regionResolver: $this->regionResolver,
             logger: new \Psr\Log\NullLogger(),
         );
-        $committer->rollback($state, $retryExecutor, static fn (): ?BackoffType => null);
+        $committer->rollback($state, $retryExecutor, static fn (): RetryVerdict => RetryVerdict::pass());
     }
 
     public function testCommitWithNumericStringKeySucceeds(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3472,9 +4947,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         // Without this the batch grouper previously dropped every key
@@ -3509,9 +4982,7 @@ class TransactionTest extends TestCase
         // must receive UndeterminedCommitException.
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('getTimestamp')->willReturn(3000);
@@ -3561,9 +5032,7 @@ class TransactionTest extends TestCase
         // the string "12345" on the wire (issue #322).
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3618,9 +5087,7 @@ class TransactionTest extends TestCase
         // the prewrite and commit requests (client-go SetPriority semantics).
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3664,12 +5131,11 @@ class TransactionTest extends TestCase
         $this->assertSame(2, $commitContext->getPriority());
     }
 
-    public function testPriorityIsCarriedOnEveryRequestContext(): void
+    public function testPriorityIsCarriedOnGetPrewriteAndCommitContexts(): void
     {
-        // The transaction's priority must reach the Context of EVERY request
-        // the transaction sends — the read (KvGet) as well as the writes
-        // (KvPrewrite, KvCommit). Before issue #336 only the write path
-        // carried it: the read path built its Context through
+        // The transaction's priority must reach the Context of the KvGet read
+        // and of the KvPrewrite / KvCommit writes. Before issue #336 only the
+        // write path carried it: the read path built its Context through
         // RegionContextFactory::resolveTarget(), which never set the
         // priority, so a transaction begun with 'priority' => High still
         // had its reads scheduled as Normal inside TiKV.
@@ -3724,11 +5190,12 @@ class TransactionTest extends TestCase
         $this->assertSame(CommandPri::High, $commitContext->getPriority(), 'priority missing on KvCommit');
     }
 
-    public function testPriorityIsCarriedOnEveryReadRequestContext(): void
+    public function testPriorityIsCarriedOnBatchGetAndScanContexts(): void
     {
         // The read path has three independent context-building call sites —
-        // KvGet, KvBatchGet and KvScan. Pinning only one of them would leave
-        // the other two free to drop the priority again (issue #336).
+        // KvGet (pinned by testPriorityIsCarriedOnGetPrewriteAndCommitContexts),
+        // KvBatchGet and KvScan. Pinning only one of them would leave the
+        // other two free to drop the priority again (issue #336).
         $this->stubRegionAndStore();
 
         $capturedRequests = [];
@@ -3827,10 +5294,10 @@ class TransactionTest extends TestCase
 
     public function testDefaultPriorityIsNotSerializedOnTheWire(): void
     {
-        // CommandPri::Normal (0) is the proto3 default, so a Context built
+        // CommandPri::Normal (0) is the proto3 default, so a request built
         // without a priority must not carry the field at all — the request
         // bytes stay exactly what they were before issue #336. The reference
-        // Context is built by hand (not through RegionContextFactory), so the
+        // request is built by hand (not through RegionContextFactory), so the
         // expectation is not derived from the code under test.
         $this->stubRegionAndStore();
 
@@ -3857,8 +5324,6 @@ class TransactionTest extends TestCase
         $txn->get('k1');
 
         $this->assertInstanceOf(GetRequest::class, $capturedRequest);
-        $context = $capturedRequest->getContext();
-        $this->assertNotNull($context);
 
         $epoch = new RegionEpoch();
         $epoch->setConfVer(1);
@@ -3866,12 +5331,19 @@ class TransactionTest extends TestCase
         $peer = new Peer();
         $peer->setId(1);
         $peer->setStoreId(1);
-        $reference = new Context();
-        $reference->setRegionId(1);
-        $reference->setRegionEpoch($epoch);
-        $reference->setPeer($peer);
+        $referenceContext = new Context();
+        $referenceContext->setRegionId(1);
+        $referenceContext->setRegionEpoch($epoch);
+        $referenceContext->setPeer($peer);
 
-        $this->assertSame($reference->serializeToString(), $context->serializeToString());
+        // Compare the whole serialized request, not only its Context: the
+        // promise the name and the changelog make is about the request bytes.
+        $reference = new GetRequest();
+        $reference->setContext($referenceContext);
+        $reference->setKey('k1');
+        $reference->setVersion($txn->getStartTs());
+
+        $this->assertSame($reference->serializeToString(), $capturedRequest->serializeToString());
     }
 
     /**
@@ -3882,9 +5354,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3895,9 +5365,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3935,6 +5403,88 @@ class TransactionTest extends TestCase
         $this->assertSame(1, $context->getPriority());
     }
 
+    public function testResourceControlIsCarriedOnEveryRequestContext(): void
+    {
+        // The transaction's resource group and tag must reach the Context of
+        // every request the transaction sends (issue #427, GAP-13).
+        $this->stubRegionAndStore();
+
+        $capturedRequests = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (
+                &$capturedRequests,
+            ): object {
+                if (in_array($method, ['KvGet', 'KvPrewrite', 'KvCommit'], true)) {
+                    if (
+                        !$request instanceof GetRequest
+                        && !$request instanceof PrewriteRequest
+                        && !$request instanceof CommitRequest
+                    ) {
+                        throw new \RuntimeException("Unexpected request for {$method}");
+                    }
+                    $capturedRequests[$method] = $request;
+                }
+                return match ($method) {
+                    'KvGet' => new GetResponse(),
+                    'KvPrewrite' => new PrewriteResponse(),
+                    'KvCommit' => new CommitResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction([
+            'pessimistic' => false,
+            'resourceControl' => new ResourceControl('tenant-a', 'nightly-job'),
+        ]);
+        $txn->get('k1');
+        $txn->set('k1', 'v1');
+        $txn->commit();
+
+        $this->assertSame(['KvGet', 'KvPrewrite', 'KvCommit'], array_keys($capturedRequests));
+        foreach ($capturedRequests as $method => $request) {
+            $context = $request->getContext();
+            $this->assertNotNull($context, "no Context on {$method}");
+            $controlContext = $context->getResourceControlContext();
+            $this->assertNotNull($controlContext, "no resource control context on {$method}");
+            $this->assertSame('tenant-a', $controlContext->getResourceGroupName(), "wrong group on {$method}");
+            $this->assertSame('nightly-job', $context->getResourceGroupTag(), "wrong tag on {$method}");
+        }
+    }
+
+    public function testDefaultResourceControlLeavesTheContextUnchanged(): void
+    {
+        $this->stubRegionAndStore();
+
+        $capturedRequest = null;
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (
+                &$capturedRequest,
+            ): object {
+                if ($method === 'KvGet') {
+                    $capturedRequest = $request;
+                }
+                return new GetResponse();
+            });
+
+        $this->createTransaction(['pessimistic' => false])->get('k1');
+
+        $this->assertInstanceOf(GetRequest::class, $capturedRequest);
+        $context = $capturedRequest->getContext();
+        $this->assertNotNull($context);
+        $this->assertFalse($context->hasResourceControlContext());
+        $this->assertSame('', $context->getResourceGroupTag());
+    }
+
     // ========================================================================
     // rollback()
     // ========================================================================
@@ -3943,9 +5493,7 @@ class TransactionTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -3987,9 +5535,7 @@ class TransactionTest extends TestCase
         // consistent across the transaction's full RPC surface.
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -4040,9 +5586,7 @@ class TransactionTest extends TestCase
         // "12345", not the int 12345 (issue #322).
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
@@ -4094,12 +5638,22 @@ class TransactionTest extends TestCase
             'k3' => 'v3',
         ]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->delete('k2');
         $result = $txn->scan('', '');
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(2, $result);
         $this->assertSame('k1', $result[0]['key']);
         $this->assertSame('k3', $result[1]['key']);
@@ -4113,12 +5667,22 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
         $response = $this->makeScanResponse(['k1' => 'v1']);
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvScan' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->delete('missing-key');
         $result = $txn->scan('', '');
 
+        $this->assertSame(['KvScan'], $methods);
         $this->assertCount(1, $result);
         $this->assertSame('k1', $result[0]['key']);
     }
@@ -4168,26 +5732,28 @@ class TransactionTest extends TestCase
         $error->setNotLeader($notLeader);
 
         $cleanResponse = $this->makeScanResponse(['k1' => 'v1']);
+        $staleResponse = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
+        $staleResponse->setRegionError($error);
         $addresses = [];
         $callCount = 0;
         $this->grpc->method('call')->willReturnCallback(
-            function (string $address) use (
+            static function (
+                string $address,
+                string $svc,
+                string $method,
+            ) use (
                 &$callCount,
                 &$addresses,
-                $error,
+                $staleResponse,
                 $cleanResponse,
             ): object {
                 $callCount++;
                 $addresses[] = $address;
 
-                if ($callCount === 1) {
-                    $response = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
-                    $response->setRegionError($error);
-
-                    return $response;
-                }
-
-                return $cleanResponse;
+                return match ($method) {
+                    'KvScan' => $callCount === 1 ? $staleResponse : $cleanResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -4227,7 +5793,7 @@ class TransactionTest extends TestCase
         // The cache serves the stale region for the first resolution and the
         // retry executor's invalidation lookup, then misses so the retry
         // falls back to PD for the post-split region.
-        $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null);
+        $this->regionCache->method('getByKey')->willReturnOnConsecutiveCalls($preSplit, $preSplit, null, null, null);
         $this->regionCache->method('put');
         $this->regionCache->expects($this->atLeastOnce())->method('invalidate');
 
@@ -4242,11 +5808,14 @@ class TransactionTest extends TestCase
 
         $cleanResponse = $this->makeScanResponse(['k1' => 'v1']);
 
+        $staleResponse = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
+        $staleResponse->setRegionError($error);
+
         /** @var list<ScanRequest> $capturedRequests */
         $capturedRequests = [];
         $callCount = 0;
         $this->grpc->method('call')->willReturnCallback(
-            function (
+            static function (
                 string $address,
                 string $service,
                 string $method,
@@ -4254,7 +5823,7 @@ class TransactionTest extends TestCase
             ) use (
                 &$callCount,
                 &$capturedRequests,
-                $error,
+                $staleResponse,
                 $cleanResponse,
             ): object {
                 $callCount++;
@@ -4262,19 +5831,15 @@ class TransactionTest extends TestCase
                     $capturedRequests[] = $request;
                 }
 
-                if ($callCount === 1) {
-                    $response = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
-                    $response->setRegionError($error);
-
-                    return $response;
-                }
-
-                // The continuation over [k,z) returns no keys.
-                if ($request instanceof ScanRequest && $request->getStartKey() === 'k') {
-                    return new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
-                }
-
-                return $cleanResponse;
+                return match ($method) {
+                    'KvScan' => match (true) {
+                        $callCount === 1 => $staleResponse,
+                        // The continuation over [k,z) returns no keys.
+                        $request instanceof ScanRequest && $request->getStartKey() === 'k' => new ScanResponse(),
+                        default => $cleanResponse,
+                    },
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -4283,7 +5848,8 @@ class TransactionTest extends TestCase
 
         $this->assertCount(1, $result);
         $this->assertSame('k1', $result[0]['key']);
-        $this->assertCount(3, $capturedRequests);
+        // The empty [k,z) continuation is re-asked once (issue #512).
+        $this->assertCount(4, $capturedRequests);
 
         // The retry must use the post-split region and re-clip the range.
         $context = $capturedRequests[1]->getContext();
@@ -4341,11 +5907,35 @@ class TransactionTest extends TestCase
         $error = new \CrazyGoat\Proto\Errorpb\Error();
         $error->setMessage('epoch not match');
 
+        $staleResponse = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
+        $staleResponse->setRegionError($error);
+
+        $buildResponse = static function (mixed $request): \CrazyGoat\Proto\Kvrpcpb\ScanResponse {
+            $response = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
+            if ($request instanceof ScanRequest && $request->getStartKey() === 'k') {
+                // Continuation over the post-split [k,z).
+                $pair = new KvPair();
+                $pair->setKey('k3');
+                $pair->setValue('v3');
+                $response->setPairs([$pair]);
+            } else {
+                // Retried scan of [a,k) after the split.
+                foreach (['k1' => 'v1', 'k2' => 'v2'] as $k => $v) {
+                    $pair = new KvPair();
+                    $pair->setKey($k);
+                    $pair->setValue($v);
+                    $response->setPairs([...$response->getPairs(), $pair]);
+                }
+            }
+
+            return $response;
+        };
+
         /** @var list<ScanRequest> $capturedRequests */
         $capturedRequests = [];
         $callCount = 0;
         $this->grpc->method('call')->willReturnCallback(
-            function (
+            static function (
                 string $address,
                 string $service,
                 string $method,
@@ -4353,38 +5943,18 @@ class TransactionTest extends TestCase
             ) use (
                 &$callCount,
                 &$capturedRequests,
-                $error,
+                $staleResponse,
+                $buildResponse,
             ): object {
                 $callCount++;
                 if ($request instanceof ScanRequest) {
                     $capturedRequests[] = $request;
                 }
 
-                if ($callCount === 1) {
-                    $response = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
-                    $response->setRegionError($error);
-
-                    return $response;
-                }
-
-                $response = new \CrazyGoat\Proto\Kvrpcpb\ScanResponse();
-                if ($request instanceof ScanRequest && $request->getStartKey() === 'k') {
-                    // Continuation over the post-split [k,z).
-                    $pair = new KvPair();
-                    $pair->setKey('k3');
-                    $pair->setValue('v3');
-                    $response->setPairs([$pair]);
-                } else {
-                    // Retried scan of [a,k) after the split.
-                    foreach (['k1' => 'v1', 'k2' => 'v2'] as $k => $v) {
-                        $pair = new KvPair();
-                        $pair->setKey($k);
-                        $pair->setValue($v);
-                        $response->setPairs([...$response->getPairs(), $pair]);
-                    }
-                }
-
-                return $response;
+                return match ($method) {
+                    'KvScan' => $callCount === 1 ? $staleResponse : $buildResponse($request),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -4406,39 +5976,66 @@ class TransactionTest extends TestCase
     // Retry — budget exhaustion
     // ========================================================================
 
-    public function testExecuteWithRetryExhaustsBudgetAndThrowsOriginalException(): void
+    public function testExecuteWithRetryExhaustsBudgetAndWrapsOriginalException(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
         $originalException = new TiKvException('StaleCommand');
 
         $this->grpc->method('call')
-            ->willThrowException($originalException);
+            ->willReturnCallback(
+                static fn(string $addr, string $svc, string $method): object => match ($method) {
+                    'KvGet' => throw $originalException,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('StaleCommand');
+        $this->expectException(RetryBudgetExhaustedException::class);
 
-        $txn = $this->createTransaction(['pessimistic' => false, 'maxBackoffMs' => 1]);
-        $txn->get('key');
+        try {
+            $txn = $this->createTransaction(['pessimistic' => false, 'maxBackoffMs' => 1]);
+            $txn->get('key');
+        } catch (RetryBudgetExhaustedException $e) {
+            $this->assertSame($originalException, $e->getPrevious());
+            throw $e;
+        }
     }
 
     // ========================================================================
-    // get() — fills readSet
+    // get() — read-set tracking is opt-in
     // ========================================================================
+
+    public function testReadSetIsEmptyByDefaultAfterReads(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->testRegion);
+
+        $store = RegionFixtures::store();
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getRegion')->willReturn($this->testRegion);
+
+        $response = new GetResponse();
+        $response->setNotFound(false);
+        $response->setValue('some-value');
+        $this->grpc->method('call')->willReturn($response);
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+
+        self::assertSame('some-value', $txn->get('my-key'));
+        self::assertSame([], $txn->getReadSet());
+        self::assertSame(0, $txn->getReadSetCount());
+        self::assertSame(0, $txn->getReadSetSize());
+    }
+
 
     public function testGetPopulatesReadSet(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
@@ -4446,33 +6043,57 @@ class TransactionTest extends TestCase
         $response->setNotFound(false);
         $response->setValue('some-value');
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
-        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn = $this->createTransaction(['pessimistic' => false, 'trackReadSet' => true]);
         $txn->get('my-key');
 
+        $this->assertSame(['KvGet'], $methods);
         $this->assertArrayHasKey('my-key', $txn->getReadSet());
         $this->assertSame('some-value', $txn->getReadSet()['my-key']);
+
+        $txn->clearReadSet();
+
+        $this->assertSame([], $txn->getReadSet());
+        $this->assertSame(0, $txn->getReadSetCount());
+        $this->assertSame(0, $txn->getReadSetSize());
     }
 
     public function testGetPopulatesReadSetWithNullOnNotFound(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
 
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $store = RegionFixtures::store();
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getRegion')->willReturn($this->testRegion);
 
         $response = new GetResponse();
         $response->setNotFound(true);
 
-        $this->grpc->method('call')->willReturn($response);
+        $methods = [];
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $addr, string $svc, string $method) use (&$methods, $response): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KvGet' => $response,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            },
+        );
 
-        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn = $this->createTransaction(['pessimistic' => false, 'trackReadSet' => true]);
         $result = $txn->get('missing');
 
+        $this->assertSame(['KvGet'], $methods);
         $this->assertNull($result);
         $this->assertArrayHasKey('missing', $txn->getReadSet());
         $this->assertNull($txn->getReadSet()['missing']);
@@ -4495,12 +6116,28 @@ class TransactionTest extends TestCase
         $prewriteResponse = new \CrazyGoat\Proto\Kvrpcpb\PrewriteResponse();
         $commitResponse = new \CrazyGoat\Proto\Kvrpcpb\CommitResponse();
 
+        $lockRequests = [];
         $this->grpc->method('call')
-            ->willReturnCallback(fn(string $addr, string $svc, string $method): object => match ($method) {
-                'KvPessimisticLock' => $lockResponse,
-                'KvPrewrite' => $prewriteResponse,
-                'KvCommit' => $commitResponse,
-                default => throw new \RuntimeException("Unexpected method: $method"),
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (
+                $lockResponse,
+                $prewriteResponse,
+                $commitResponse,
+                &$lockRequests,
+            ): object {
+                if ($method === 'KvPessimisticLock') {
+                    $lockRequests[] = $request;
+                }
+                return match ($method) {
+                    'KvPessimisticLock' => $lockResponse,
+                    'KvPrewrite' => $prewriteResponse,
+                    'KvCommit' => $commitResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => true]);
@@ -4510,6 +6147,13 @@ class TransactionTest extends TestCase
         $txn->commit();
 
         $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertCount(1, $lockRequests);
+        $this->assertInstanceOf(PessimisticLockRequest::class, $lockRequests[0]);
+        $keys = [];
+        foreach ($lockRequests[0]->getMutations() as $mutation) {
+            $keys[] = $mutation->getKey();
+        }
+        $this->assertSame(['k1', 'k2', 'k3'], $keys);
     }
 
     public function testPessimisticLockSendsSingleRpcPerRegion(): void
@@ -4532,12 +6176,28 @@ class TransactionTest extends TestCase
         $prewriteResponse = new \CrazyGoat\Proto\Kvrpcpb\PrewriteResponse();
         $commitResponse = new \CrazyGoat\Proto\Kvrpcpb\CommitResponse();
 
+        $lockRequests = [];
         $this->grpc->method('call')
-            ->willReturnCallback(fn(string $addr, string $svc, string $method): object => match ($method) {
-                'KvPessimisticLock' => $lockResponse,
-                'KvPrewrite' => $prewriteResponse,
-                'KvCommit' => $commitResponse,
-                default => throw new \RuntimeException("Unexpected method: $method"),
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (
+                $lockResponse,
+                $prewriteResponse,
+                $commitResponse,
+                &$lockRequests,
+            ): object {
+                if ($method === 'KvPessimisticLock') {
+                    $lockRequests[] = $request;
+                }
+                return match ($method) {
+                    'KvPessimisticLock' => $lockResponse,
+                    'KvPrewrite' => $prewriteResponse,
+                    'KvCommit' => $commitResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => true]);
@@ -4547,6 +6207,24 @@ class TransactionTest extends TestCase
         $txn->commit();
 
         $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+
+        // One lock RPC per region, each carrying only its own region's keys:
+        // k1/k2 sit in region 1 and k4 in region 2.
+        $this->assertCount(2, $lockRequests);
+        $keysByRegion = [];
+        foreach ($lockRequests as $lockRequest) {
+            $this->assertInstanceOf(PessimisticLockRequest::class, $lockRequest);
+            $context = $lockRequest->getContext();
+            $this->assertNotNull($context);
+            $keys = [];
+            foreach ($lockRequest->getMutations() as $mutation) {
+                $keys[] = $mutation->getKey();
+            }
+            sort($keys);
+            $keysByRegion[$context->getRegionId()] = $keys;
+        }
+        ksort($keysByRegion);
+        $this->assertSame([1 => ['k1', 'k2'], 2 => ['k4']], $keysByRegion);
     }
 
     public function testPessimisticLockSetsIsFirstLockTrueOnFirstBatchOnly(): void
@@ -4793,7 +6471,7 @@ class TransactionTest extends TestCase
         $prewriteResponse = new \CrazyGoat\Proto\Kvrpcpb\PrewriteResponse();
         $commitResponse = new \CrazyGoat\Proto\Kvrpcpb\CommitResponse();
         $regionError = new \CrazyGoat\Proto\Errorpb\Error();
-        $regionError->setMessage('transient not leader');
+        $regionError->setMessage('NotLeader');
 
         // Fail the FIRST commit on region 2, then succeed.
         $region2CallCount = 0;
@@ -5580,8 +7258,10 @@ class TransactionTest extends TestCase
             endKey: '',
             peers: [],
         );
-        // Inconsistent answer: claims to cover ''.. 'a', which does not
-        // contain 'k1' — every re-resolve fails the coverage check.
+        // Inconsistent answer: claims to cover ''..'k2', which does not
+        // contain the whole key group ('k1' and 'k3') while still containing the
+        // first key 'k1' (issue #253 rejects a region that misses it) —
+        // every re-resolve fails the coverage check.
         $neverCovering = new RegionInfo(
             regionId: 1,
             leaderPeerId: 1,
@@ -5589,7 +7269,7 @@ class TransactionTest extends TestCase
             epochConfVer: 1,
             epochVersion: 5,
             startKey: '',
-            endKey: 'a',
+            endKey: 'k2',
             peers: [],
         );
 
@@ -5616,17 +7296,18 @@ class TransactionTest extends TestCase
                 string $method,
             ) use (
                 &$lockAttempts,
-                $staleResponse
-): object {
-                if ($method === 'KvPessimisticLock') {
-                    $lockAttempts++;
-                    return $staleResponse;
-                }
-                throw new \RuntimeException("Unexpected method: $method");
+                $staleResponse,
+            ): object {
+                $lockAttempts++;
+                return match ($method) {
+                    'KvPessimisticLock' => $staleResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => true]);
         $txn->set('k1', 'v1');
+        $txn->set('k3', 'v3');
 
         try {
             $txn->commit();
@@ -5700,11 +7381,11 @@ class TransactionTest extends TestCase
                 $staleResponse,
                 $okResponse,
             ): object {
-                if ($method === 'KvBatchRollback') {
-                    $rollbackRequests[] = $request;
-                    return count($rollbackRequests) === 1 ? $staleResponse : $okResponse;
-                }
-                throw new \RuntimeException("Unexpected method: $method");
+                $rollbackRequests[] = $request;
+                return match ($method) {
+                    'KvBatchRollback' => count($rollbackRequests) === 1 ? $staleResponse : $okResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -5883,11 +7564,11 @@ class TransactionTest extends TestCase
             ) use (
                 &$rollbackRequests,
             ): object {
-                if ($method === 'KvBatchRollback') {
-                    $rollbackRequests[] = $request;
-                    return new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
-                }
-                throw new \RuntimeException("Unexpected method: $method");
+                $rollbackRequests[] = $request;
+                return match ($method) {
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -5923,8 +7604,10 @@ class TransactionTest extends TestCase
             endKey: '',
             peers: [],
         );
-        // Inconsistent answer: claims to cover ''..'a', which does not
-        // contain 'k1' — every resolve fails the coverage check.
+        // Inconsistent answer: claims to cover ''..'k2', which does not
+        // contain the whole key group ('k1' and 'k3') while still containing the
+        // first key 'k1' (issue #253 rejects a region that misses it) —
+        // every resolve fails the coverage check.
         $neverCovering = new RegionInfo(
             regionId: 1,
             leaderPeerId: 1,
@@ -5932,7 +7615,7 @@ class TransactionTest extends TestCase
             epochConfVer: 1,
             epochVersion: 5,
             startKey: '',
-            endKey: 'a',
+            endKey: 'k2',
             peers: [],
         );
 
@@ -5945,10 +7628,16 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getTimestamp')->willReturn(3000);
 
         $this->grpc->method('call')
-            ->willReturnCallback(static fn(): object => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse());
+            ->willReturnCallback(
+                static fn(string $addr, string $svc, string $method): object => match ($method) {
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $txn = $this->createTransaction(['pessimistic' => false]);
         $txn->set('k1', 'v1');
+        $txn->set('k3', 'v3');
 
         try {
             $txn->rollback();
@@ -6052,6 +7741,164 @@ class TransactionTest extends TestCase
         $this->assertSame('k2', $rollbackRequests[1]->getKeys()[0]);
     }
 
+    public function testBatchRollbackRegroupsOnlyTheSignallingSubBatchAndLaterOnes(): void
+    {
+        // Issue #791: with several sub-batches per region the re-group must
+        // re-send only the signalling sub-batch and the calls dispatched after
+        // it. The earlier, already-sent sub-batch of the same region must not
+        // be duplicated, and the lookup must use dispatch order rather than
+        // the old region-ID key.
+        [$staleRegion, $splitRegion1, $splitRegion2] = $this->splitAtK4Regions();
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::gte($key, 'k4') ? $splitRegion2 : $splitRegion1,
+        );
+        // The initial grouping resolves the pre-split region; every later
+        // grouping (the re-group) sees the two split regions.
+        $scanCalls = 0;
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            static function () use (&$scanCalls, $staleRegion, $splitRegion1, $splitRegion2): array {
+                $scanCalls++;
+                return $scanCalls === 1 ? [$staleRegion] : [$splitRegion1, $splitRegion2];
+            },
+        );
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $rollbackRequests = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                object $request,
+            ) use (
+                &$rollbackRequests,
+            ): object {
+                if ($method === 'KvBatchRollback') {
+                    $rollbackRequests[] = $request;
+                }
+                return match ($method) {
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => false, 'maxTxnBatchCount' => 2]);
+        foreach (['k1', 'k2', 'k3', 'k4'] as $index => $key) {
+            $txn->set($key, 'v' . $index);
+        }
+        $txn->rollback();
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        // Fan-out 1 sends [k1, k2] and the [k3, k4] call signals the split.
+        // The re-group sends [k3] (region 1) and [k4] (region 2), so the
+        // already-sent [k1, k2] is not repeated.
+        $this->assertCount(3, $rollbackRequests);
+
+        $sentKeys = [];
+        foreach ($rollbackRequests as $request) {
+            $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\BatchRollbackRequest::class, $request);
+            foreach ($request->getKeys() as $key) {
+                $sentKeys[] = $key;
+            }
+        }
+        $this->assertSame(['k1', 'k2', 'k3', 'k4'], $sentKeys);
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\BatchRollbackRequest::class, $rollbackRequests[0]);
+        $this->assertSame(1, $rollbackRequests[0]->getContext()?->getRegionId());
+        $this->assertSame(['k1', 'k2'], iterator_to_array($rollbackRequests[0]->getKeys()));
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\BatchRollbackRequest::class, $rollbackRequests[1]);
+        $this->assertSame(1, $rollbackRequests[1]->getContext()?->getRegionId());
+        $this->assertSame(['k3'], iterator_to_array($rollbackRequests[1]->getKeys()));
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\BatchRollbackRequest::class, $rollbackRequests[2]);
+        $this->assertSame(2, $rollbackRequests[2]->getContext()?->getRegionId());
+        $this->assertSame(['k4'], iterator_to_array($rollbackRequests[2]->getKeys()));
+    }
+
+    public function testPessimisticRollbackRegroupsOnlyTheSignallingSubBatchAndLaterOnes(): void
+    {
+        // Issue #791: the same sub-batch-scoped re-group through
+        // pessimisticRollbackAll().
+        [$staleRegion, $splitRegion1, $splitRegion2] = $this->splitAtK4Regions();
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->regionCache->method('invalidate');
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::gte($key, 'k4') ? $splitRegion2 : $splitRegion1,
+        );
+        $scanCalls = 0;
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            static function () use (&$scanCalls, $staleRegion, $splitRegion1, $splitRegion2): array {
+                $scanCalls++;
+                return $scanCalls === 1 ? [$staleRegion] : [$splitRegion1, $splitRegion2];
+            },
+        );
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+
+        $rollbackRequests = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+                object $request,
+            ) use (
+                &$rollbackRequests,
+            ): object {
+                if ($method === 'KVPessimisticRollback') {
+                    $rollbackRequests[] = $request;
+                }
+                return match ($method) {
+                    'KVPessimisticRollback' => new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse(),
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => true, 'maxTxnBatchCount' => 2]);
+        foreach (['k1', 'k2', 'k3', 'k4'] as $index => $key) {
+            $txn->set($key, 'v' . $index);
+        }
+        $txn->rollback();
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        // Same partition as the batch-rollback test: [k1, k2] then the
+        // re-grouped [k3] and [k4].
+        $this->assertCount(3, $rollbackRequests);
+
+        $sentKeys = [];
+        foreach ($rollbackRequests as $request) {
+            $this->assertInstanceOf(
+                \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackRequest::class,
+                $request,
+            );
+            foreach ($request->getKeys() as $key) {
+                $sentKeys[] = $key;
+            }
+        }
+        $this->assertSame(['k1', 'k2', 'k3', 'k4'], $sentKeys);
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackRequest::class, $rollbackRequests[0]);
+        $this->assertSame(1, $rollbackRequests[0]->getContext()?->getRegionId());
+        $this->assertSame(['k1', 'k2'], iterator_to_array($rollbackRequests[0]->getKeys()));
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackRequest::class, $rollbackRequests[1]);
+        $this->assertSame(1, $rollbackRequests[1]->getContext()?->getRegionId());
+        $this->assertSame(['k3'], iterator_to_array($rollbackRequests[1]->getKeys()));
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackRequest::class, $rollbackRequests[2]);
+        $this->assertSame(2, $rollbackRequests[2]->getContext()?->getRegionId());
+        $this->assertSame(['k4'], iterator_to_array($rollbackRequests[2]->getKeys()));
+    }
+
     public function testPessimisticRollbackGivesUpAfterTooManyRegroups(): void
     {
         // Issue #505: the regroup cap applies to pessimisticRollbackAll()
@@ -6073,7 +7920,7 @@ class TransactionTest extends TestCase
             epochConfVer: 1,
             epochVersion: 5,
             startKey: '',
-            endKey: 'a',
+            endKey: 'k2',
             peers: [],
         );
 
@@ -6094,6 +7941,7 @@ class TransactionTest extends TestCase
 
         $txn = $this->createTransaction(['pessimistic' => true]);
         $txn->set('k1', 'v1');
+        $txn->set('k3', 'v3');
 
         try {
             $txn->rollback();
@@ -6121,7 +7969,12 @@ class TransactionTest extends TestCase
         $this->pdClient->method('getTimestamp')->willReturn(3000);
     }
 
-    public function testFailedRollbackIsRetryableButBlocksWritesAndCommit(): void
+    /**
+     * Issue #231 (TXN-26): a rollback whose RPC fails is still terminal. The
+     * status must read RolledBack, the buffered write set must be dropped, and
+     * the destructor must not repeat the failing rollback.
+     */
+    public function testFailedRollbackLeavesTransactionTerminalAndDestructorDoesNotRetry(): void
     {
         $this->setUpRollbackRegionMocking();
 
@@ -6139,13 +7992,12 @@ class TransactionTest extends TestCase
                 &$rollbackCalls,
                 $errorResponse,
             ): object {
-                if ($method !== 'KvBatchRollback') {
-                    throw new \RuntimeException("Unexpected method: $method");
-                }
-
-                return $rollbackCalls++ === 0
-                    ? $errorResponse
-                    : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+                return match ($method) {
+                    'KvBatchRollback' => $rollbackCalls++ === 0
+                        ? $errorResponse
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -6156,25 +8008,84 @@ class TransactionTest extends TestCase
             $txn->rollback();
             $this->fail('Expected TransactionConflictException was not thrown');
         } catch (TransactionConflictException) {
-            $this->assertSame(TransactionStatus::Active, $txn->getStatus());
+            // The exception still propagates to the caller.
         }
 
-        try {
-            $txn->set('other', 'value');
-            $this->fail('Writes must be blocked after rollback starts');
-        } catch (InvalidStateException $e) {
-            $this->assertStringContainsString('rollback', $e->getMessage());
-        }
-
-        try {
-            $txn->commit();
-            $this->fail('Commit must be blocked after rollback starts');
-        } catch (InvalidStateException $e) {
-            $this->assertStringContainsString('rollback', $e->getMessage());
-        }
-
-        $txn->rollback();
         $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame([], $txn->getWriteSet());
+        $this->assertNull($txn->getCommitTs());
+        $this->assertSame(1, $rollbackCalls);
+
+        // The destructor sees a terminal transaction and issues no second
+        // rollback for the same failed cleanup.
+        $txn->__destruct();
+        $this->assertSame(1, $rollbackCalls);
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+    }
+
+    /**
+     * Issue #287 (GRPC-28): the destructor's rollback failure is logged
+     * through a guard, so a logger that throws cannot replace it with a
+     * fatal error from the destructor.
+     */
+    public function testDestructorSwallowsAThrowingLoggerWhenRollbackFails(): void
+    {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+        $keyError = new KeyError();
+        $keyError->setAbort('simulated rollback failure');
+        $errorResponse->setError($keyError);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'KvBatchRollback' => $errorResponse,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $txn = $this->createTransaction([
+            'pessimistic' => false,
+            'logger' => new ThrowingLogger(),
+        ]);
+        $txn->set('key', 'value');
+
+        $txn->__destruct();
+
+        // The throwing logger must not escape the destructor; the failed
+        // rollback still leaves the transaction terminal (issue #231).
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+    }
+
+    /**
+     * Issue #287 (GRPC-28): a rollback is a network round trip, so the
+     * destructor skips it once PHP is shutting down. The transaction keeps
+     * its locks until the lock TTL expires instead of calling into ext-grpc
+     * during module shutdown.
+     */
+    public function testDestructorSkipsRollbackDuringShutdown(): void
+    {
+        $this->grpc->expects($this->never())->method('call');
+        $logger = new RecordingLogger();
+
+        ShutdownState::markShutdown();
+        try {
+            $txn = $this->createTransaction([
+                'pessimistic' => false,
+                'logger' => $logger,
+            ]);
+            $txn->set('key', 'value');
+
+            $txn->__destruct();
+
+            $this->assertSame(TransactionStatus::Active, $txn->getStatus());
+            $this->assertContains('Transaction rollback skipped during shutdown', $logger->messages);
+
+            // Destroy the object while the flag is still set, so the second
+            // destructor run also stays off the network.
+            unset($txn);
+        } finally {
+            ShutdownState::resetForTests();
+        }
     }
 
     public function testRollbackEncounteringLockResolvesItAndRetries(): void
@@ -6258,14 +8169,14 @@ class TransactionTest extends TestCase
                 string $method,
             ) use (
                 &$batchRollbackCalls,
-                $errorResponse
-): object {
-                if ($method === 'KvBatchRollback') {
-                    return $batchRollbackCalls++ === 0
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KvBatchRollback' => $batchRollbackCalls++ === 0
                         ? $errorResponse
-                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
-                }
-                throw new \RuntimeException("Unexpected method: $method");
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => false]);
@@ -6304,6 +8215,49 @@ class TransactionTest extends TestCase
         }
     }
 
+    public function testRollbackAbortWinsOverCompatibilityRetryable(): void
+    {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+        $keyError = new KeyError();
+        $keyError->setAbort('simulated abort');
+        $keyError->setRetryable('simulated retryable');
+        $errorResponse->setError($keyError);
+
+        $batchRollbackCalls = 0;
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$batchRollbackCalls,
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KvBatchRollback' => $batchRollbackCalls++ === 0
+                        ? $errorResponse
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('key1', 'value1');
+
+        try {
+            $txn->rollback();
+            $this->fail('Expected TransactionConflictException was not thrown');
+        } catch (TransactionConflictException $e) {
+            $this->assertStringContainsString('Abort during rollback', $e->getMessage());
+        }
+
+        // A fatal abort is checked before the compatibility string, so the
+        // co-set `retryable` must not cause a retry.
+        $this->assertSame(1, $batchRollbackCalls);
+    }
+
     public function testPessimisticRollbackErrorsAreHandled(): void
     {
         $this->setUpRollbackRegionMocking();
@@ -6321,17 +8275,15 @@ class TransactionTest extends TestCase
                 string $method,
             ) use (
                 &$pessimisticRollbackCalls,
-                $errorResponse
-): object {
-                if ($method === 'KVPessimisticRollback') {
-                    return $pessimisticRollbackCalls++ === 0
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KVPessimisticRollback' => $pessimisticRollbackCalls++ === 0
                         ? $errorResponse
-                        : new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse();
-                }
-                if ($method === 'KvBatchRollback') {
-                    return new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
-                }
-                throw new \RuntimeException("Unexpected method: $method");
+                        : new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse(),
+                    'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             });
 
         $txn = $this->createTransaction(['pessimistic' => true]);
@@ -6344,5 +8296,262 @@ class TransactionTest extends TestCase
 
         $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
         $this->assertSame(2, $pessimisticRollbackCalls);
+    }
+
+    /**
+     * @return array<string, array{0: callable(KeyError): void}>
+     */
+    public static function alreadyGoneRollbackKeyErrorProvider(): array
+    {
+        return [
+            'txn_not_found' => [
+                static function (KeyError $error): void {
+                    $error->setTxnNotFound(new TxnNotFound());
+                },
+            ],
+            'txn_lock_not_found' => [
+                static function (KeyError $error): void {
+                    $error->setTxnLockNotFound(new TxnLockNotFound());
+                },
+            ],
+            // Newer TiKV co-sets the compatibility string with the structured
+            // variant; the structured variant must win (review point 1).
+            'txn_lock_not_found + retryable' => [
+                static function (KeyError $error): void {
+                    $error->setTxnLockNotFound(new TxnLockNotFound());
+                    $error->setRetryable('txn lock not found');
+                },
+            ],
+        ];
+    }
+
+    /**
+     * The two "already gone" variants are the only rollback KeyErrors that
+     * mean there is nothing left to clean up (issue #559).
+     *
+     * @param callable(KeyError): void $setVariant
+     */
+    #[DataProvider('alreadyGoneRollbackKeyErrorProvider')]
+    public function testRollbackTreatsAlreadyGoneKeyErrorAsConfirmedRollback(
+        callable $setVariant,
+    ): void {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+        $keyError = new KeyError();
+        $setVariant($keyError);
+        $errorResponse->setError($keyError);
+
+        $batchRollbackCalls = 0;
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$batchRollbackCalls,
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KvBatchRollback' => $batchRollbackCalls++ === 0
+                        ? $errorResponse
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('key1', 'value1');
+
+        // The lock is already gone, so the error confirms the rollback
+        // instead of triggering a retry.
+        $txn->rollback();
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame(1, $batchRollbackCalls);
+        $this->assertSame([], $txn->getWriteSet());
+    }
+
+    /**
+     * @return array<string, array{0: KeyError, 1: string}>
+     */
+    public static function unrecognisedRollbackKeyErrorProvider(): array
+    {
+        $primaryMismatch = new KeyError();
+        $primaryMismatch->setPrimaryMismatch(new PrimaryMismatch());
+
+        return [
+            'empty payload' => [new KeyError(), 'unknown error'],
+            'primary_mismatch' => [$primaryMismatch, 'PrimaryMismatch'],
+        ];
+    }
+
+    /**
+     * A rollback response carrying a variant the client does not handle must
+     * not be reported as a successful rollback (issue #559).
+     */
+    #[DataProvider('unrecognisedRollbackKeyErrorProvider')]
+    public function testRollbackUnrecognisedKeyErrorFailsClosed(KeyError $keyError, string $description): void
+    {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+        $errorResponse->setError($keyError);
+
+        $batchRollbackCalls = 0;
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$batchRollbackCalls,
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KvBatchRollback' => $batchRollbackCalls++ === 0
+                        ? $errorResponse
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('key1', 'value1');
+
+        try {
+            $txn->rollback();
+            $this->fail('Expected TiKvException was not thrown');
+        } catch (TiKvException $e) {
+            $this->assertSame(TiKvException::class, $e::class);
+            $this->assertSame('Rollback failed: ' . $description, $e->getMessage());
+        }
+
+        // A fatal variant is not retried, and the attempted rollback still
+        // makes the transaction terminal (issue #231): the buffered write set
+        // is dropped and a second rollback is rejected without an RPC.
+        $this->assertSame(1, $batchRollbackCalls);
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame([], $txn->getWriteSet());
+
+        try {
+            $txn->rollback();
+            $this->fail('A failed rollback must not be retried');
+        } catch (InvalidStateException $e) {
+            $this->assertSame('Transaction is not active', $e->getMessage());
+        }
+        $this->assertSame(1, $batchRollbackCalls);
+    }
+
+    /**
+     * @return array<string, array{0: KeyError}>
+     */
+    public static function rollbackConflictKeyErrorProvider(): array
+    {
+        $conflict = new KeyError();
+        $conflict->setConflict(new WriteConflict());
+
+        $conflictWithRetryable = new KeyError();
+        $conflictWithRetryable->setConflict(new WriteConflict());
+        $conflictWithRetryable->setRetryable('write conflict');
+
+        return [
+            'conflict' => [$conflict],
+            'conflict + retryable' => [$conflictWithRetryable],
+        ];
+    }
+
+    /**
+     * TiKV co-sets the compatibility `retryable` string with `conflict`; the
+     * structured variant must win and fail as a write conflict instead of
+     * entering the retry loop (review point 1).
+     */
+    #[DataProvider('rollbackConflictKeyErrorProvider')]
+    public function testRollbackConflictFailsAsTransactionConflict(KeyError $keyError): void
+    {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse();
+        $errorResponse->setError($keyError);
+
+        $batchRollbackCalls = 0;
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$batchRollbackCalls,
+                $errorResponse,
+            ): object {
+                return match ($method) {
+                    'KvBatchRollback' => $batchRollbackCalls++ === 0
+                        ? $errorResponse
+                        : new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('key1', 'value1');
+
+        try {
+            $txn->rollback();
+            $this->fail('Expected TransactionConflictException was not thrown');
+        } catch (TransactionConflictException $e) {
+            $this->assertSame('Write conflict during rollback', $e->getMessage());
+        }
+
+        // The structured conflict is fatal: the co-set `retryable` string
+        // must not turn it into a retry loop. The attempted rollback is still
+        // terminal (issue #231).
+        $this->assertSame(1, $batchRollbackCalls);
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame([], $txn->getWriteSet());
+    }
+
+    public function testPessimisticRollbackUnrecognisedKeyErrorFailsClosedBeforeBatchRollback(): void
+    {
+        $this->setUpRollbackRegionMocking();
+
+        $errorResponse = new \CrazyGoat\Proto\Kvrpcpb\PessimisticRollbackResponse();
+        $keyError = new KeyError();
+        $keyError->setPrimaryMismatch(new PrimaryMismatch());
+        $errorResponse->setErrors([$keyError]);
+
+        $methods = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $addr,
+                string $svc,
+                string $method,
+            ) use (
+                &$methods,
+                $errorResponse,
+            ): object {
+                $methods[] = $method;
+                return match ($method) {
+                    'KVPessimisticRollback' => $errorResponse,
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
+            });
+
+        $txn = $this->createTransaction(['pessimistic' => true]);
+        $txn->set('key1', 'value1');
+
+        try {
+            $txn->rollback();
+            $this->fail('Expected TiKvException was not thrown');
+        } catch (TiKvException $e) {
+            $this->assertSame(TiKvException::class, $e::class);
+            $this->assertSame('Rollback failed: PrimaryMismatch', $e->getMessage());
+        }
+
+        // The pessimistic rollback failed before the batch rollback was
+        // attempted, the variant was not retried, and the transaction is
+        // still terminal (issue #231).
+        $this->assertSame(['KVPessimisticRollback'], $methods);
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame([], $txn->getWriteSet());
     }
 }

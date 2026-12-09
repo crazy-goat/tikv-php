@@ -7,10 +7,13 @@ namespace CrazyGoat\TiKV\Tests\Unit\Grpc;
 use CrazyGoat\Proto\Kvrpcpb\RawGetRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawGetResponse;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClient;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Tests\Unit\Region\TestLogger;
+use CrazyGoat\TiKV\Tests\Unit\Support\ThrowingLogger;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LogLevel;
 
@@ -40,9 +43,14 @@ class GrpcClientTest extends TestCase
 
     public function testCloseIsIdempotent(): void
     {
+        $channel = $this->createMock(\Grpc\Channel::class);
+        $channel->expects($this->once())->method('close');
+        $this->injectChannels(['addr:1' => $channel]);
+
         $this->client->close();
         $this->client->close();
-        $this->expectNotToPerformAssertions();
+
+        $this->assertSame([], $this->readChannels());
     }
 
     public function testCallAfterCloseThrowsInvalidStateException(): void
@@ -79,6 +87,41 @@ class GrpcClientTest extends TestCase
             \CrazyGoat\Proto\Kvrpcpb\RawGetResponse::class,
             timeoutMs: 1000,
         );
+    }
+
+    /**
+     * A non-positive timeout is a configuration error (issue #276, GRPC-17):
+     * it used to produce an infinite deadline, which the gRPC C core never
+     * expires and PHP cannot interrupt.
+     */
+    #[DataProvider('provideNonPositiveTimeouts')]
+    public function testCallWithANonPositiveTimeoutThrows(int $timeoutMs): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(sprintf('timeoutMs must be greater than 0, got %d', $timeoutMs));
+
+        $request = new \CrazyGoat\Proto\Kvrpcpb\RawGetRequest();
+        $request->setKey('test');
+
+        $this->client->call(
+            '127.0.0.1:20160',
+            'tikvpb.Tikv',
+            'RawGet',
+            $request,
+            \CrazyGoat\Proto\Kvrpcpb\RawGetResponse::class,
+            timeoutMs: $timeoutMs,
+        );
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function provideNonPositiveTimeouts(): array
+    {
+        return [
+            'zero' => [0],
+            'negative' => [-1],
+        ];
     }
 
     public function testCloseContinuesAfterChannelCloseThrows(): void
@@ -126,6 +169,8 @@ class GrpcClientTest extends TestCase
 
         $this->client->close();
         $this->client->close();
+
+        $this->assertSame([], $this->readChannels());
     }
 
     public function testDefaultMaxChannels(): void
@@ -277,6 +322,36 @@ class GrpcClientTest extends TestCase
         $this->assertSame(2, $client->getChannelCount());
 
         $client->__destruct();
+        $this->assertSame(0, $client->getChannelCount());
+    }
+
+    /**
+     * Issue #287 (GRPC-28): a channel whose close() throws is logged, and a
+     * logger that is unusable during shutdown must not turn that into a
+     * fatal error from the destructor.
+     */
+    public function testDestructorSwallowsAThrowingLoggerWhenAChannelCloseFails(): void
+    {
+        $client = new GrpcClient(new ThrowingLogger());
+
+        $channel = $this->createMock(\Grpc\Channel::class);
+        $channel->expects($this->once())
+            ->method('close')
+            ->willThrowException(new \RuntimeException('channel already released'));
+
+        $now = microtime(true);
+        $prop = new \ReflectionProperty(GrpcClient::class, 'channels');
+        $prop->setValue($client, [
+            '127.0.0.1:20160' => [
+                'channel' => $channel,
+                'lastUsed' => $now,
+                'createdAt' => $now,
+                'inFlight' => 0,
+            ],
+        ]);
+
+        $client->__destruct();
+
         $this->assertSame(0, $client->getChannelCount());
     }
 

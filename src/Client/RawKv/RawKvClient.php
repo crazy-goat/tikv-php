@@ -9,17 +9,27 @@ use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsMultiplexer;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
+use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
+use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
+use CrazyGoat\TiKV\Client\Codec\CodecV2;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\ConnectionFactory;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\HealthCheckException;
+use CrazyGoat\TiKV\Client\Exception\IngestTooLargeException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
+use CrazyGoat\TiKV\Client\Exception\InvalidStoreAddressException;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
+use CrazyGoat\TiKV\Client\Exception\PdException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\StoreNotFoundException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\ApiV2GrpcClient;
 use CrazyGoat\TiKV\Client\Grpc\GrpcBatchCommandsTransport;
@@ -28,15 +38,75 @@ use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
+use CrazyGoat\TiKV\Client\Observability\SafeLogging;
+use CrazyGoat\TiKV\Client\Region\RegionCacheWarmer;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
+/**
+ * RawKV client.
+ *
+ * ## Exceptions shared by region-resolved operations
+ *
+ * A method that resolves a region or a store through PD can additionally
+ * throw {@see PdException} (PD answered with an application-level error such
+ * as NOT_BOOTSTRAPPED), {@see InvalidStoreAddressException} (PD returned a
+ * store address outside the configured policy) and the base
+ * {@see TiKvException} (a fail-closed internal error). This applies to a
+ * resolution that runs before a batch fan-out; a resolution that runs inside
+ * {@see \CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor} reports its failure
+ * through {@see BatchPartialFailureException} instead. A per-pair `KeyError`
+ * on a scan response (and on a multiplexed batch-get response) is raised as
+ * {@see \CrazyGoat\TiKV\Client\Exception\KeyErrorException} (a TiKvException
+ * subclass). With `options['apiVersion'] => 2`, every operation that sends or
+ * decodes a key can also throw
+ * {@see \CrazyGoat\TiKV\Client\Exception\KeyOutOfBoundsException} when the
+ * key is outside the configured keyspace. Those types are not repeated on
+ * every method below.
+ *
+ * ## Retry budget and missing stores
+ *
+ * A method that runs its operation directly through the internal
+ * {@see RetryExecutor} declares {@see RetryBudgetExhaustedException} (the
+ * attempt cap or the wall-clock deadline was exhausted) and
+ * {@see StoreNotFoundException} (PD no longer knows the store backing the
+ * region).
+ *
+ * The fanned-out batch and range operations (`batchGet()`, `batchPut()`,
+ * `batchDelete()`, `batchScan()`, `deleteRange()`, `deletePrefix()` and
+ * `checksum()`) run their per-region retrying futures through
+ * {@see \CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor}, which reports every
+ * TiKvException — including a region's `RetryBudgetExhaustedException` or
+ * `StoreNotFoundException` — inside {@see BatchPartialFailureException}. They
+ * declare the wrapper for those per-region failures; inspect
+ * `getRegionErrors()` for the cause. With
+ * `options['batchCommands']` enabled, the multiplexed entry setup resolves
+ * store addresses before that wrapper and can still throw
+ * `StoreNotFoundException` directly.
+ *
+ * `ingest()` runs each region group through {@see RetryExecutor} with a fresh
+ * budget per group, so it can throw {@see RetryBudgetExhaustedException}
+ * directly (when no region group had been applied yet) or wrap a failure in
+ * {@see \CrazyGoat\TiKV\Client\Exception\IngestPartialFailureException} once
+ * at least one group has landed. The store-mode switch fan-out still reports
+ * its failures through {@see BatchPartialFailureException}; a missing store
+ * during region resolution is retried and, when fatal, escapes directly.
+ */
 final class RawKvClient
 {
-    public const MAX_SCAN_LIMIT = 10240;
+    /**
+     * Maximum rows per scan RPC, and the upper bound on a `ScanIterator`
+     * `batchSize`. Kept as an alias of the canonical
+     * {@see RawKvScanner::MAX_SCAN_LIMIT} so the public iterator bound and the
+     * wire-enforced scan bound cannot drift apart.
+     */
+    public const MAX_SCAN_LIMIT = RawKvScanner::MAX_SCAN_LIMIT;
 
     public const MAX_BATCH_LIMIT = 512;
 
@@ -52,18 +122,23 @@ final class RawKvClient
 
     public const MIN_KEY_SIZE = 1;
 
-    public const OP_READ = 'read';
-    public const OP_WRITE = 'write';
-    public const OP_BATCH_READ = 'batch_read';
-    public const OP_BATCH_WRITE = 'batch_write';
-    public const OP_SCAN = 'scan';
-    public const OP_DELETE_RANGE = 'delete_range';
-    public const OP_CHECKSUM = 'checksum';
-    public const OP_INGEST = 'ingest';
-
     public const OPT_TIMEOUT = 'timeout';
+    /**
+     * Slow-operation logging thresholds; see {@see SlowLogConfig}. The
+     * measured operation types are the cases of
+     * {@see \CrazyGoat\TiKV\Client\Grpc\SlowLogOperation}, which is the
+     * single source of truth for the vocabulary (issue #701).
+     */
     public const OPT_SLOW_LOG = 'slowLog';
     public const OPT_METRICS = 'metrics';
+
+    /**
+     * Structured tracing callback (issue #434, GAP-20): an instance of
+     * {@see \CrazyGoat\TiKV\Client\Observability\TraceEventInterface}. The
+     * transport emits one event pair per gRPC call; RawKV has no client-side
+     * phase events of its own.
+     */
+    public const OPT_TRACER = 'tracer';
 
     /** API protocol version: 0/1 (V1, default) or 2 (keyspace-aware). */
     public const OPT_API_VERSION = 'apiVersion';
@@ -104,6 +179,19 @@ final class RawKvClient
     public const OPT_RETRY_DEADLINE = 'retryDeadlineMs';
 
     /**
+     * options[] key for a custom error classifier (issue #719): a callable
+     * `TiKvException -> RetryVerdict` consulted by every retry loop this
+     * client runs, after any internal per-call classifier and before the
+     * built-in {@see \CrazyGoat\TiKV\Client\Retry\ErrorClassifier}. Return
+     * {@see \CrazyGoat\TiKV\Client\Retry\RetryVerdict::retry()} to retry with
+     * a chosen backoff, {@see \CrazyGoat\TiKV\Client\Retry\RetryVerdict::fatal()}
+     * to stop, or {@see \CrazyGoat\TiKV\Client\Retry\RetryVerdict::pass()} to
+     * fall through to the built-in classification. Omitted or null (the
+     * default) keeps the built-in behaviour unchanged.
+     */
+    public const OPT_RETRY_CLASSIFIER = 'retryClassifier';
+
+    /**
      * options[] key for the maximum number of simultaneously in-flight
      * requests used by the fanned-out batch and range operations (batchGet,
      * batchPut, batchDelete, deleteRange, checksum, batchScan, SST ingest
@@ -119,6 +207,18 @@ final class RawKvClient
      * the leader.
      */
     public const OPT_REPLICA_READ = 'replicaRead';
+
+    /**
+     * options[] key for the optional `kvrpcpb.Context` control fields
+     * (issue #426, GAP-12): a
+     * {@see \CrazyGoat\TiKV\Client\Region\RequestContextOptions} instance
+     * carrying the isolation level, not-fill-cache flag, server-side
+     * max-execution duration, request source, resource group tag, busy
+     * threshold and resource group name applied to every request this
+     * client sends. Omitted or null (the default) applies none of them and
+     * leaves the serialized Context unchanged.
+     */
+    public const OPT_REQUEST_CONTEXT = 'requestContext';
 
     /**
      * options[] key for the maximum number of rows an unbounded scan
@@ -150,6 +250,46 @@ final class RawKvClient
      */
     public const OPT_BATCH_COMMANDS = 'batchCommands';
 
+    /**
+     * options[] key for the region-cache refresh interval in milliseconds
+     * (issue #425). A long-running worker calls
+     * {@see RawKvClient::refreshRegionCache()} from its own tick; the method
+     * performs at most one refresh per interval. 0 (the default) disables the
+     * throttled refresh entirely, so nothing changes for an application that
+     * does not opt in; a forced refresh still works. Must be >= 0.
+     */
+    public const OPT_REGION_CACHE_REFRESH_MS = 'regionCacheRefreshMs';
+
+    /** Default region-cache refresh interval: disabled (issue #425). */
+    public const DEFAULT_REGION_CACHE_REFRESH_MS = RegionCacheWarmer::DEFAULT_REFRESH_INTERVAL_MS;
+
+    /**
+     * options[] key for the resource group every request belongs to (issue
+     * #427). Set on `Context.resource_control_context.resource_group_name`.
+     * Default: unset = no resource-control fields are sent. The name must be
+     * 1 to 64 characters of letters, digits, underscores or hyphens.
+     *
+     * @see ResourceControl
+     */
+    public const OPT_RESOURCE_GROUP = ResourceControl::OPTION_RESOURCE_GROUP;
+
+    /**
+     * options[] key for an opaque resource-group tag (issue #427), carried on
+     * `Context.resource_group_tag` for query attribution. Default: unset =
+     * the field is not sent. Must be a non-empty string.
+     */
+    public const OPT_RESOURCE_GROUP_TAG = ResourceControl::OPTION_RESOURCE_GROUP_TAG;
+
+    /**
+     * options[] key for the maximum payload bytes (keys plus values) of one
+     * `ingest()` call (issue #297). `0` (the default) means unlimited.
+     * Exceeding the limit throws
+     * {@see \CrazyGoat\TiKV\Client\Exception\IngestTooLargeException} before
+     * the cluster is switched into import mode and before any RPC is issued,
+     * so the caller can split the payload into smaller batches.
+     */
+    public const OPT_MAX_INGEST_SIZE = 'maxIngestSize';
+
     /** Default bound on in-flight requests for fanned-out batch and range operations. */
     public const DEFAULT_MAX_CONCURRENCY = BatchAsyncExecutor::DEFAULT_MAX_CONCURRENCY;
 
@@ -170,8 +310,28 @@ final class RawKvClient
     private readonly SstIngestor $ingestor;
         /** Wall-clock deadline (ms) applied to every RetryExecutor this client builds. */
     private readonly int $retryDeadlineMs;
+
+    /**
+     * Custom classifier (issue #719) applied by every RetryExecutor this
+     * client builds, or null for the built-in classification only. Normalised
+     * to a Closure because `callable` is not a legal property type.
+     *
+     * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
+     */
+    private readonly ?Closure $retryClassifier;
+
     /** Max in-flight requests for fanned-out batch and range operations (#295, #264). */
     private readonly int $maxConcurrency;
+
+    /** Opt-in region-cache refresh and preload (#425). */
+    private readonly RegionCacheWarmer $regionCacheWarmer;
+
+    /**
+     * The resolver every component of this client shares, so per-store
+     * health state learned by one retry loop is visible to the next
+     * (issue #424).
+     */
+    private readonly RegionResolver $regionResolver;
 
     /**
      * @param string[] $pdEndpoints
@@ -182,8 +342,29 @@ final class RawKvClient
      *        'grpc' (gRPC channel arguments) and 'grpcClient' (a transport
      *        built by the application — the client uses it and never closes
      *        it, so one transport can be shared with other clients).
+     *        'retryClassifier' (a callable `TiKvException -> RetryVerdict`,
+     *        issue #719) extends or overrides the built-in error
+     *        classification for every retry loop the client builds; a
+     *        `RetryVerdict::pass()` falls through to it. See
+     *        {@see self::OPT_RETRY_CLASSIFIER}.
+     *        'grpcClient' is mutually exclusive with the five options that
+     *        configure the transport the factory would otherwise build
+     *        ('tls', 'allowInsecure', 'maxChannels', 'idleTtlMs', 'grpc'):
+     *        when `grpcClient` is a `GrpcClientInterface`, combining it with
+     *        any of them throws `InvalidArgumentException`, because those
+     *        options configure a transport `create()` does not build, and
+     *        silently ignoring them would misrepresent the connection (for
+     *        example, a caller could believe TLS is enforced). Configure them
+     *        on the transport passed in.
      *
-     * @throws InvalidArgumentException if PD endpoints array is empty
+     * @throws InvalidArgumentException if PD endpoints array is empty or an
+     *         option value is invalid, or if 'grpcClient' is combined with one
+     *         of the transport options listed above
+     * @throws PdException When the API V2 keyspace lookup gets a PD
+     *         application-level error
+     * @throws GrpcException When the API V2 keyspace lookup fails at the
+     *         transport level
+     * @throws TiKvException When the API V2 keyspace lookup fails closed
      */
     public static function create(
         array $pdEndpoints,
@@ -218,9 +399,42 @@ final class RawKvClient
             maxScanRows: self::resolveMaxScanRows($options),
             batchCommands: self::resolveBatchCommands($options),
             ownsGrpcClient: $bundle->ownsGrpcClient,
+            codec: $bundle->codec,
+            regionCacheRefreshMs: self::resolveRegionCacheRefreshMs($options),
+            maxIngestSize: self::resolveMaxIngestSize($options),
+            storeCache: $bundle->storeCache,
+            requestContext: self::resolveRequestContext($options),
+            resourceControl: self::resolveResourceControl($options),
+            // ConnectionFactory always builds the PD client, even when the
+            // transport is injected through options['grpcClient'], so
+            // create() owns it on every path. If the factory ever accepts an
+            // injected PD client, this flag must follow the bundle the way
+            // ownsGrpcClient does (issue #204).
+            ownsPdClient: true,
+            retryClassifier: self::resolveRetryClassifier($options),
         );
     }
 
+    /**
+     * Build a client from an existing PD client and transport.
+     *
+     * ## Connection ownership
+     *
+     * A client closes only the connections it owns. This constructor accepts
+     * connections the caller already created, so it treats them as externally
+     * owned and neither `close()` nor `__destruct()` closes them (issue #204).
+     * Sharing one `PdClientInterface` and one `GrpcClientInterface` between
+     * several clients is therefore safe: destroying one client cannot close
+     * the channels the others still use.
+     *
+     * Pass `ownsGrpcClient: true` and/or `ownsPdClient: true` to transfer
+     * ownership explicitly; the client then closes the matching dependency in
+     * `close()`. `RawKvClient::create()` builds the whole bundle itself and
+     * sets both flags accordingly.
+     *
+     * @throws InvalidArgumentException When retryDeadlineMs, maxConcurrency or
+     *         maxScanRows is out of range
+     */
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
@@ -254,17 +468,83 @@ final class RawKvClient
         /**
          * Whether this client owns the gRPC transport and may close it.
          *
-         * true (the default) for a client that built the transport itself —
-         * and for a client assembled by hand, which therefore closes the
-         * transport it was given (issue #204 tracks the change to close only
-         * what a client owns).
-         * false when the transport was supplied by the application
-         * (options['grpcClient']): the application stays its owner, so the
-         * client never closes it and the same transport can be shared with
-         * other clients.
+         * false (the default) for a client assembled by hand: the caller
+         * supplied the transport, so the caller keeps it open and may share
+         * it with other clients. true when the client built the transport
+         * itself (or when the caller explicitly transfers ownership).
+         * A transport supplied through `options['grpcClient']` is never owned
+         * by the client, so the application stays its owner (issue #407).
          */
-        private readonly bool $ownsGrpcClient = true,
+        private readonly bool $ownsGrpcClient = false,
+        /**
+         * Key codec supplied by the construction path. `epochNotMatchCodec()`
+         * derives the EpochNotMatch payload codec from it (issue #246): V1
+         * RawKV passes a passthrough `CodecV1(Mode::Raw)`, while API V2
+         * passes `CodecV2` and the derived payload codec is null because
+         * `ApiV2GrpcClient` already decodes response region boundaries.
+         * Null itself also means passthrough for a hand-built client.
+         */
+        private readonly ?CodecInterface $codec = null,
+        /**
+         * Minimum interval between two non-forced
+         * {@see self::refreshRegionCache()} calls, in milliseconds (issue
+         * #425). 0 (the default) disables the throttled refresh; see
+         * {@see self::OPT_REGION_CACHE_REFRESH_MS}.
+         */
+        int $regionCacheRefreshMs = self::DEFAULT_REGION_CACHE_REFRESH_MS,
+        /**
+         * Pre-built warmer (test seam). When null, the client builds one from
+         * its PD client, region cache and logger.
+         */
+        ?RegionCacheWarmer $regionCacheWarmer = null,
+        /**
+         * Maximum payload bytes of one ingest() call; 0 = unlimited
+         * (issue #297).
+         */
+        private readonly int $maxIngestSize = 0,
+        /**
+         * Store-address cache the retry executor drops when a StoreNotMatch
+         * or a transport failure proves the cached address wrong (issue
+         * #247). Null for a hand-built client: the resolver then has no
+         * store cache to invalidate.
+         */
+        private readonly ?StoreCacheInterface $storeCache = null,
+        /**
+         * Optional Context control fields applied to every request
+         * (issue #426). Null (the default) leaves the serialized Context
+         * byte-for-byte unchanged.
+         */
+        private readonly ?RequestContextOptions $requestContext = null,
+        /**
+         * Resource-control metadata applied to every request this client
+         * builds (issue #427). An empty instance (the default) leaves both
+         * resource-control fields unset and keeps the request bytes
+         * unchanged.
+         */
+        private readonly ResourceControl $resourceControl = new ResourceControl(),
+        /**
+         * Whether this client owns the PD client and may close it.
+         *
+         * false (the default) for a client assembled by hand: the caller
+         * supplied the PD client, so the caller keeps it open and may share
+         * it with other clients. true when the client built the PD client
+         * itself (or when the caller explicitly transfers ownership).
+         */
+        private readonly bool $ownsPdClient = false,
+        /**
+         * Custom error classifier (issue #719): a callable
+         * `TiKvException -> RetryVerdict` consulted by every retry loop this
+         * client builds (point operations, batch fan-outs, scans, range
+         * operations and SST ingest), after any internal per-call classifier
+         * and before the built-in classifier. Null (the default) keeps the
+         * built-in classification. {@see self::OPT_RETRY_CLASSIFIER} exposes
+         * the same seam through `create()`.
+         */
+        ?callable $retryClassifier = null,
     ) {
+        if ($regionCacheRefreshMs < 0) {
+            throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
+        }
         if ($retryDeadlineMs < 0) {
             throw new InvalidArgumentException('retryDeadlineMs must be >= 0');
         }
@@ -274,7 +554,11 @@ final class RawKvClient
         if ($maxScanRows < 1) {
             throw new InvalidArgumentException('maxScanRows must be >= 1');
         }
+        if ($maxIngestSize < 0) {
+            throw new InvalidArgumentException('maxIngestSize must be >= 0');
+        }
         $this->retryDeadlineMs = $retryDeadlineMs;
+        $this->retryClassifier = $retryClassifier !== null ? Closure::fromCallable($retryClassifier) : null;
         $this->maxConcurrency = $maxConcurrency;
         if ($regionCache instanceof RegionCache) {
             // Issue #474: regionInvalidated() is emitted from inside
@@ -294,7 +578,12 @@ final class RawKvClient
             $this->logger,
             $this->pdEndpoints,
             $this->allowedStorePorts,
+            $this->epochNotMatchCodec(),
+            $this->storeCache,
         );
+        $this->regionResolver = $regionResolver;
+        $this->regionCacheWarmer = $regionCacheWarmer
+            ?? new RegionCacheWarmer($pdClient, $regionCache, $this->logger, $regionCacheRefreshMs);
         $this->crud = $crud ?? new RawKvCrud(
             $grpc,
             $regionResolver,
@@ -302,6 +591,8 @@ final class RawKvClient
             $this->logger,
             $this->slowLogConfig,
             $this->replicaReadPolicy,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
         );
         $this->atomic = $atomic ?? new RawKvAtomic(
             $grpc,
@@ -309,6 +600,8 @@ final class RawKvClient
             $timeoutConfig,
             $this->logger,
             $this->slowLogConfig,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
         );
         $this->batch = $batch ?? new RawKvBatch(
             $grpc,
@@ -324,6 +617,8 @@ final class RawKvClient
             $batchCommands ? new BatchCommandsMultiplexer(
                 GrpcBatchCommandsTransport::forClient($grpc),
             ) : null,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
         );
         $this->scanner = $scanner ?? new RawKvScanner(
             $pdClient,
@@ -340,6 +635,9 @@ final class RawKvClient
             $this->replicaReadPolicy,
             $maxScanRows,
             metrics: $metrics,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+            retryClassifier: $this->retryClassifier,
         );
         $this->rangeOps = $rangeOps ?? new RawKvRangeOps(
             $pdClient,
@@ -354,6 +652,9 @@ final class RawKvClient
             $this->retryDeadlineMs,
             $this->maxConcurrency,
             metrics: $metrics,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+            retryClassifier: $this->retryClassifier,
         );
         $this->ingestor = new SstIngestor(
             $grpc,
@@ -361,7 +662,16 @@ final class RawKvClient
             $regionResolver,
             $timeoutConfig,
             $this->logger,
+            $regionCache,
             $this->maxConcurrency,
+            $this->maxIngestSize,
+            $this->requestContext,
+            $this->resourceControl,
+            maxBackoffMs: $maxBackoffMs,
+            serverBusyBudgetMs: $serverBusyBudgetMs,
+            retryDeadlineMs: $this->retryDeadlineMs,
+            metrics: $metrics,
+            retryClassifier: $this->retryClassifier,
         );
     }
 
@@ -499,6 +809,35 @@ final class RawKvClient
     }
 
     /**
+     * Resolve options['retryClassifier'] (see OPT_RETRY_CLASSIFIER) for
+     * create(): a custom `TiKvException -> RetryVerdict` classifier applied
+     * to every retry loop this client builds (issue #719). Omitted or null
+     * keeps the built-in classification.
+     *
+     * @param array<string, mixed> $options
+     * @return (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
+     */
+    private static function resolveRetryClassifier(array $options): ?Closure
+    {
+        if (
+            !array_key_exists(self::OPT_RETRY_CLASSIFIER, $options)
+            || $options[self::OPT_RETRY_CLASSIFIER] === null
+        ) {
+            return null;
+        }
+
+        $classifier = $options[self::OPT_RETRY_CLASSIFIER];
+        if (!is_callable($classifier)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['retryClassifier'] must be callable, %s given",
+                get_debug_type($classifier),
+            ));
+        }
+
+        return Closure::fromCallable($classifier);
+    }
+
+    /**
      * Resolve options['maxConcurrency'] (see OPT_MAX_CONCURRENCY) for
      * create(): the bound on simultaneously in-flight requests used by the
      * fanned-out batch and range operations (issues #295 and #264). Must
@@ -551,6 +890,34 @@ final class RawKvClient
     }
 
     /**
+     * Resolve options['regionCacheRefreshMs'] (see
+     * OPT_REGION_CACHE_REFRESH_MS) for create(): the minimum interval between
+     * two non-forced region-cache refreshes (issue #425). 0 disables it.
+     * Must be >= 0.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveRegionCacheRefreshMs(array $options): int
+    {
+        if (!array_key_exists(self::OPT_REGION_CACHE_REFRESH_MS, $options)) {
+            return self::DEFAULT_REGION_CACHE_REFRESH_MS;
+        }
+
+        $refreshMs = $options[self::OPT_REGION_CACHE_REFRESH_MS];
+        if (!is_int($refreshMs)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['regionCacheRefreshMs'] must be an int (milliseconds), %s given",
+                get_debug_type($refreshMs),
+            ));
+        }
+        if ($refreshMs < 0) {
+            throw new InvalidArgumentException("options['regionCacheRefreshMs'] must be >= 0");
+        }
+
+        return $refreshMs;
+    }
+
+    /**
      * Resolve options['maxScanRows'] (see OPT_MAX_SCAN_ROWS) for create():
      * the row cap for an unbounded (`limit: 0`) scan (issue #191). Must be
      * >= 1.
@@ -578,6 +945,46 @@ final class RawKvClient
     }
 
     /**
+     * Resolve options['resourceGroup'] and options['resourceGroupTag'] (see
+     * OPT_RESOURCE_GROUP / OPT_RESOURCE_GROUP_TAG) for create(): resource
+     * control metadata applied to every request (issue #427). Both default
+     * to unset, which writes no resource-control field at all.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveResourceControl(array $options): ResourceControl
+    {
+        return ResourceControl::fromOptions($options);
+    }
+
+    /**
+     * Resolve options['maxIngestSize'] (see OPT_MAX_INGEST_SIZE) for
+     * create(): the opt-in payload bound of one ingest() call (issue #297).
+     * 0 means unlimited; a negative value is rejected.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveMaxIngestSize(array $options): int
+    {
+        if (!array_key_exists(self::OPT_MAX_INGEST_SIZE, $options)) {
+            return 0;
+        }
+
+        $maxIngestSize = $options[self::OPT_MAX_INGEST_SIZE];
+        if (!is_int($maxIngestSize)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['maxIngestSize'] must be an int, %s given",
+                get_debug_type($maxIngestSize),
+            ));
+        }
+        if ($maxIngestSize < 0) {
+            throw new InvalidArgumentException("options['maxIngestSize'] must be >= 0");
+        }
+
+        return $maxIngestSize;
+    }
+
+    /**
      * Resolve options['replicaRead'] (see OPT_REPLICA_READ) for create():
      * the read preference applied to reads (issue #421). Must be a
      * ReplicaReadPolicy instance when set.
@@ -602,28 +1009,57 @@ final class RawKvClient
         return $policy;
     }
 
+    /**
+     * Resolve options['requestContext'] (see OPT_REQUEST_CONTEXT) for
+     * create(): the optional Context control fields applied to every
+     * request (issue #426). Must be a RequestContextOptions instance when
+     * set; absent or null means "apply none".
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveRequestContext(array $options): ?RequestContextOptions
+    {
+        if (!array_key_exists(self::OPT_REQUEST_CONTEXT, $options) || $options[self::OPT_REQUEST_CONTEXT] === null) {
+            return null;
+        }
+
+        $requestContext = $options[self::OPT_REQUEST_CONTEXT];
+        if (!$requestContext instanceof RequestContextOptions) {
+            throw new InvalidArgumentException(sprintf(
+                "options['requestContext'] must be a %s, %s given",
+                RequestContextOptions::class,
+                get_debug_type($requestContext),
+            ));
+        }
+
+        return $requestContext;
+    }
+
+    /**
+     * The codec for EpochNotMatch payload boundaries, or null when they are
+     * already in user-key space (issue #246).
+     *
+     * ApiV2GrpcClient decodes every response region boundary before the
+     * error reaches the client, so applying a V2 codec a second time would
+     * fail or corrupt the cached range.
+     */
+    private function epochNotMatchCodec(): ?CodecInterface
+    {
+        return $this->codec instanceof CodecV2 ? null : $this->codec;
+    }
+
     private function createRetryExecutor(): RetryExecutor
     {
-        $regionResolver = new RegionResolver(
-            $this->pdClient,
-            $this->regionCache,
-            $this->metrics,
-            $this->allowedStoreHosts,
-            $this->storeHostPolicy,
-            $this->logger,
-            $this->pdEndpoints,
-            $this->allowedStorePorts,
-        );
-
         return new RetryExecutor(
             $this->maxBackoffMs,
             $this->serverBusyBudgetMs,
             $this->regionCache,
             $this->grpc,
-            $regionResolver,
+            $this->regionResolver,
             $this->logger,
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
+            classifier: $this->retryClassifier,
         );
     }
 
@@ -636,6 +1072,12 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function get(string $key): ?string
     {
@@ -651,6 +1093,12 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function put(string $key, string $value, int $ttl = 0): void
     {
@@ -667,6 +1115,12 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function delete(string $key): void
     {
@@ -678,10 +1132,22 @@ final class RawKvClient
     }
 
     /**
+     * Get the remaining TTL of a key in seconds.
+     *
+     * Returns `null` in two different situations: the key does not exist, or
+     * the key exists but has no expiry. Callers that must tell them apart use
+     * {@see getKeyTTLResult()}, which reports existence separately.
+     *
      * @throws ClientClosedException
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function getKeyTTL(string $key): ?int
     {
@@ -689,7 +1155,41 @@ final class RawKvClient
         $this->validateKeyNotEmpty($key, 'getKeyTTL');
         $this->validateKeySize($key, 'getKeyTTL');
 
-        return $this->crud->getKeyTTL($key, $this->createRetryExecutor(), $this->columnFamily);
+        return $this->lookupKeyTtl($key)->ttlSeconds;
+    }
+
+    /**
+     * Look up a key's TTL, distinguishing a missing key from one without an
+     * expiry.
+     *
+     * The returned {@see KeyTtl} reports `exists` and `ttlSeconds`: a missing
+     * key is `exists: false, ttlSeconds: null`, a key without an expiry is
+     * `exists: true, ttlSeconds: null`, and a key with an expiry is
+     * `exists: true, ttlSeconds: > 0`.
+     *
+     * @throws ClientClosedException
+     * @throws InvalidArgumentException
+     * @throws RegionException
+     * @throws GrpcException
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
+     */
+    public function getKeyTTLResult(string $key): KeyTtl
+    {
+        $this->ensureOpen();
+        $this->validateKeyNotEmpty($key, 'getKeyTTLResult');
+        $this->validateKeySize($key, 'getKeyTTLResult');
+
+        return $this->lookupKeyTtl($key);
+    }
+
+    private function lookupKeyTtl(string $key): KeyTtl
+    {
+        return $this->crud->getKeyTTLResult($key, $this->createRetryExecutor(), $this->columnFamily);
     }
 
     // ========================================================================
@@ -703,17 +1203,32 @@ final class RawKvClient
      * (transport error), the outcome is indeterminate — the swap may have
      * succeeded even though this call throws. Transport-level gRPC errors
      * (e.g. DEADLINE_EXCEEDED, UNAVAILABLE) are therefore NOT retried and
-     * propagate to the caller, which should re-read the key to determine
-     * the actual outcome (issue #239). Region errors (NotLeader,
-     * EpochNotMatch, …) are rejected before the write is proposed and are
-     * still retried automatically.
+     * propagate as CasIndeterminateException, which preserves the original
+     * GrpcException as `getPrevious()`; re-read the key to determine the
+     * actual outcome (issue #239). Region errors (NotLeader, EpochNotMatch,
+     * …) are rejected before the write is proposed and are still retried
+     * automatically. A transport failure while resolving the region or store
+     * (PD unreachable), or an application-level rejection of the request
+     * itself, happens before the swap is applied, so it stays a plain
+     * GrpcException and means the swap definitively did not happen.
      *
      * @throws ClientClosedException
      * @throws InvalidArgumentException
      * @throws InvalidStateException
      * @throws RegionException
-     * @throws GrpcException NOT retried — transport errors leave the result
-     *                       indeterminate for this non-idempotent operation
+     * @throws CasIndeterminateException NOT retried — the transport failure
+     *         leaves the swap outcome indeterminate (the write may have been
+     *         applied); the original GrpcException is preserved as `previous`
+     * @throws GrpcException Only when the failure happened before the CAS
+     *         request was applied (e.g. PD unreachable during region lookup,
+     *         or an application-level rejection such as UNAUTHENTICATED);
+     *         the swap definitively did not happen
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function compareAndSwap(string $key, ?string $expectedValue, string $newValue, int $ttl = 0): CasResult
     {
@@ -740,10 +1255,12 @@ final class RawKvClient
      * Put a value only if the key does not already exist (via CAS).
      *
      * NOT IDEMPOTENT — see compareAndSwap() for the indeterminate-outcome
-     * contract: a thrown GrpcException means the outcome is unknown (the
-     * write may have been applied); re-read the key to decide. Distributed
-     * lock users must treat a throw as indeterminate, never as
-     * "not acquired" (issue #239).
+     * contract: a thrown CasIndeterminateException means the outcome is
+     * unknown (the write may have been applied); re-read the key to decide.
+     * Distributed lock users must treat it as indeterminate, never as
+     * "not acquired" (issue #239). A plain GrpcException on this method
+     * means the request was never sent or was rejected before it was applied,
+     * so the lock was definitively not acquired.
      *
      * @return null|string Null if the key did not exist and the value was stored; the
      *              existing value otherwise
@@ -752,8 +1269,19 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws InvalidStateException
      * @throws RegionException
-     * @throws GrpcException NOT retried — transport errors leave the result
-     *                       indeterminate for this non-idempotent operation
+     * @throws CasIndeterminateException NOT retried — the transport failure
+     *         leaves the swap outcome indeterminate (the value may have been
+     *         stored); the original GrpcException is preserved as `previous`
+     * @throws GrpcException Only when the failure happened before the CAS
+     *         request was applied (e.g. PD unreachable during region lookup,
+     *         or an application-level rejection such as UNAUTHENTICATED);
+     *         the value definitively was not stored
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for the key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs the region
+     * @throws RetryBudgetExhaustedException When the retry attempt cap or the
+     *         wall-clock deadline is exhausted
      */
     public function putIfAbsent(string $key, string $value, int $ttl = 0): ?string
     {
@@ -788,7 +1316,18 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
-     * @throws BatchPartialFailureException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the batch fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws KeyErrorException With `options['batchCommands']` enabled, a
+     *     per-pair key error on the multiplexed response escapes directly; on
+     *     the default unary path it is wrapped in `BatchPartialFailureException`
+     * @throws StoreNotFoundException With `options['batchCommands']` enabled,
+     *     the multiplexed entry setup resolves store addresses outside the
+     *     per-region retry wrapper. On the default unary path a missing store
+     *     is reported inside `BatchPartialFailureException`
      * @throws TiKvException when a key's region cannot be resolved. Fail-closed:
      *     the call transmits nothing rather than applying a subset of the batch
      *     (issue #187).
@@ -828,7 +1367,15 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
-     * @throws BatchPartialFailureException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the batch fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws StoreNotFoundException With `options['batchCommands']` enabled,
+     *     the multiplexed entry setup resolves store addresses outside the
+     *     per-region retry wrapper. On the default unary path a missing store
+     *     is reported inside `BatchPartialFailureException`
      * @throws TiKvException when a key's region cannot be resolved. Fail-closed:
      *     the call transmits nothing rather than applying a subset of the batch
      *     (issue #187).
@@ -868,7 +1415,15 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
-     * @throws BatchPartialFailureException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the batch fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws StoreNotFoundException With `options['batchCommands']` enabled,
+     *     the multiplexed entry setup resolves store addresses outside the
+     *     per-region retry wrapper. On the default unary path a missing store
+     *     is reported inside `BatchPartialFailureException`
      * @throws TiKvException when a key's region cannot be resolved. Fail-closed:
      *     the call transmits nothing rather than applying a subset of the batch
      *     (issue #187).
@@ -897,6 +1452,11 @@ final class RawKvClient
 
     /**
      * @throws ClientClosedException
+     * @throws InvalidArgumentException When batchSize is below 1 or above
+     *         MAX_SCAN_LIMIT, or when the range is reversed (`$startKey` sorts
+     *         after a non-empty `$endKey`). The scan RPCs run during
+     *         iteration; the exceptions they raise are documented on
+     *         {@see ScanIterator}.
      */
     public function scanIterator(
         string $startKey,
@@ -906,17 +1466,33 @@ final class RawKvClient
     ): ScanIterator {
         $this->ensureOpen();
 
-        return $this->scanner->scanIterator($startKey, $endKey, $batchSize, $keyOnly, $this->columnFamily);
+        return $this->scanner->scanIterator(
+            $startKey,
+            $endKey,
+            $batchSize,
+            $keyOnly,
+            $this->columnFamily,
+            $this->ensureOpen(...),
+        );
     }
 
     /**
      * @throws ClientClosedException
+     * @throws InvalidArgumentException When batchSize is below 1 or above
+     *         MAX_SCAN_LIMIT. The scan RPCs run during iteration; the
+     *         exceptions they raise are documented on {@see ScanIterator}.
      */
     public function scanPrefixIterator(string $prefix, int $batchSize = 1024, bool $keyOnly = false): ScanIterator
     {
         $this->ensureOpen();
 
-        return $this->scanner->scanPrefixIterator($prefix, $batchSize, $keyOnly, $this->columnFamily);
+        return $this->scanner->scanPrefixIterator(
+            $prefix,
+            $batchSize,
+            $keyOnly,
+            $this->columnFamily,
+            $this->ensureOpen(...),
+        );
     }
 
     /**
@@ -942,13 +1518,25 @@ final class RawKvClient
      * constant memory and has no row cap.
      *
      * @param int $limit Maximum rows to return; 0 = the whole range
-     *                   (paginated internally, guarded by maxScanRows)
+     *                   (paginated internally, guarded by maxScanRows). A
+     *                   negative value throws InvalidArgumentException before
+     *                   any RPC
      * @return array<array{key: string, value: ?string}>
      *
      * @throws ClientClosedException
-     * @throws InvalidArgumentException
+     * @throws InvalidArgumentException When the limit is invalid or the range
+     *         is reversed (`$startKey` sorts after a non-empty `$endKey`)
      * @throws RegionException
      * @throws GrpcException
+     * @throws BatchDeadlineExceededException When a page fanned out across
+     *         several regions exceeds `options['timeout']['batchDeadlineMs']`
+     * @throws KeyErrorException When the response carries a per-pair key error
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for a key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs a region
+     * @throws RetryBudgetExhaustedException When a region's retry attempt cap
+     *         or the operation's wall-clock deadline is exhausted
      * @throws \CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException When
      *         limit is 0 and more than `options['maxScanRows']` rows match
      */
@@ -973,7 +1561,8 @@ final class RawKvClient
      * {@see \CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException}
      * instead of truncating (issue #440). A bounded scan (`limit > 0`)
      * returns at most `limit` rows, so a result whose count equals the limit
-     * may be truncated.
+     * may be truncated. A negative `limit` throws `InvalidArgumentException`
+     * before any RPC.
      *
      * For large prefixes prefer {@see RawKvClient::scanPrefixIterator()},
      * which pages the prefix with constant memory and has no row cap.
@@ -984,6 +1573,15 @@ final class RawKvClient
      * @throws InvalidArgumentException
      * @throws RegionException
      * @throws GrpcException
+     * @throws BatchDeadlineExceededException When a page fanned out across
+     *         several regions exceeds `options['timeout']['batchDeadlineMs']`
+     * @throws KeyErrorException When the response carries a per-pair key error
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for a key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs a region
+     * @throws RetryBudgetExhaustedException When a region's retry attempt cap
+     *         or the operation's wall-clock deadline is exhausted
      * @throws \CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException When
      *         limit is 0 and more than `options['maxScanRows']` rows match
      */
@@ -1014,16 +1612,36 @@ final class RawKvClient
      *
      * There is no reverse iterator, so for a very large reverse range raise
      * `maxScanRows` consciously or page it in the caller; the unbounded
-     * forward alternative is {@see RawKvClient::scanIterator()}.
+     * forward alternative is {@see RawKvClient::scanIterator()}. An unbounded
+     * reverse scan fans its per-region reads out concurrently in windows of
+     * at most `options['maxConcurrency']` regions (default 16).
+     *
+     * Reverse scan has no +infinity upper-bound sentinel: `$startKey` is an
+     * explicit exclusive upper bound, and an empty `$startKey` with a
+     * non-empty `$endKey` is a reversed range that throws
+     * {@see InvalidArgumentException} before any RPC. This differs from the
+     * forward operations, where an empty start key means the start of the
+     * keyspace. `reverseScan('', '')` is the documented empty range.
      *
      * @param int $limit Maximum rows to return; 0 = the whole range
-     *                   (paginated internally, guarded by maxScanRows)
+     *                   (paginated internally, guarded by maxScanRows). A
+     *                   negative value throws InvalidArgumentException before
+     *                   any RPC
      * @return array<array{key: string, value: ?string}>
      *
      * @throws ClientClosedException
-     * @throws InvalidArgumentException
+     * @throws InvalidArgumentException When the limit is invalid, `$startKey`
+     *         is empty with a non-empty `$endKey`, or the range is reversed
+     *         (`$startKey` sorts before a non-empty `$endKey`)
      * @throws RegionException
      * @throws GrpcException
+     * @throws KeyErrorException When the response carries a per-pair key error
+     * @throws TiKvException When a region lookup fails closed (for example PD
+     *         returned no region for a key)
+     * @throws StoreNotFoundException When PD no longer knows the store that
+     *         backs a region
+     * @throws RetryBudgetExhaustedException When a region's retry attempt cap
+     *         or the operation's wall-clock deadline is exhausted
      * @throws \CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException When
      *         limit is 0 and more than `options['maxScanRows']` rows match
      */
@@ -1039,13 +1657,47 @@ final class RawKvClient
     }
 
     /**
+     * Scan multiple non-contiguous ranges with one `RawBatchScan` request per
+     * region (issue #433, GAP-19).
+     *
+     * The client groups the ranges by region, clips every range to each
+     * region's bounds, and sends one `RawBatchScan` per region, so the RPC
+     * count is the number of regions touched rather than one per range per
+     * region. Requests to distinct regions are dispatched concurrently,
+     * bounded by `options['maxConcurrency']`. A range that spans several
+     * regions is split across their requests and trimmed back to
+     * `$eachLimit` rows. Overlapping ranges, a region error, a transport
+     * failure or a missing store fall back to the per-range `RawScan` path.
+     * The batch deadline covers region enumeration as well as the store
+     * fan-out, and the fallback only gets the remaining budget. A PD failure
+     * during region enumeration is reported as a
+     * `BatchPartialFailureException`, like the pre-#433 per-range path.
+     * See {@see RawKvScanner::batchScan()} for the full cost model.
+     *
+     * Every range is capped at `$eachLimit` rows, so a returned list whose
+     * count equals `$eachLimit` may be truncated: the range may hold more
+     * rows (issue #440). `$eachLimit` is required and must be in
+     * `1..MAX_SCAN_LIMIT`; unlike `scan()`, `0` does not mean "the whole
+     * range" and is rejected.
+     *
+     * Returns one entry per range, each a list of
+     * `['key' => string, 'value' => ?string]` rows (`value` is `null` when
+     * `$keyOnly` is true). A list input keeps its order; non-sequential keys
+     * are re-indexed in ascending key order.
+     *
      * @param array<array{0: string, 1: string}> $ranges
      * @return array<array<array{key: string, value: ?string}>>
      *
      * @throws ClientClosedException
-     * @throws InvalidArgumentException
-     * @throws RegionException
-     * @throws GrpcException
+     * @throws InvalidArgumentException When `eachLimit` is invalid, a range is
+     *         not a `[startKey, endKey]` pair of strings, or a range is
+     *         reversed (`$startKey` sorts after a non-empty `$endKey`)
+     * @throws BatchPartialFailureException A per-range or per-region failure —
+     *     including a `RegionException`, a `GrpcException`, a region's
+     *     exhausted retry budget or a missing store — is reported inside
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the region fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
      */
     public function batchScan(array $ranges, int $eachLimit, bool $keyOnly = false): array
     {
@@ -1064,8 +1716,17 @@ final class RawKvClient
 
     /**
      * @throws ClientClosedException
+     * @throws InvalidArgumentException When the range is reversed
+     *         (`$startKey` sorts after a non-empty `$endKey`)
      * @throws RegionException
      * @throws GrpcException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the range fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws TiKvException When the pre-fan-out PD region enumeration throws
+     *     the base type (for example from a custom `PdClientInterface`)
      */
     public function deleteRange(string $startKey, string $endKey): void
     {
@@ -1077,6 +1738,15 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException
+     * @throws RegionException
+     * @throws GrpcException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the range fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws TiKvException When the pre-fan-out PD region enumeration throws
+     *     the base type (for example from a custom `PdClientInterface`)
      */
     public function deletePrefix(string $prefix): void
     {
@@ -1098,8 +1768,17 @@ final class RawKvClient
 
     /**
      * @throws ClientClosedException
+     * @throws InvalidArgumentException When the range is reversed
+     *         (`$startKey` sorts after a non-empty `$endKey`)
      * @throws RegionException
      * @throws GrpcException
+     * @throws BatchPartialFailureException A region whose retry loop exhausted
+     *     its budget contributes a `RetryBudgetExhaustedException` to
+     *     `getRegionErrors()`; it is wrapped, not thrown directly
+     * @throws BatchDeadlineExceededException When the range fan-out exceeds
+     *     `options['timeout']['batchDeadlineMs']`
+     * @throws TiKvException When the pre-fan-out PD region enumeration throws
+     *     the base type (for example from a custom `PdClientInterface`)
      */
     public function checksum(string $startKey, string $endKey): ChecksumResult
     {
@@ -1122,7 +1801,20 @@ final class RawKvClient
      * The key-value pairs are sorted by key, grouped by region, and written
      * as SST files via the TiKV ImportSST service. All TiKV stores are
      * switched to import mode during the operation and switched back to
-     * normal mode on completion (even on failure).
+     * normal mode on completion, including on any exception. Process death
+     * (OOM kill, deploy restart, `kill -9`) bypasses that `finally` and
+     * leaves every store in import mode; see the operations guide for the
+     * manual recovery.
+     *
+     * Each region group is retried on retryable region errors (`NotLeader`,
+     * `EpochNotMatch`, `ServerIsBusy`, …) against a freshly resolved region,
+     * with a fresh retry budget per group (a long import is not capped by
+     * `retryDeadlineMs`).
+     * The import is still **not atomic across regions**: when a later group
+     * fails permanently, the earlier groups keep their data and the failure
+     * is reported as {@see \CrazyGoat\TiKV\Client\Exception\IngestPartialFailureException},
+     * which lists the applied region IDs. Re-running the same key-value pairs
+     * is the recommended recovery (it is idempotent; a TTL restarts).
      *
      * Keys inherit PHP's array-key semantics: only canonical decimal-integer
      * strings (`'12345'`, `'0'`) are coerced to int array keys, while
@@ -1135,8 +1827,26 @@ final class RawKvClient
      * @param int|null $ttl Time-to-live in seconds (null = no TTL)
      *
      * @throws ClientClosedException
+     * @throws InvalidArgumentException When a key is empty or a key/value
+     *         exceeds the configured size limit
+     * @throws IngestTooLargeException When the payload exceeds
+     *         `options['maxIngestSize']`, before any RPC is issued (issue #297)
      * @throws GrpcException
      * @throws RegionException
+     * @throws InvalidStoreAddressException When PD returns a store address
+     *         that fails validation (malformed or outside the allowed set)
+     * @throws StoreNotFoundException When PD no longer knows a store that must
+     *         receive an SST. Region resolution is retried; this is the fatal
+     *         verdict the retry executor rethrows
+     * @throws RetryBudgetExhaustedException When a region's retry loop
+     *         exhausts its attempt cap or wall-clock deadline before any region
+     *         group was applied (issue #197)
+     * @throws \CrazyGoat\TiKV\Client\Exception\IngestPartialFailureException
+     *         When at least one region group was already ingested and a later
+     *         one failed permanently; the exception lists the applied region
+     *         IDs (issue #197)
+     * @throws BatchDeadlineExceededException When the store-mode fan-out
+     *         exceeds `options['timeout']['batchDeadlineMs']`
      * @throws TiKvException when a key's region cannot be resolved. Fail-closed:
      *     the call transmits nothing rather than applying a subset of the pairs
      *     (issue #187).
@@ -1167,9 +1877,13 @@ final class RawKvClient
 
     /**
      * Get the learned cluster ID, or null if not yet discovered.
+     *
+     * @throws ClientClosedException When the client has been closed
      */
     public function getClusterId(): ?int
     {
+        $this->ensureOpen();
+
         return $this->pdClient->getClusterId();
     }
 
@@ -1187,8 +1901,11 @@ final class RawKvClient
      * PD is unreachable or rejects the request.
      *
      * Returns the cluster ID on success. Returns null if PD responded
-     * but the response header did not carry a cluster ID (callers may
-     * treat null as "reachable but identity unknown").
+     * but the response header did not carry a cluster ID or reported `0`
+     * (callers may treat null as "reachable but identity unknown"). When
+     * `options['expectedClusterId']` is set, a response without a
+     * cluster ID is a protocol violation and the probe fails with
+     * HealthCheckException instead of returning null.
      *
      * @throws ClientClosedException When the client has been closed
      * @throws HealthCheckException When the PD probe fails
@@ -1231,6 +1948,93 @@ final class RawKvClient
     // Lifecycle
     // ========================================================================
 
+    /**
+     * Drop the cached gRPC channels that were idle longer than `idleTtlMs`.
+     *
+     * The transport sweeps by itself when a request arrives. A long-running
+     * worker that can be quiet for a long time calls this from its own tick.
+     * No-op if the client is closed.
+     */
+    public function reapIdleChannels(): void
+    {
+        if ($this->closed) {
+            return;
+        }
+
+        $this->grpc->reapIdleChannels();
+    }
+
+    /**
+     * Refresh the cached regions from PD (issue #425).
+     *
+     * PHP has no background threads, so nothing runs on its own: a long-lived
+     * worker calls this from its own tick. A non-forced call performs at most
+     * one refresh per `options['regionCacheRefreshMs']` (default 0, i.e.
+     * disabled) and returns 0 when the interval has not elapsed.
+     * `$force = true` bypasses that interval only; it does not remove the
+     * per-tick bound below.
+     *
+     * One call re-resolves at most
+     * `RegionCacheWarmer::DEFAULT_MAX_REGIONS_PER_REFRESH` (128) cached
+     * regions through a PD `GetRegion` on each region's start key,
+     * round-robin: successive calls continue where the previous one stopped,
+     * so the whole cache is refreshed over several ticks rather than in one
+     * unbounded burst. Within that slice a newer epoch or leader updates the
+     * entry in place, a split or merge supersedes it (the replacement is
+     * stored and the stale entry is dropped silently), and an answer that no
+     * longer covers the entry's start key drops it. The first PD failure
+     * aborts the tick, is logged at warning level and keeps the cached
+     * entries, so this method never throws. No-op after `close()`.
+     *
+     * @return int number of distinct regions the cache still holds after the
+     *         tick (a merge or split arriving later in the tick counts once,
+     *         a leaderless answer counts zero)
+     */
+    public function refreshRegionCache(bool $force = false): int
+    {
+        if ($this->closed) {
+            return 0;
+        }
+
+        return $this->regionCacheWarmer->refresh($force);
+    }
+
+    /**
+     * Resolve and cache the regions of the given ranges without serving a
+     * user read (issue #425).
+     *
+     * Each range is a `[startKey, endKey]` pair of half-open bounds, where an
+     * empty `endKey` means +infinity (the same convention as `scan()`). Use it
+     * at worker boot to warm the keys the worker will touch. A PD failure is
+     * logged and leaves the existing cache untouched; it is never thrown.
+     * No-op after `close()`.
+     *
+     * @param array<array-key, mixed> $ranges list of `[startKey, endKey]` pairs
+     * @return int number of regions cached
+     *
+     * @throws InvalidArgumentException when a range is not a pair of strings or
+     *         is reversed (`startKey` sorts after a non-empty `endKey`)
+     */
+    public function preloadRegions(array $ranges): int
+    {
+        if ($this->closed) {
+            return 0;
+        }
+
+        return $this->regionCacheWarmer->preload($ranges);
+    }
+
+    /**
+     * Release the resources this client owns.
+     *
+     * Idempotent and never throws. The region cache is always cleared (it is
+     * a cache, so dropping its entries cannot break another client), while
+     * the gRPC transport and the PD client are closed only when this client
+     * owns them — see the constructor's ownership rule (issue #204).
+     * `__destruct()` delegates here, so destroying a hand-assembled client
+     * leaves externally supplied connections open for the clients that still
+     * use them.
+     */
     public function close(): void
     {
         if ($this->closed) {
@@ -1242,7 +2046,10 @@ final class RawKvClient
         try {
             $this->regionCache->clear();
         } catch (\Throwable $e) {
-            $this->logger->error('Failed to clear region cache', ['exception' => $e]);
+            // close() is destructor-reachable: a logger that is already
+            // torn down during shutdown must not escape the destructor
+            // (issue #287, GRPC-28).
+            SafeLogging::log($this->logger, 'error', 'Failed to clear region cache', ['exception' => $e]);
         }
 
         try {
@@ -1253,13 +2060,17 @@ final class RawKvClient
                 $this->grpc->close();
             }
         } catch (\Throwable $e) {
-            $this->logger->error('Failed to close gRPC client', ['exception' => $e]);
+            SafeLogging::log($this->logger, 'error', 'Failed to close gRPC client', ['exception' => $e]);
         }
 
         try {
-            $this->pdClient->close();
+            // Same rule for the PD client: a hand-assembled client is given
+            // one it did not create and must not close it (issue #204).
+            if ($this->ownsPdClient) {
+                $this->pdClient->close();
+            }
         } catch (\Throwable $e) {
-            $this->logger->error('Failed to close PD client', ['exception' => $e]);
+            SafeLogging::log($this->logger, 'error', 'Failed to close PD client', ['exception' => $e]);
         }
     }
 

@@ -18,12 +18,11 @@ use Grpc\Channel;
  *   (30 s). `null` used to mean "no deadline", which is why a blocking
  *   `Grpc\Call::startBatch()` on a half-open connection could pin a worker
  *   past `max_execution_time`;
- * - a non-positive int (`0`) — the explicit opt-out: no deadline at all.
- *
- * The sentinel is `0` rather than a separate method because it is how the
- * rest of the library already spells "disabled" (`TimeoutConfig`'s
- * `batchDeadlineMs = 0`), and because a call site must be able to decide
- * per call.
+ * - a non-positive int (`0`, a negative number) — a **configuration error**
+ *   that throws `InvalidArgumentException` (issue #276, GRPC-17). `0` used
+ *   to be the explicit opt-out for "no deadline at all", but it is also what
+ *   an unset environment variable coerces to, so the opt-out turned a
+ *   configuration mistake into an unbounded call.
  *
  * The ext-grpc semantics behind {@see GrpcClientInterface::close()} — a
  * `Grpc\Channel` is reference-counted and kept in ext-grpc's process-global
@@ -43,10 +42,12 @@ interface GrpcClientInterface
      * @param Message $request Protobuf request message
      * @param class-string<T> $responseClass Response message class name
      * @param int|null $timeoutMs Deadline in milliseconds; null = the library
-     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS}),
-     *                            0 = no deadline
+     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS});
+     *                            a non-positive value throws
+     *                            `InvalidArgumentException`
      * @return T Response message
      * @throws \CrazyGoat\TiKV\Client\Exception\GrpcException On gRPC error
+     * @throws \CrazyGoat\TiKV\Client\Exception\InvalidArgumentException When $timeoutMs is not positive
      */
     public function call(
         string $address,
@@ -73,10 +74,12 @@ interface GrpcClientInterface
      * @param Message $request Protobuf request message
      * @param class-string<T> $responseClass Response message class name
      * @param int|null $timeoutMs Deadline in milliseconds; null = the library
-     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS}),
-     *                            0 = no deadline
+     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS});
+     *                            a non-positive value throws
+     *                            `InvalidArgumentException`
      * @return GrpcFuture Un-waited future resolving to T
      * @throws \CrazyGoat\TiKV\Client\Exception\InvalidStateException When the client has been closed
+     * @throws \CrazyGoat\TiKV\Client\Exception\InvalidArgumentException When $timeoutMs is not positive
      */
     public function callAsync(
         string $address,
@@ -97,19 +100,23 @@ interface GrpcClientInterface
      * @param string $address Target address
      * @param string $service Service name (e.g., "import_sstpb.ImportSST")
      * @param string $method Method name (e.g., "Write")
-     * @param Message[] $requests Sequence of request messages to stream
+     * @param iterable<Message> $requests Sequence of request messages to
+     *        stream, possibly lazily. A generator is consumed once, in order,
+     *        so the implementation must not iterate it twice
      * @param class-string<T> $responseClass Response message class name
      * @param int|null $timeoutMs Deadline in milliseconds; null = the library
-     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS}),
-     *                            0 = no deadline
+     *                            default ({@see GrpcClient::DEFAULT_TIMEOUT_MS});
+     *                            a non-positive value throws
+     *                            `InvalidArgumentException`
      * @return T Response message
      * @throws \CrazyGoat\TiKV\Client\Exception\GrpcException On gRPC error
+     * @throws \CrazyGoat\TiKV\Client\Exception\InvalidArgumentException When $timeoutMs is not positive
      */
     public function callStreaming(
         string $address,
         string $service,
         string $method,
-        array $requests,
+        iterable $requests,
         string $responseClass,
         ?int $timeoutMs = null,
     ): Message;
@@ -117,7 +124,9 @@ interface GrpcClientInterface
     /**
      * Close all open channels of this client.
      *
-     * **Ownership.** The transport belongs to whoever created it:
+     * **Ownership.** The transport belongs to whoever created it. A client's
+     * `__destruct()` calls this method through its own `close()`, so
+     * destruction follows the same rule:
      *
      * - a client built by `RawKvClient::create()` / `TxnKvClient::create()`
      *   creates the transport itself and closes it here;
@@ -126,8 +135,14 @@ interface GrpcClientInterface
      *   same transport can be shared by several clients. Close it yourself
      *   when the application is done with it;
      * - a client assembled by hand (`new RawKvClient($pdClient, $grpc)`) is
-     *   given a transport it did not create and closes it here anyway — pass
-     *   `ownsGrpcClient: false` to keep the ownership with the application.
+     *   given a transport it did not create. Whether this call closes it is
+     *   controlled by the `ownsGrpcClient` flag, whose default differs between
+     *   the two clients: `RawKvClient` defaults to `false`, so it does **not**
+     *   close the transport and the caller keeps owning it — pass
+     *   `ownsGrpcClient: true` to transfer ownership. `TxnKvClient` still
+     *   defaults to `true` for backward compatibility (#990 tracks
+     *   aligning it), so a hand-assembled `TxnKvClient` **does** close the
+     *   transport — pass `ownsGrpcClient: false` to keep it open.
      *
      * "Close" means this client's handles: ext-grpc keeps the underlying
      * channel in its process-global persistent table, so the TCP connection
@@ -142,20 +157,41 @@ interface GrpcClientInterface
     public function close(): void;
 
     /**
-     * Close a single channel by address.
+     * Close a single channel by address and force a new connection on the
+     * next use.
      *
-     * The cached handle for that address is dropped, so the next call gets a
-     * new `Grpc\Channel` object — but **not** a new connection: ext-grpc
-     * keeps the channel in its process-global persistent table, so the new
-     * handle resolves to the same underlying `grpc_channel` and the same TCP
-     * connection (verified against grpc 1.83.0). Forcing a real reconnect
-     * needs a new persistent entry and is a separate concern.
+     * The cached handle for that address is dropped, and the replacement
+     * channel is created with `'force_new' => true` **and**
+     * `'grpc.use_local_subchannel_pool' => 1`, so it is a new underlying
+     * `grpc_channel` on a new subchannel and a new TCP connection. Both are
+     * needed: `force_new` skips ext-grpc's process-global persistent table,
+     * while the local subchannel pool keeps gRPC core's global pool from
+     * handing the new channel the subchannel it already has for the same
+     * target and arguments — and with it the same TCP connection (verified
+     * against grpc 1.83.0 by counting accepted TCP connections). This is what
+     * the retry path needs after a transport error: the channel it closes is
+     * the one that just failed (issue #717).
      *
-     * No-op if the client has already been closed.
+     * No-op if the client has already been closed, or if no channel is
+     * cached for the address.
      *
      * @param string $address Channel address to close
      */
     public function closeChannel(string $address): void;
+
+    /**
+     * Drop the cached channels that were idle longer than the idle TTL.
+     *
+     * The transport also sweeps by itself when a request arrives; a
+     * long-running worker calls this from its own tick to reclaim channels
+     * while it is quiet. A channel with in-flight calls is skipped. Unlike
+     * {@see closeChannel()}, an idle eviction keeps using the persistent
+     * entry: the channel was not closed because it is believed broken, so a
+     * new call reuses the warm connection.
+     *
+     * No-op if the client has already been closed.
+     */
+    public function reapIdleChannels(): void;
 
     /**
      * Get or create a gRPC channel for the given address.

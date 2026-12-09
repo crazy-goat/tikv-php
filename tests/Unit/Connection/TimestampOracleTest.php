@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\Connection;
 
+use CrazyGoat\Proto\Pdpb\ResponseHeader;
 use CrazyGoat\Proto\Pdpb\Timestamp;
 use CrazyGoat\Proto\Pdpb\TsoRequest;
 use CrazyGoat\Proto\Pdpb\TsoResponse;
@@ -11,6 +12,7 @@ use CrazyGoat\TiKV\Client\Connection\PdClient;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Connection\TimestampOracle;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -20,6 +22,54 @@ use Psr\Log\NullLogger;
 
 class TimestampOracleTest extends TestCase
 {
+    /**
+     * A non-positive TSO deadline is a configuration error (issue #276,
+     * GRPC-17) and is reported here, where the mistake was made, instead of
+     * deep inside the transport.
+     */
+    public function testANonPositiveTsoTimeoutIsRejected(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getClusterId')->willReturn(1);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('tsoTimeoutMs must be greater than 0, got 0');
+
+        new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            fn() => $pdClient->getClusterId(),
+            fn(int $id) => $pdClient->setClusterId($id),
+            new NullLogger(),
+            tsoTimeoutMs: 0,
+        );
+    }
+
+    /**
+     * A non-positive timeout passed to a call is rejected at the call site,
+     * not deep inside the transport (issue #276, GRPC-17).
+     */
+    public function testANonPositiveCallTimeoutIsRejected(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getClusterId')->willReturn(1);
+
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            fn() => $pdClient->getClusterId(),
+            fn(int $id) => $pdClient->setClusterId($id),
+            new NullLogger(),
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('timeoutMs must be greater than 0, got 0');
+
+        $oracle->getTimestamp(0);
+    }
+
     public function testGetTimestampReturnsComposedTimestamp(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
@@ -97,6 +147,57 @@ class TimestampOracleTest extends TestCase
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('TSO response missing timestamp');
         $oracle->getTimestamp();
+    }
+
+    /**
+     * A present but zero-valued timestamp must be rejected (issue #230,
+     * TXN-25): TiKV reads timestamp 0 as "no version", so a transaction
+     * started with it would read nothing and write locks no correct
+     * resolver can reason about.
+     */
+    public function testGetTimestampThrowsOnZeroValuedTimestamp(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturn($this->makeTsoResponse(0, 0, 1));
+
+        $oracle = $this->makeOracle($grpc);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('TSO response contained an invalid physical timestamp');
+        $oracle->getTimestamp();
+    }
+
+    /**
+     * The validation lives in the shared extraction path, so an explicit
+     * batch is covered too — including a zero physical part hidden behind
+     * a non-zero logical counter (issue #230, TXN-25).
+     */
+    public function testGetTimestampBatchThrowsOnZeroPhysicalWithNonZeroLogical(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturn($this->makeTsoResponse(0, 7, 1));
+
+        $oracle = $this->makeOracle($grpc);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('TSO response contained an invalid physical timestamp');
+        $oracle->getTimestampBatch(1);
+    }
+
+    /**
+     * A negative physical component is equally unusable and must fail
+     * closed on the low-resolution path as well (issue #230, TXN-25).
+     */
+    public function testGetLowResolutionTimestampThrowsOnNegativePhysical(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturn($this->makeTsoResponse(-1, 0, 1));
+
+        $oracle = $this->makeOracle($grpc);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('TSO response contained an invalid physical timestamp');
+        $oracle->getLowResolutionTimestamp();
     }
 
     public function testGetTimestampThrowsOnGrpcExceptionInsteadOfFabricating(): void
@@ -303,11 +404,85 @@ class TimestampOracleTest extends TestCase
         $oracle->getTimestamp();
     }
 
-    public function testGetTimestampThrowsOnClusterIdMismatchWhenPdClientIsInterfaceMock(): void
+    public function testLaterTsoResponseHeaderWithDifferentClusterIdThrows(): void
+    {
+        $matching = $this->makeTsoResponse(1715000000000, 5, 1);
+        $matchingHeader = new ResponseHeader();
+        $matchingHeader->setClusterId(100);
+        $matching->setHeader($matchingHeader);
+
+        $mismatching = $this->makeTsoResponse(1715000000001, 6, 1);
+        $mismatchingHeader = new ResponseHeader();
+        $mismatchingHeader->setClusterId(999);
+        $mismatching->setHeader($mismatchingHeader);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnOnConsecutiveCalls($matching, $mismatching);
+
+        $clusterId = null;
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId): void {
+                $clusterId = $id;
+            },
+            new NullLogger(),
+        );
+
+        $this->assertSame([(1715000000000 << 18) + 5], $oracle->getTimestampBatch(1));
+        $this->assertSame(100, $clusterId);
+
+        try {
+            $oracle->getTimestampBatch(1);
+            $this->fail('Expected TiKvException for a later TSO response from another cluster');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: established 100, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(100, $clusterId);
+    }
+
+    public function testTsoHeaderClusterIdZeroIsNotLearned(): void
+    {
+        $response = $this->makeTsoResponse(1715000000000, 5, 1);
+        $header = new ResponseHeader();
+        $header->setClusterId(0);
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturn($response);
+
+        $clusterId = null;
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId): void {
+                $clusterId = $id;
+            },
+            new NullLogger(),
+        );
+
+        $this->assertSame((1715000000000 << 18) + 5, $oracle->getTimestamp());
+        $this->assertNull($clusterId);
+    }
+
+    public function testGetTimestampRejectsClusterIdMismatchThatWouldOverwriteEstablishedId(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getClusterId')->willReturn(1);
+        $pdClient->expects($this->never())->method('setClusterId');
 
         $grpc->method('call')
             ->willThrowException(new GrpcException('mismatch cluster id, need 42 but got 0', 14));
@@ -321,13 +496,27 @@ class TimestampOracleTest extends TestCase
         );
 
         $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('TSO request failed');
+        $this->expectExceptionMessage('Cluster ID mismatch: established 1, server reported 42');
         $oracle->getTimestamp();
     }
 
     // ==================================================================
     // Batch TSO (issue #420, GAP-06)
     // ==================================================================
+
+    /**
+     * Realistic physical base (milliseconds since the epoch) for the pooled
+     * timestamp tests. Since issue #230 a response with a zero physical
+     * component is rejected, so a pooled handout can no longer be modelled
+     * as a bare small integer: the tests keep their readable offsets
+     * (1000, 1001, …) on top of this base.
+     */
+    private const TS_BASE = 1715000000000 << 18;
+
+    private function pooledTs(int $offset): int
+    {
+        return self::TS_BASE + $offset;
+    }
 
     private function makeTsoResponse(int $physical, int $logical, int $count): TsoResponse
     {
@@ -345,8 +534,10 @@ class TimestampOracleTest extends TestCase
     private function makePooledResponse(int $firstTs, int $count): TsoResponse
     {
         // PD's response timestamp is the highest (last) of the granted
-        // range; the oracle derives `first … last` from it.
-        $last = $firstTs + $count - 1;
+        // range; the oracle derives `first … last` from it. $firstTs is an
+        // offset from TS_BASE so the response always carries a positive
+        // physical component (issue #230).
+        $last = self::TS_BASE + $firstTs + $count - 1;
         $ts = new Timestamp();
         $ts->setPhysical($last >> 18);
         $ts->setLogical($last & ((1 << 18) - 1));
@@ -476,10 +667,10 @@ class TimestampOracleTest extends TestCase
 
         $oracle = $this->makeOracle($grpc, clock: static fn (): int => 1_000_000, poolSize: 4);
 
-        $this->assertSame(1000, $oracle->getTimestamp());
-        $this->assertSame(1001, $oracle->getTimestamp());
-        $this->assertSame(1002, $oracle->getTimestamp());
-        $this->assertSame(1003, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1002), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1003), $oracle->getTimestamp());
     }
 
     public function testGetTimestampPoolSizeOneDisablesPooling(): void
@@ -505,9 +696,9 @@ class TimestampOracleTest extends TestCase
 
         $oracle = $this->makeOracle($grpc, poolSize: 1);
 
-        $this->assertSame(1000, $oracle->getTimestamp());
-        $this->assertSame(1001, $oracle->getTimestamp());
-        $this->assertSame(1002, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1002), $oracle->getTimestamp());
     }
 
     public function testGetTimestampRejectsPoolSizeBelowOne(): void
@@ -639,10 +830,10 @@ class TimestampOracleTest extends TestCase
         };
         $oracle = $this->makeOracle($grpc, clock: $clock, poolSize: 64, poolMaxAgeMs: 100);
 
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $nowMs = 1_000_200; // age 200ms > the 100ms window: pool must be discarded
 
-        $this->assertSame(2000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(2000), $oracle->getTimestamp());
     }
 
     public function testDefaultPoolMaxAgeIsFiveMilliseconds(): void
@@ -670,10 +861,10 @@ class TimestampOracleTest extends TestCase
         // No explicit poolMaxAgeMs: pins the shipped default bound.
         $oracle = $this->makeOracle($grpc, clock: $clock);
 
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $nowMs += TimestampOracle::DEFAULT_TIMESTAMP_POOL_MAX_AGE_MS;
 
-        $this->assertSame(1001, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
     }
 
     public function testDefaultPoolMaxAgeRefillsOncePastTheBound(): void
@@ -693,11 +884,11 @@ class TimestampOracleTest extends TestCase
         // No explicit poolMaxAgeMs: pins the shipped default bound.
         $oracle = $this->makeOracle($grpc, clock: $clock);
 
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $nowMs += TimestampOracle::DEFAULT_TIMESTAMP_POOL_MAX_AGE_MS + 1;
 
         // The stale pool must not be served; a fresh grant is required.
-        $this->assertSame(2000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(2000), $oracle->getTimestamp());
     }
 
     public function testGetTimestampDiscardsPoolWhenClusterIdChanges(): void
@@ -729,10 +920,10 @@ class TimestampOracleTest extends TestCase
             static fn (): int => 1_000_000,
         );
 
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $clusterId = 2;
 
-        $this->assertSame(2000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(2000), $oracle->getTimestamp());
     }
 
     public function testGetTimestampDiscardsPoolAfterProcessChange(): void
@@ -754,10 +945,10 @@ class TimestampOracleTest extends TestCase
             },
         );
 
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $pid = 2000; // simulate the pool crossing a fork boundary
 
-        $this->assertSame(2000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(2000), $oracle->getTimestamp());
     }
 
     public function testGetTimestampBatchDiscardsPool(): void
@@ -775,9 +966,9 @@ class TimestampOracleTest extends TestCase
 
         // Fill the pool with 1000..1063; the batch advances PD to 5000 and
         // must drop the pool so getTimestamp() cannot return 1001 next.
-        $this->assertSame(1000, $oracle->getTimestamp());
-        $this->assertSame([5000], $oracle->getTimestampBatch(1));
-        $this->assertSame(6000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
+        $this->assertSame([$this->pooledTs(5000)], $oracle->getTimestampBatch(1));
+        $this->assertSame($this->pooledTs(6000), $oracle->getTimestamp());
     }
 
     public function testLowResolutionTimestampDoesNotDisturbPool(): void
@@ -797,12 +988,12 @@ class TimestampOracleTest extends TestCase
         );
 
         // Fill the pooled range 1000..1063; 1000 is served by the first call.
-        $this->assertSame(1000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         // The low-resolution path fetches its own timestamp and must not
         // drop or perturb the pool.
         $this->assertSame(((1715000000000 << 18) + 9), $oracle->getLowResolutionTimestamp());
         // Still served from the pool: no third RPC.
-        $this->assertSame(1001, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
     }
 
     public function testFailedPoolRefillLeavesNothingPooledToServe(): void
@@ -822,8 +1013,8 @@ class TimestampOracleTest extends TestCase
             poolSize: 2,
         );
 
-        $this->assertSame(1000, $oracle->getTimestamp());
-        $this->assertSame(1001, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
 
         try {
             // Pool exhausted -> refill; the TSO RPC fails closed.
@@ -834,7 +1025,7 @@ class TimestampOracleTest extends TestCase
 
         // Nothing from the failed refill may be served: the next call must
         // perform a fresh RPC rather than replay a pooled/stale value.
-        $this->assertSame(2000, $oracle->getTimestamp());
+        $this->assertSame($this->pooledTs(2000), $oracle->getTimestamp());
     }
 
     // ==================================================================
@@ -928,5 +1119,267 @@ class TimestampOracleTest extends TestCase
         $oracle->getLowResolutionTimestamp();
         $nowMs = 1_000_001; // any elapsed ms exceeds the 0 bound
         $oracle->getLowResolutionTimestamp();
+    }
+
+    // ==================================================================
+    // Expected cluster ID (issue #308, SEC-05)
+    // ==================================================================
+
+    public function testExpectedClusterIdAcceptsMatchingHeaderId(): void
+    {
+        $response = $this->makeTsoResponse(1715000000000, 5, 1);
+        $header = new ResponseHeader();
+        $header->setClusterId(12345);
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturn($response);
+
+        $clusterId = null;
+        $setCalls = [];
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId, &$setCalls): void {
+                $clusterId = $id;
+                $setCalls[] = $id;
+            },
+            new NullLogger(),
+            expectedClusterId: 12345,
+        );
+
+        $this->assertSame((1715000000000 << 18) + 5, $oracle->getTimestamp());
+        $this->assertSame(12345, $clusterId);
+        $this->assertSame([12345], $setCalls);
+    }
+
+    public function testExpectedClusterIdRejectsMismatchingHeaderId(): void
+    {
+        $response = $this->makeTsoResponse(1715000000000, 5, 1);
+        $header = new ResponseHeader();
+        $header->setClusterId(999);
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturn($response);
+
+        $clusterId = null;
+        $setCalls = [];
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId, &$setCalls): void {
+                $clusterId = $id;
+                $setCalls[] = $id;
+            },
+            new NullLogger(),
+            expectedClusterId: 12345,
+        );
+
+        try {
+            $oracle->getTimestamp();
+            $this->fail('Expected TiKvException for a mismatching TSO header cluster ID');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertNull($clusterId);
+        $this->assertSame([], $setCalls);
+    }
+
+    public function testExpectedClusterIdRejectsHeaderlessTsoResponse(): void
+    {
+        $response = $this->makeTsoResponse(1715000000000, 5, 1);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturn($response);
+
+        $clusterId = null;
+        $setCalls = [];
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId, &$setCalls): void {
+                $clusterId = $id;
+                $setCalls[] = $id;
+            },
+            new NullLogger(),
+            expectedClusterId: 12345,
+        );
+
+        try {
+            $oracle->getTimestamp();
+            $this->fail('Expected TiKvException for a headerless TSO response');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID missing: expected 12345, response carried none',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertNull($clusterId);
+        $this->assertSame([], $setCalls);
+    }
+
+    public function testExpectedClusterIdIsCheckedOnLaterTsoResponseHeaders(): void
+    {
+        $matching = $this->makeTsoResponse(1715000000000, 5, 1);
+        $matchingHeader = new ResponseHeader();
+        $matchingHeader->setClusterId(12345);
+        $matching->setHeader($matchingHeader);
+
+        $mismatching = $this->makeTsoResponse(1715000000001, 6, 1);
+        $mismatchingHeader = new ResponseHeader();
+        $mismatchingHeader->setClusterId(999);
+        $mismatching->setHeader($mismatchingHeader);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnOnConsecutiveCalls($matching, $mismatching);
+
+        $clusterId = null;
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId): void {
+                $clusterId = $id;
+            },
+            new NullLogger(),
+            expectedClusterId: 12345,
+        );
+
+        $this->assertSame([(1715000000000 << 18) + 5], $oracle->getTimestampBatch(1));
+        $this->assertSame(12345, $clusterId);
+
+        try {
+            $oracle->getTimestampBatch(1);
+            $this->fail('Expected TiKvException for a later mismatching TSO header');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(12345, $clusterId);
+    }
+
+    public function testExpectedClusterIdRejectsMismatchingErrorStringId(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+
+        $clusterId = null;
+        $setCalls = [];
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): ?int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId, &$setCalls): void {
+                $clusterId = $id;
+                $setCalls[] = $id;
+            },
+            new NullLogger(),
+            expectedClusterId: 12345,
+        );
+
+        try {
+            $oracle->getTimestamp();
+            $this->fail('Expected TiKvException for a mismatching error-string cluster ID');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertNull($clusterId);
+        $this->assertSame([], $setCalls);
+    }
+
+    public function testEstablishedClusterIdCannotBeOverwrittenByErrorString(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+
+        $clusterId = 100;
+        $setCalls = [];
+        $oracle = new TimestampOracle(
+            $grpc,
+            '127.0.0.1:2379',
+            function () use (&$clusterId): int {
+                return $clusterId;
+            },
+            function (int $id) use (&$clusterId, &$setCalls): void {
+                $clusterId = $id;
+                $setCalls[] = $id;
+            },
+            new NullLogger(),
+        );
+
+        try {
+            $oracle->getTimestamp();
+            $this->fail('Expected TiKvException for an error-string overwrite');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: established 100, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(100, $clusterId);
+        $this->assertSame([], $setCalls);
+    }
+
+    public function testExpectedClusterIdRejectsZero(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('expectedClusterId must be greater than 0, got 0');
+
+        new TimestampOracle(
+            $this->createMock(GrpcClientInterface::class),
+            '127.0.0.1:2379',
+            static fn (): ?int => null,
+            static function (int $id): void {
+            },
+            expectedClusterId: 0,
+        );
+    }
+
+    public function testExpectedClusterIdRejectsNegative(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('expectedClusterId must be greater than 0, got -1');
+
+        new TimestampOracle(
+            $this->createMock(GrpcClientInterface::class),
+            '127.0.0.1:2379',
+            static fn (): ?int => null,
+            static function (int $id): void {
+            },
+            expectedClusterId: -1,
+        );
     }
 }

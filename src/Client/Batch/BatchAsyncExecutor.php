@@ -7,6 +7,7 @@ namespace CrazyGoat\TiKV\Client\Batch;
 use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
+use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -46,29 +47,66 @@ final readonly class BatchAsyncExecutor
      *     results from successful calls. Deadline and unexpected throwable
      *     exits still cancel unfinished futures.
      *
+     * The deadline is checked at dispatch and wait **boundaries** (before each
+     * dispatch and before each wait), never during one blocking wait. One wait
+     * on a `CheckedGrpcFuture::fromRetryableDispatch()` future runs the
+     * whole retry loop of one region (up to
+     * `RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`, plus one per-call timeout),
+     * so the worst case is `$deadlineMs` plus one region's full retry loop
+     * (plus the time of a callable that blocks while it dispatches, e.g. a PD
+     * lookup on a cold region cache). `TimeoutConfig` rejects a batch deadline
+     * that is shorter than a per-call timeout (issue #275).
+     *
      * Errors raised during dispatch and wait phases are accumulated and
      * reported via {@see BatchPartialFailureException} after all calls have
      * been observed.
      *
-     * @param array<int, callable(): mixed> $regionCalls regionId => callable
+     * @param array<int, callable(): mixed> $regionCalls fan-out slot => callable
      *                                                   returning GrpcFuture,
      *                                                   CheckedGrpcFuture, or
-     *                                                   a direct value
+     *                                                   a direct value. The key
+     *                                                   is an internal slot index
+     *                                                   (a sub-batch/segment
+     *                                                   ordinal), not a TiKV
+     *                                                   region ID; it is what
+     *                                                   the exception context
+     *                                                   reports.
      * @param int                            $deadlineMs Wall-clock deadline in
      *                                                   milliseconds for
      *                                                   dispatch+wait; 0
-     *                                                   disables the deadline.
+     *                                                   disables the deadline
+     *                                                   (explicit opt-out; the
+     *                                                   default is finite).
      *                                                   When exceeded a
      *                                                   {@see BatchDeadlineExceededException}
      *                                                   is thrown after
      *                                                   cancelling any
      *                                                   in-flight futures.
+     * @param array<int, BatchCallId>         $labels     fan-out slot => call
+     *                                                   descriptor (issue #285,
+     *                                                   GRPC-26). When supplied,
+     *                                                   log context names the
+     *                                                   real TiKV region ID and
+     *                                                   the sub-batch index
+     *                                                   instead of the slot
+     *                                                   index; the exception
+     *                                                   exposes them through
+     *                                                   {@see BatchPartialFailureException::getFailedRegionIds()}.
+     *                                                   Omitted entries fall
+     *                                                   back to a `callKey`
+     *                                                   log field.
      * @return array<int, mixed>
      * @throws BatchPartialFailureException   If any region fails
      * @throws BatchDeadlineExceededException If $deadlineMs > 0 and dispatch+wait exceeds it
+     * @throws \RuntimeException              If a callable throws a non-TiKvException
+     *                                        (e.g. a regroup signal); in-flight futures
+     *                                        are cancelled first
      */
-    public function executeParallel(array $regionCalls, int $deadlineMs = 0): array
-    {
+    public function executeParallel(
+        array $regionCalls,
+        int $deadlineMs = TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS,
+        array $labels = [],
+    ): array {
         $totalRegions = count($regionCalls);
 
         $this->logger->debug('Starting parallel batch execution', [
@@ -83,29 +121,35 @@ final readonly class BatchAsyncExecutor
         // phase doesn't extend the wall-clock budget indefinitely.
         $futures = [];
         $errors = [];
-        foreach ($regionCalls as $regionId => $callable) {
+        foreach ($regionCalls as $slot => $callable) {
             if ($deadlineMs > 0) {
                 $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
                 if ($elapsedMs >= $deadlineMs) {
-                    $this->logger->error('Batch deadline exhausted during dispatch', [
-                        'regionId' => $regionId,
-                        'elapsedMs' => $elapsedMs,
-                        'deadlineMs' => $deadlineMs,
-                    ]);
+                    $this->logger->error(
+                        'Batch deadline exhausted during dispatch',
+                        $this->logContext($slot, $labels) + [
+                            'elapsedMs' => $elapsedMs,
+                            'deadlineMs' => $deadlineMs,
+                        ],
+                    );
                     $this->cancelAll($futures);
-                    throw new BatchDeadlineExceededException($deadlineMs, $elapsedMs, [
-                        'dispatchedRegions' => array_keys($futures),
-                        'pendingRegions' => array_keys(array_diff_key($regionCalls, $futures)),
-                    ]);
+                    throw new BatchDeadlineExceededException(
+                        $deadlineMs,
+                        $elapsedMs,
+                        $this->deadlineContext(
+                            $labels,
+                            array_keys($futures),
+                            array_keys(array_diff_key($regionCalls, $futures)),
+                        ),
+                    );
                 }
             }
 
             try {
-                $futures[$regionId] = $callable();
+                $futures[$slot] = $callable();
             } catch (TiKvException $e) {
-                $errors[$regionId] = $e;
-                $this->logger->warning('Region failed during dispatch', [
-                    'regionId' => $regionId,
+                $errors[$slot] = $e;
+                $this->logger->warning('Region failed during dispatch', $this->logContext($slot, $labels) + [
                     'error' => $e->getMessage(),
                 ]);
             }
@@ -116,29 +160,36 @@ final readonly class BatchAsyncExecutor
         // futures to prevent gRPC channel/completion-queue leaks.
         $results = [];
         try {
-            foreach ($futures as $regionId => $future) {
+            foreach ($futures as $slot => $future) {
                 if ($deadlineMs > 0) {
                     $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
                     if ($elapsedMs >= $deadlineMs) {
-                        $this->logger->error('Batch deadline exhausted during wait', [
-                            'regionId' => $regionId,
-                            'elapsedMs' => $elapsedMs,
-                            'deadlineMs' => $deadlineMs,
-                        ]);
+                        $this->logger->error(
+                            'Batch deadline exhausted during wait',
+                            $this->logContext($slot, $labels) + [
+                                'elapsedMs' => $elapsedMs,
+                                'deadlineMs' => $deadlineMs,
+                            ],
+                        );
                         $this->cancelAll($futures);
-                        throw new BatchDeadlineExceededException($deadlineMs, $elapsedMs, [
-                            'pendingRegions' => array_keys(array_diff_key($futures, $results, $errors)),
-                        ]);
+                        throw new BatchDeadlineExceededException(
+                            $deadlineMs,
+                            $elapsedMs,
+                            $this->deadlineContext(
+                                $labels,
+                                array_keys($futures),
+                                array_keys(array_diff_key($futures, $results, $errors)),
+                            ),
+                        );
                     }
                 }
 
                 try {
-                    $results[$regionId] = $this->awaitValue($future);
-                    $this->logger->debug('Region completed successfully', ['regionId' => $regionId]);
+                    $results[$slot] = $this->awaitValue($future);
+                    $this->logger->debug('Region completed successfully', $this->logContext($slot, $labels));
                 } catch (TiKvException $e) {
-                    $errors[$regionId] = $e;
-                    $this->logger->warning('Region failed', [
-                        'regionId' => $regionId,
+                    $errors[$slot] = $e;
+                    $this->logger->warning('Region failed', $this->logContext($slot, $labels) + [
                         'error' => $e->getMessage(),
                     ]);
                     // Continue awaiting other in-flight calls so the partial
@@ -157,7 +208,7 @@ final readonly class BatchAsyncExecutor
         }
 
         if ($errors !== []) {
-            throw new BatchPartialFailureException($errors, $totalRegions, $results);
+            throw new BatchPartialFailureException($errors, $totalRegions, $results, $labels);
         }
 
         $this->logger->debug('Parallel batch execution completed', [
@@ -186,10 +237,16 @@ final readonly class BatchAsyncExecutor
      * {@see BatchPartialFailureException}; later windows are never
      * dispatched.
      *
-     * @param array<int, callable(): mixed> $regionCalls regionId => callable
+     * @param array<int, callable(): mixed> $regionCalls fan-out slot => callable
      *                                                   returning GrpcFuture,
      *                                                   CheckedGrpcFuture, or
-     *                                                   a direct value
+     *                                                   a direct value. The key
+     *                                                   is an internal slot index
+     *                                                   (a sub-batch/segment
+     *                                                   ordinal), not a TiKV
+     *                                                   region ID; it is what
+     *                                                   the exception context
+     *                                                   reports.
      * @param int                           $maxConcurrency maximum number of
      *                                                      in-flight requests;
      *                                                      must be >= 1
@@ -197,7 +254,13 @@ final readonly class BatchAsyncExecutor
      *                                                      for dispatch+wait
      *                                                      across ALL windows;
      *                                                      0 disables it
-     * @return array<int, mixed> results keyed by the original regionId
+     * @param array<int, BatchCallId>       $labels         fan-out slot => call
+     *                                                      descriptor, forwarded
+     *                                                      to
+     *                                                      {@see self::executeParallel()}
+     *                                                      (issue #285,
+     *                                                      GRPC-26)
+     * @return array<int, mixed> results keyed by the original fan-out slot
      * @throws BatchPartialFailureException   If any region fails
      * @throws BatchDeadlineExceededException If $deadlineMs > 0 and dispatch+wait exceeds it
      * @throws \InvalidArgumentException      If $maxConcurrency < 1
@@ -205,7 +268,8 @@ final readonly class BatchAsyncExecutor
     public function executeParallelCapped(
         array $regionCalls,
         int $maxConcurrency = self::DEFAULT_MAX_CONCURRENCY,
-        int $deadlineMs = 0,
+        int $deadlineMs = TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS,
+        array $labels = [],
     ): array {
         if ($maxConcurrency < 1) {
             throw new \InvalidArgumentException(sprintf(
@@ -218,14 +282,177 @@ final readonly class BatchAsyncExecutor
             return [];
         }
 
+        $startTimeMs = $deadlineMs > 0 ? (int) (microtime(true) * 1000) : 0;
         $results = [];
         foreach (array_chunk($regionCalls, $maxConcurrency, true) as $window) {
-            foreach ($this->executeParallel($window, $deadlineMs) as $regionId => $result) {
+            // One budget for ALL windows: each window gets what is left, so
+            // N windows cannot stretch the batch to N times the deadline.
+            $windowDeadlineMs = $deadlineMs;
+            if ($deadlineMs > 0) {
+                $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
+                if ($elapsedMs >= $deadlineMs) {
+                    $this->logger->error('Batch deadline exhausted between windows', [
+                        'elapsedMs' => $elapsedMs,
+                        'deadlineMs' => $deadlineMs,
+                    ]);
+                    throw $this->capDeadlineException(
+                        $regionCalls,
+                        $results,
+                        $deadlineMs,
+                        $elapsedMs,
+                        array_keys($results),
+                        $labels,
+                    );
+                }
+                $windowDeadlineMs = $deadlineMs - $elapsedMs;
+            }
+
+            try {
+                $windowResults = $this->executeParallel($window, $windowDeadlineMs, $labels);
+            } catch (BatchDeadlineExceededException $e) {
+                // The inner exception speaks for one window and for the
+                // remaining budget. Report the configured deadline, the total
+                // elapsed time and every region that has no result, including
+                // the windows that never started.
+                /** @var array<int, int> $dispatched */
+                $dispatched = $e->getContext()['dispatchedRegions'] ?? array_keys($window);
+                throw $this->capDeadlineException(
+                    $regionCalls,
+                    $results,
+                    $deadlineMs,
+                    (int) (microtime(true) * 1000) - $startTimeMs,
+                    array_merge(array_keys($results), $dispatched),
+                    $labels,
+                );
+            }
+
+            foreach ($windowResults as $regionId => $result) {
                 $results[$regionId] = $result;
             }
         }
 
         return $results;
+    }
+
+    /**
+     * Build the exception for a deadline that ran out inside
+     * executeParallelCapped(): the configured deadline, the total elapsed
+     * time, and every region without a result as pending.
+     *
+     * @param array<int, callable(): mixed> $regionCalls
+     * @param array<int, mixed>             $results
+     * @param array<int, int>               $dispatched
+     * @param array<int, BatchCallId>       $labels
+     */
+    private function capDeadlineException(
+        array $regionCalls,
+        array $results,
+        int $deadlineMs,
+        int $elapsedMs,
+        array $dispatched,
+        array $labels = [],
+    ): BatchDeadlineExceededException {
+        return new BatchDeadlineExceededException(
+            $deadlineMs,
+            $elapsedMs,
+            $this->deadlineContext(
+                $labels,
+                $dispatched,
+                array_keys(array_diff_key($regionCalls, $results)),
+            ),
+        );
+    }
+
+    /**
+     * Log fields identifying a fan-out slot: the real region ID and
+     * sub-batch index when the caller supplied a descriptor, otherwise the
+     * slot under an honest `callKey` name (never a fabricated `regionId`).
+     *
+     * @param array<int, BatchCallId> $labels
+     * @return array<string, int|string>
+     */
+    private function logContext(int $slot, array $labels): array
+    {
+        $callId = $labels[$slot] ?? null;
+        if (!$callId instanceof BatchCallId) {
+            return ['callKey' => $slot];
+        }
+
+        return [
+            'regionId' => $callId->regionId,
+            'subBatchIndex' => $callId->subBatchIndex,
+        ];
+    }
+
+    /**
+     * Build the diagnostic context of a deadline exception. The historical
+     * `dispatchedRegions`/`pendingRegions` keys stay fan-out slots (their
+     * consumers are internal and several tests pin them); when descriptors
+     * are available the same context also carries the real TiKV region IDs
+     * and the per-call identities, so a failure can be correlated with the
+     * cluster (issue #285, GRPC-26).
+     *
+     * @param array<int, BatchCallId> $labels
+     * @param array<int, int>         $dispatched
+     * @param array<int, int>         $pending
+     * @return array<string, mixed>
+     */
+    private function deadlineContext(array $labels, array $dispatched, array $pending): array
+    {
+        $context = [
+            'dispatchedRegions' => array_values(array_unique($dispatched)),
+            'pendingRegions' => array_values(array_unique($pending)),
+        ];
+
+        if ($labels === []) {
+            return $context;
+        }
+
+        $context['dispatchedRegionIds'] = $this->regionIdsFor($labels, $dispatched);
+        $context['pendingRegionIds'] = $this->regionIdsFor($labels, $pending);
+        $context['dispatchedCalls'] = $this->describeCalls($labels, $dispatched);
+        $context['pendingCalls'] = $this->describeCalls($labels, $pending);
+
+        return $context;
+    }
+
+    /**
+     * @param array<int, BatchCallId> $labels
+     * @param array<int, int>         $slots
+     * @return list<int>
+     */
+    private function regionIdsFor(array $labels, array $slots): array
+    {
+        $regionIds = [];
+        foreach ($slots as $slot) {
+            $callId = $labels[$slot] ?? null;
+            if ($callId instanceof BatchCallId) {
+                $regionIds[$callId->regionId] = true;
+            }
+        }
+
+        $regionIds = array_keys($regionIds);
+        sort($regionIds);
+
+        return $regionIds;
+    }
+
+    /**
+     * @param array<int, BatchCallId> $labels
+     * @param array<int, int>         $slots
+     * @return list<string>
+     */
+    private function describeCalls(array $labels, array $slots): array
+    {
+        $calls = [];
+        foreach ($slots as $slot) {
+            $callId = $labels[$slot] ?? null;
+            if ($callId instanceof BatchCallId) {
+                $calls[] = (string) $callId;
+            }
+        }
+
+        return $calls;
     }
 
     /**
@@ -253,7 +480,7 @@ final readonly class BatchAsyncExecutor
      * underlying gRPC layer because cancellation may be invoked during
      * shutdown and must never propagate.
      *
-     * @param array<int, mixed> $futures regionId => value (GrpcFuture, CheckedGrpcFuture, or
+     * @param array<int, mixed> $futures fan-out slot => value (GrpcFuture, CheckedGrpcFuture, or
      *                                              direct)
      */
     private function cancelAll(array $futures): void

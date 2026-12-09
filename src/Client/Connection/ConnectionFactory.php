@@ -17,6 +17,8 @@ use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
+use CrazyGoat\TiKV\Client\Observability\NoOpTracer;
+use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
 use CrazyGoat\TiKV\Client\Tls\TlsConfigBuilder;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -57,6 +59,7 @@ final class ConnectionFactory
         'clientCert',
         'clientKey',
     ];
+
 
     /**
      * Options that configure the gRPC transport the factory builds. They
@@ -111,6 +114,7 @@ final class ConnectionFactory
         $resolvedLogger = $logger ?? new NullLogger();
 
         $metrics = self::resolveMetrics($options);
+        $tracer = self::resolveTracer($options);
 
         $suppliedGrpc = self::resolveSuppliedGrpcClient($options);
 
@@ -121,6 +125,10 @@ final class ConnectionFactory
             self::rejectTransportOptions($options);
             $grpc = $suppliedGrpc;
             $tlsConfig = null;
+            // The application built this transport, so the factory cannot
+            // know whether it uses TLS. Report "unknown" instead of letting
+            // the null $tlsConfig read as plaintext (issue #695).
+            $tlsState = TlsState::Unknown;
             $ownsGrpcClient = false;
 
             // options['metrics'] is a client-side option: it always backs
@@ -135,8 +143,15 @@ final class ConnectionFactory
                     . 'gRPC transport keeps its own metrics backend',
                 );
             }
+            if (isset($options['tracer'])) {
+                $resolvedLogger->debug(
+                    "options['tracer'] backs the client-side trace events only: the injected "
+                    . 'gRPC transport keeps its own tracing callback',
+                );
+            }
         } else {
             $tlsConfig = self::buildTlsConfig($options);
+            $tlsState = TlsState::forFactoryBuiltTransport($tlsConfig);
 
             $grpcArgs = self::resolveGrpcChannelArgs($options);
             $allowInsecure = self::resolveAllowInsecure($options);
@@ -154,6 +169,10 @@ final class ConnectionFactory
                 maxSendMessageBytes: $grpcArgs['maxSendMessageBytes'],
                 keepaliveTimeMs: $grpcArgs['keepaliveTimeMs'],
                 keepaliveTimeoutMs: $grpcArgs['keepaliveTimeoutMs'],
+                keepalivePermitWithoutCalls: $grpcArgs['keepalivePermitWithoutCalls'],
+                compression: $grpcArgs['compression'],
+                initialWindowSizeBytes: $grpcArgs['initialWindowSizeBytes'],
+                tracer: $tracer,
             );
             $ownsGrpcClient = true;
         }
@@ -161,6 +180,7 @@ final class ConnectionFactory
         $resolvedMode = $mode ?? Mode::Raw;
         $resolvedCodec = $codec ?? new CodecV1($resolvedMode);
         $apiVersion = self::resolveApiVersion($options);
+        $expectedClusterId = self::resolveExpectedClusterId($options);
         // Built before the PdClients below: PD and TSO deadlines are
         // configured on TimeoutConfig and read from the client (issue #260).
         $timeoutConfig = self::buildTimeoutConfig($options);
@@ -176,6 +196,7 @@ final class ConnectionFactory
                 self::resolveTsoPoolSize($options),
                 new CodecV1($resolvedMode),
                 $timeoutConfig,
+                $expectedClusterId,
             );
             try {
                 $keyspaceId = (new KeyspaceResolver($probePdClient))->resolve($keyspaceName);
@@ -197,6 +218,7 @@ final class ConnectionFactory
             self::resolveTsoPoolSize($options),
             $resolvedCodec,
             $timeoutConfig,
+            $expectedClusterId,
         );
         if ($resolvedClusterId !== null) {
             $pdClient->setClusterId($resolvedClusterId);
@@ -220,6 +242,8 @@ final class ConnectionFactory
             allowedStorePorts: $storeHostValidation['allowedStorePorts'],
             codec: $resolvedCodec,
             ownsGrpcClient: $ownsGrpcClient,
+            tracer: $tracer,
+            tlsState: $tlsState,
         );
     }
 
@@ -296,34 +320,41 @@ final class ConnectionFactory
     }
 
     /**
-     * Resolve gRPC channel options (issue #265): options['grpc'] carries
-     * maxReceiveMessageBytes / maxSendMessageBytes / keepaliveTimeMs /
-     * keepaliveTimeoutMs. Each entry is optional; defaults come from the
-     * GrpcClient constants.
+     * Resolve gRPC channel options (issues #265, #423): options['grpc']
+     * carries maxReceiveMessageBytes / maxSendMessageBytes /
+     * keepaliveTimeMs / keepaliveTimeoutMs / keepalivePermitWithoutCalls /
+     * compression / initialWindowSizeBytes. Each entry is optional; defaults
+     * come from the GrpcClient constants.
      *
      * @param array<string, mixed> $options
      * @return array{maxReceiveMessageBytes: int, maxSendMessageBytes: int,
-     *               keepaliveTimeMs: int, keepaliveTimeoutMs: int}
+     *               keepaliveTimeMs: int, keepaliveTimeoutMs: int,
+     *               keepalivePermitWithoutCalls: bool, compression: string,
+     *               initialWindowSizeBytes: int}
      */
     private static function resolveGrpcChannelArgs(array $options): array
     {
-        $defaults = [
+        $args = [
             'maxReceiveMessageBytes' => GrpcClient::DEFAULT_MAX_RECEIVE_MESSAGE_BYTES,
             'maxSendMessageBytes' => GrpcClient::DEFAULT_MAX_SEND_MESSAGE_BYTES,
             'keepaliveTimeMs' => GrpcClient::DEFAULT_KEEPALIVE_TIME_MS,
             'keepaliveTimeoutMs' => GrpcClient::DEFAULT_KEEPALIVE_TIMEOUT_MS,
+            'keepalivePermitWithoutCalls' => GrpcClient::DEFAULT_KEEPALIVE_PERMIT_WITHOUT_CALLS,
+            'compression' => GrpcClient::DEFAULT_COMPRESSION,
+            'initialWindowSizeBytes' => GrpcClient::DEFAULT_INITIAL_WINDOW_SIZE_BYTES,
         ];
 
         if (!isset($options['grpc']) || !is_array($options['grpc'])) {
-            return $defaults;
+            return $args;
         }
 
-        $args = $defaults;
-        foreach ($defaults as $key => $default) {
-            if (!array_key_exists($key, $options['grpc'])) {
+        $grpcOptions = $options['grpc'];
+
+        foreach (['maxReceiveMessageBytes', 'maxSendMessageBytes', 'keepaliveTimeMs', 'keepaliveTimeoutMs'] as $key) {
+            if (!array_key_exists($key, $grpcOptions)) {
                 continue;
             }
-            $value = $options['grpc'][$key];
+            $value = $grpcOptions[$key];
             if (!is_int($value) || $value < 1) {
                 throw new InvalidArgumentException(
                     "options['grpc'][{$key}] must be an int >= 1, "
@@ -332,6 +363,45 @@ final class ConnectionFactory
                 );
             }
             $args[$key] = $value;
+        }
+
+        if (array_key_exists('keepalivePermitWithoutCalls', $grpcOptions)) {
+            $value = $grpcOptions['keepalivePermitWithoutCalls'];
+            if (!is_bool($value)) {
+                throw new InvalidArgumentException(
+                    "options['grpc'][keepalivePermitWithoutCalls] must be a bool, "
+                    . 'got ' . get_debug_type($value),
+                );
+            }
+            $args['keepalivePermitWithoutCalls'] = $value;
+        }
+
+        if (array_key_exists('compression', $grpcOptions)) {
+            $value = $grpcOptions['compression'];
+            $allowed = [
+                GrpcClient::COMPRESSION_NONE,
+                GrpcClient::COMPRESSION_GZIP,
+                GrpcClient::COMPRESSION_DEFLATE,
+            ];
+            if (!is_string($value) || !in_array($value, $allowed, true)) {
+                throw new InvalidArgumentException(
+                    "options['grpc'][compression] must be one of 'none', 'gzip', 'deflate', "
+                    . 'got ' . (is_string($value) ? "'{$value}'" : get_debug_type($value)),
+                );
+            }
+            $args['compression'] = $value;
+        }
+
+        if (array_key_exists('initialWindowSizeBytes', $grpcOptions)) {
+            $value = $grpcOptions['initialWindowSizeBytes'];
+            if (!is_int($value) || $value < 0) {
+                throw new InvalidArgumentException(
+                    "options['grpc'][initialWindowSizeBytes] must be an int >= 0, "
+                    . 'got ' . get_debug_type($value)
+                    . (is_int($value) ? " ({$value})" : ''),
+                );
+            }
+            $args['initialWindowSizeBytes'] = $value;
         }
 
         return $args;
@@ -395,6 +465,35 @@ final class ConnectionFactory
     }
 
     /**
+     * Resolve options['expectedClusterId'] (issue #308, SEC-05): the PD
+     * cluster ID every response header and cluster-id mismatch error must
+     * report. An absent or explicitly null option keeps the historical
+     * learn-and-adopt behaviour; any other non-positive or non-int value is
+     * a configuration error, not a silent no-op.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveExpectedClusterId(array $options): ?int
+    {
+        if (!array_key_exists('expectedClusterId', $options) || $options['expectedClusterId'] === null) {
+            return null;
+        }
+
+        $clusterId = $options['expectedClusterId'];
+        if (!is_int($clusterId)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['expectedClusterId'] must be an int (cluster ID), %s given",
+                get_debug_type($clusterId),
+            ));
+        }
+        if ($clusterId < 1) {
+            throw new InvalidArgumentException("options['expectedClusterId'] must be >= 1");
+        }
+
+        return $clusterId;
+    }
+
+    /**
      * @param array<string, mixed> $options
      */
     private static function resolveApiVersion(array $options): int
@@ -436,6 +535,28 @@ final class ConnectionFactory
         }
 
         return $metrics;
+    }
+
+    /**
+     * Resolve options['tracer'] (issue #434, GAP-20).
+     *
+     * The default is the zero-cost {@see NoOpTracer}. A non-conforming value
+     * is a configuration error: silently ignoring it would leave a user
+     * believing their spans are emitted.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveTracer(array $options): TraceEventInterface
+    {
+        $tracer = $options['tracer'] ?? new NoOpTracer();
+        if (!$tracer instanceof TraceEventInterface) {
+            throw new InvalidArgumentException(
+                "options['tracer'] must be an instance of TraceEventInterface, "
+                . 'got ' . get_debug_type($tracer),
+            );
+        }
+
+        return $tracer;
     }
 
     /**
@@ -551,11 +672,24 @@ final class ConnectionFactory
      * honouring them is impossible and ignoring them silently would leave
      * the caller believing (for example) that TLS is enforced.
      *
+     * `'tls' => null` is not a transport configuration: it means "no TLS
+     * configuration" everywhere else ({@see buildTlsConfig()}), so it is
+     * treated as absent here too and does not conflict with a supplied
+     * transport (issue #695).
+     *
      * @param array<string, mixed> $options
      */
     private static function rejectTransportOptions(array $options): void
     {
-        $conflicts = array_values(array_intersect(self::TRANSPORT_OPTION_KEYS, array_keys($options)));
+        $conflicts = [];
+        foreach (self::TRANSPORT_OPTION_KEYS as $key) {
+            if (
+                array_key_exists($key, $options)
+                && ($key !== 'tls' || $options[$key] !== null)
+            ) {
+                $conflicts[] = $key;
+            }
+        }
         if ($conflicts === []) {
             return;
         }
@@ -677,80 +811,247 @@ final class ConnectionFactory
     }
 
     /**
+     * The option keys a config class understands.
+     *
+     * Derived from the class's constructor parameters, so the list cannot
+     * drift from the class that carries the values: a new timeout field is
+     * configurable — and validated — as soon as it exists (issue #272,
+     * GRPC-13).
+     *
+     * @param class-string $class
+     * @return list<string>
+     */
+    private static function recognisedOptionKeys(string $class): array
+    {
+        $parameters = (new \ReflectionMethod($class, '__construct'))->getParameters();
+
+        $keys = [];
+        foreach ($parameters as $parameter) {
+            $keys[] = $parameter->getName();
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Reject an option key the config class does not know.
+     *
+     * A silently dropped key is a misconfiguration nobody sees: the option
+     * has no effect and the default applies, with no warning anywhere. The
+     * TLS options already fail that way (see
+     * {@see self::RECOGNISED_TLS_KEYS}); the timeouts and the slow-log
+     * thresholds now do too (issue #272, GRPC-13).
+     *
+     * @param array<array-key, mixed> $options
+     * @param list<string> $recognised
+     * @param string $optionPath the option path as the user wrote it, e.g.
+     *                           "options['timeout']"
+     */
+    private static function assertKnownOptionKeys(array $options, array $recognised, string $optionPath): void
+    {
+        $unknown = array_diff(
+            array_map(strval(...), array_keys($options)),
+            $recognised,
+        );
+
+        if ($unknown === []) {
+            return;
+        }
+
+        sort($unknown);
+
+        throw new InvalidArgumentException(sprintf(
+            'Unrecognised option(s) in %s: %s',
+            $optionPath,
+            implode(', ', $unknown),
+        ));
+    }
+
+    /**
+     * Reject non-positive timeout options before they reach
+     * {@see TimeoutConfig} (issue #276, GRPC-17).
+     *
+     * The check names the option key the user wrote, so the error points at
+     * the offending entry of the configuration array instead of at an
+     * internal field name. `batchDeadlineMs` keeps `0` as the documented
+     * "no overall batch deadline" value.
+     *
+     * @param array<array-key, mixed> $timeouts
+     * @param list<string> $recognised the keys the config class knows; every
+     *                                 key has already been checked against it
+     */
+    private static function assertPositiveTimeoutOptions(array $timeouts, array $recognised): void
+    {
+        $optionPath = "options['timeout']";
+        foreach ($timeouts as $key => $value) {
+            if (!is_string($key) || !in_array($key, $recognised, true)) {
+                continue;
+            }
+            if (!is_int($value)) {
+                // The type is checked by assertIntOptions() first.
+                continue;
+            }
+            if ($key === 'batchDeadlineMs') {
+                if ($value < 0) {
+                    throw new InvalidArgumentException(
+                        sprintf('%s[%s] must be greater than or equal to 0, got %d', $optionPath, $key, $value),
+                    );
+                }
+                continue;
+            }
+            if ($value <= 0) {
+                throw new InvalidArgumentException(
+                    sprintf('%s[%s] must be greater than 0, got %d', $optionPath, $key, $value),
+                );
+            }
+        }
+    }
+
+    /**
+     * Reject an option whose value is not a number.
+     *
+     * A value of the wrong type was silently dropped before (issue #272,
+     * GRPC-13): the option had no effect and the default applied, with no
+     * warning anywhere — the same failure mode an unknown key has. Every
+     * other option group in the factory already fails closed on a mistyped
+     * value.
+     *
+     * @param array<array-key, mixed> $options
+     * @param list<string> $recognised
+     * @param string $optionPath the option path as the user wrote it, e.g.
+     *                           "options['timeout']"
+     */
+    private static function assertIntOptions(array $options, array $recognised, string $optionPath): void
+    {
+        foreach ($options as $key => $value) {
+            if (!is_string($key) || !in_array($key, $recognised, true)) {
+                continue;
+            }
+            if (!is_int($value)) {
+                throw new InvalidArgumentException(sprintf(
+                    '%s[%s] must be an int (milliseconds), %s given',
+                    $optionPath,
+                    $key,
+                    get_debug_type($value),
+                ));
+            }
+        }
+    }
+
+    /**
+     * Reject a slow-log threshold that is negative, naming the option path
+     * the user wrote (issue #272, GRPC-13).
+     *
+     * @param array<array-key, mixed> $thresholds
+     * @param list<string> $recognised
+     */
+    private static function assertNonNegativeSlowLogOptions(array $thresholds, array $recognised): void
+    {
+        foreach ($thresholds as $key => $value) {
+            if (!is_string($key) || !in_array($key, $recognised, true)) {
+                continue;
+            }
+            if (!is_int($value)) {
+                // The type is checked by assertIntOptions() first.
+                continue;
+            }
+            if ($value < 0) {
+                throw new InvalidArgumentException(sprintf(
+                    "options['slowLog'][%s] must be greater than or equal to 0, got %d",
+                    $key,
+                    $value,
+                ));
+            }
+        }
+    }
+
+    /**
      * Build TimeoutConfig from the options array.
+     *
+     * The mapping is driven by {@see TimeoutConfig}'s constructor signature
+     * (issue #272, GRPC-13): every field is configurable under its own name,
+     * and a field that is added to the class is configurable the moment it
+     * exists. The hand-written list this replaces had already dropped the
+     * `ingestTimeoutMs` field once — it was re-added by #580, but nothing
+     * kept the two in step, so the next field would have gone the same way.
+     * A dropped field is invisible: the operator configured a five-minute
+     * ingest deadline and got the 60-second default, with no warning.
      *
      * @param array<string, mixed> $options
      */
     private static function buildTimeoutConfig(array $options): TimeoutConfig
     {
-        $timeoutConfig = new TimeoutConfig();
+        $defaults = new TimeoutConfig();
 
-        if (isset($options['timeout']) && is_array($options['timeout'])) {
-            $t = $options['timeout'];
-            $timeoutConfig = new TimeoutConfig(
-                readTimeoutMs: isset($t['readTimeoutMs']) && is_int($t['readTimeoutMs'])
-                    ? $t['readTimeoutMs'] : $timeoutConfig->readTimeoutMs,
-                writeTimeoutMs: isset($t['writeTimeoutMs']) && is_int($t['writeTimeoutMs'])
-                    ? $t['writeTimeoutMs'] : $timeoutConfig->writeTimeoutMs,
-                batchReadTimeoutMs: isset($t['batchReadTimeoutMs']) && is_int($t['batchReadTimeoutMs'])
-                    ? $t['batchReadTimeoutMs'] : $timeoutConfig->batchReadTimeoutMs,
-                batchWriteTimeoutMs: isset($t['batchWriteTimeoutMs']) && is_int($t['batchWriteTimeoutMs'])
-                    ? $t['batchWriteTimeoutMs'] : $timeoutConfig->batchWriteTimeoutMs,
-                scanTimeoutMs: isset($t['scanTimeoutMs']) && is_int($t['scanTimeoutMs'])
-                    ? $t['scanTimeoutMs'] : $timeoutConfig->scanTimeoutMs,
-                deleteRangeTimeoutMs: isset($t['deleteRangeTimeoutMs']) && is_int($t['deleteRangeTimeoutMs'])
-                    ? $t['deleteRangeTimeoutMs'] : $timeoutConfig->deleteRangeTimeoutMs,
-                checksumTimeoutMs: isset($t['checksumTimeoutMs']) && is_int($t['checksumTimeoutMs'])
-                    ? $t['checksumTimeoutMs'] : $timeoutConfig->checksumTimeoutMs,
-                ingestTimeoutMs: isset($t['ingestTimeoutMs']) && is_int($t['ingestTimeoutMs'])
-                    ? $t['ingestTimeoutMs'] : $timeoutConfig->ingestTimeoutMs,
-                batchDeadlineMs: isset($t['batchDeadlineMs']) && is_int($t['batchDeadlineMs'])
-                    ? $t['batchDeadlineMs'] : $timeoutConfig->batchDeadlineMs,
-                // PD / TSO / lock-resolution deadlines (issue #260). Separate
-                // from the store RPC fields above: a hung PD fails every lookup
-                // and every transaction begin, which is a different failure
-                // mode from a slow store.
-                pdTimeoutMs: isset($t['pdTimeoutMs']) && is_int($t['pdTimeoutMs'])
-                    ? $t['pdTimeoutMs'] : $timeoutConfig->pdTimeoutMs,
-                tsoTimeoutMs: isset($t['tsoTimeoutMs']) && is_int($t['tsoTimeoutMs'])
-                    ? $t['tsoTimeoutMs'] : $timeoutConfig->tsoTimeoutMs,
-                lockResolveTimeoutMs: isset($t['lockResolveTimeoutMs']) && is_int($t['lockResolveTimeoutMs'])
-                    ? $t['lockResolveTimeoutMs'] : $timeoutConfig->lockResolveTimeoutMs,
+        if (!array_key_exists('timeout', $options) || $options['timeout'] === null) {
+            return $defaults;
+        }
+
+        if (!is_array($options['timeout'])) {
+            throw new InvalidArgumentException(
+                "options['timeout'] must be an array, got " . get_debug_type($options['timeout'])
             );
         }
 
-        return $timeoutConfig;
+        $t = $options['timeout'];
+
+        $recognised = self::recognisedOptionKeys(TimeoutConfig::class);
+
+        self::assertKnownOptionKeys($t, $recognised, "options['timeout']");
+        self::assertIntOptions($t, $recognised, "options['timeout']");
+        self::assertPositiveTimeoutOptions($t, $recognised);
+
+        /** @var array<string, int> $values */
+        $values = [];
+        foreach ($recognised as $key) {
+            $value = $t[$key] ?? null;
+            if (is_int($value)) {
+                $values[$key] = $value;
+            }
+        }
+
+        return new TimeoutConfig(...$values);
     }
 
     /**
      * Build SlowLogConfig from the options array.
      *
+     * Driven by {@see SlowLogConfig}'s constructor signature, like
+     * {@see self::buildTimeoutConfig()} (issue #272, GRPC-13): a threshold
+     * that is added to the class is configurable the moment it exists, and
+     * an unknown key is reported instead of silently dropped.
+     *
      * @param array<string, mixed> $options
      */
     private static function buildSlowLogConfig(array $options): ?SlowLogConfig
     {
-        if (!isset($options['slowLog']) || !is_array($options['slowLog'])) {
+        if (!array_key_exists('slowLog', $options) || $options['slowLog'] === null) {
             return null;
         }
 
-        $s = $options['slowLog'];
-        $defaults = new SlowLogConfig();
+        if (!is_array($options['slowLog'])) {
+            throw new InvalidArgumentException(
+                "options['slowLog'] must be an array, got " . get_debug_type($options['slowLog'])
+            );
+        }
 
-        return new SlowLogConfig(
-            readThresholdMs: isset($s['readThresholdMs']) && is_int($s['readThresholdMs'])
-                ? $s['readThresholdMs'] : $defaults->readThresholdMs,
-            writeThresholdMs: isset($s['writeThresholdMs']) && is_int($s['writeThresholdMs'])
-                ? $s['writeThresholdMs'] : $defaults->writeThresholdMs,
-            batchReadThresholdMs: isset($s['batchReadThresholdMs']) && is_int($s['batchReadThresholdMs'])
-                ? $s['batchReadThresholdMs'] : $defaults->batchReadThresholdMs,
-            batchWriteThresholdMs: isset($s['batchWriteThresholdMs']) && is_int($s['batchWriteThresholdMs'])
-                ? $s['batchWriteThresholdMs'] : $defaults->batchWriteThresholdMs,
-            scanThresholdMs: isset($s['scanThresholdMs']) && is_int($s['scanThresholdMs'])
-                ? $s['scanThresholdMs'] : $defaults->scanThresholdMs,
-            deleteRangeThresholdMs: isset($s['deleteRangeThresholdMs']) && is_int($s['deleteRangeThresholdMs'])
-                ? $s['deleteRangeThresholdMs'] : $defaults->deleteRangeThresholdMs,
-            checksumThresholdMs: isset($s['checksumThresholdMs']) && is_int($s['checksumThresholdMs'])
-                ? $s['checksumThresholdMs'] : $defaults->checksumThresholdMs,
-        );
+        $s = $options['slowLog'];
+
+        $recognised = self::recognisedOptionKeys(SlowLogConfig::class);
+
+        self::assertKnownOptionKeys($s, $recognised, "options['slowLog']");
+        self::assertIntOptions($s, $recognised, "options['slowLog']");
+        self::assertNonNegativeSlowLogOptions($s, $recognised);
+
+        /** @var array<string, int> $values */
+        $values = [];
+        foreach ($recognised as $key) {
+            $value = $s[$key] ?? null;
+            if (is_int($value)) {
+                $values[$key] = $value;
+            }
+        }
+
+        return new SlowLogConfig(...$values);
     }
 }

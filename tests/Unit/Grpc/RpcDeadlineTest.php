@@ -113,7 +113,7 @@ class RpcDeadlineTest extends TestCase
                 throw new GrpcException('mismatch cluster id, need 999 but got 0', 2);
             }
 
-            return $this->getRegionResponse();
+            return $this->getRegionResponse(999);
         });
 
         (new PdClient($grpc, 'pd:2379', timeoutConfig: $this->timeoutConfig()))->getRegion('some-key');
@@ -207,7 +207,7 @@ class RpcDeadlineTest extends TestCase
             }
 
             return $this->tsoResponse();
-        });
+        }, null);
 
         $oracle->getTimestamp();
 
@@ -307,8 +307,8 @@ class RpcDeadlineTest extends TestCase
         self::assertSame([], $offenders, implode("\n", $offenders));
 
         // Without this the test would also pass if the scan silently stopped
-        // finding anything: the three classes carry 10 call sites today.
-        self::assertSame(10, $total, 'The call-site scan found a different number '
+        // finding anything: the three classes carry 11 call sites today.
+        self::assertSame(11, $total, 'The call-site scan found a different number '
             . 'of sites than the three classes have; the scan is broken, not the '
             . 'source.');
     }
@@ -504,7 +504,7 @@ class RpcDeadlineTest extends TestCase
     /**
      * @param (\Closure(string): Message)|null $respond
      */
-    private function timestampOracle(?\Closure $respond = null): TimestampOracle
+    private function timestampOracle(?\Closure $respond = null, ?int $clusterId = 1): TimestampOracle
     {
         $respond ??= function (string $method): Message {
             self::assertSame('Tso', $method);
@@ -515,7 +515,7 @@ class RpcDeadlineTest extends TestCase
         return new TimestampOracle(
             $this->recordingGrpc($respond),
             'pd:2379',
-            static fn (): int => 1,
+            static fn (): ?int => $clusterId,
             static function (int $clusterId): void {
             },
             new NullLogger(),
@@ -605,7 +605,7 @@ class RpcDeadlineTest extends TestCase
         return $response;
     }
 
-    private function getRegionResponse(): GetRegionResponse
+    private function getRegionResponse(int $clusterId = 100): GetRegionResponse
     {
         $epoch = new RegionEpoch();
         $epoch->setConfVer(1);
@@ -620,7 +620,7 @@ class RpcDeadlineTest extends TestCase
         $leader->setStoreId(1);
 
         $header = new ResponseHeader();
-        $header->setClusterId(100);
+        $header->setClusterId($clusterId);
 
         $response = new GetRegionResponse();
         $response->setHeader($header);

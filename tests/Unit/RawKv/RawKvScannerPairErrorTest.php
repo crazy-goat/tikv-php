@@ -9,7 +9,7 @@ use CrazyGoat\Proto\Kvrpcpb\KvPair;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
-use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
@@ -18,9 +18,11 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
 /**
- * The parallel scan paths (scanSegmentsInParallel, batchScan) wait on the raw
- * response without RegionErrorHandler::check(); parseScanPairs() is where a
- * per-pair KeyError must be rejected (issue #281).
+ * The per-range `RawScan` path (the parallel segment scan and the batchScan
+ * fallback) parses a RawScanResponse through parseScanPairs(); a per-pair
+ * KeyError must be rejected there (issue #281). The RawBatchScan region path
+ * does not use this parser: sendBatchScanAsync() runs
+ * RegionErrorHandler::check() on the response instead.
  */
 class RawKvScannerPairErrorTest extends TestCase
 {
@@ -52,7 +54,7 @@ class RawKvScannerPairErrorTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->expectException(RegionException::class);
+        $this->expectException(KeyErrorException::class);
         $this->expectExceptionMessage('per-pair error');
 
         $this->parse($response);

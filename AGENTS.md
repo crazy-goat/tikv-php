@@ -24,7 +24,8 @@ Everything is written in English (code, comments, docs, commits, issues).
 | `benchmarks/`, `examples/` | Benchmarks and runnable examples |
 
 Read `docs/helpers/faq.md` and `docs/helpers/decisions.md` before changing behavior: they record
-recurring pitfalls and project decisions. Add a short entry when you learn something non-obvious.
+recurring pitfalls and project decisions. Add a short entry when you learn something non-obvious;
+it goes directly below the index at the top of the file (newest first), never at the end.
 
 ## Commands
 
@@ -59,9 +60,11 @@ composer mutation:show     # same, but print the surviving mutants
 make help                  # all make targets (install, up, down, clean, shell, example, proto-generate)
 ```
 
-The Makefile calls `docker-compose` (v1 syntax); CI uses `docker compose`, and the scripts
-prefer it too (`scripts/lib/compose.sh` falls back to the v1 binary when the v2 plugin is
-missing).
+The Makefile and the runner scripts use the Compose v2 plugin (`docker compose`) and fall
+back to the v1 binary (`docker-compose`) when the plugin is missing: the Makefile resolves the
+command once into `$(COMPOSE)`, and the scripts share the detection in `scripts/lib/compose.sh`
+(with `compose_running_services()` for the v1-compatible readiness check). CI uses
+`docker compose`.
 
 The mutation scope is `src/Client/TxnKv/` and `src/Client/Region/` (see `infection.json` and
 `docs/development.md`); its CI job runs nightly and on demand, not on every pull request.
@@ -94,6 +97,12 @@ ports. TiKV and PD advertise their compose service names (`tikv1:20160`, `pd:237
 resolve inside the network, so the published host ports are for manual use of PD only (HTTP API,
 `curl`, gRPC to PD).
 
+Every published port is bound to `127.0.0.1`, never to `0.0.0.0`: the development cluster has no
+authentication and no transport security, so it must not be reachable from other hosts. A workflow
+that dials it from another machine needs an SSH tunnel or an explicit local override — do not drop
+the loopback prefix. `tests/Unit/Ci/DockerComposePortBindingTest.php` fails the build if a
+`docker-compose*.yml` publishes a port without it (issue #318, SEC-15).
+
 Host ports are variables: `PD_PORT` (2379), `TIKV1_PORT` (20160), `TIKV2_PORT` (20161),
 `TIKV3_PORT` (20162). `bin/worktree.sh` writes free ports and a unique `COMPOSE_PROJECT_NAME` to
 `.env.worktree` in each worktree. Load it before running compose or the E2E scripts:
@@ -107,13 +116,31 @@ Because the project name is unique per worktree and the tests run in the compose
 of several worktrees do not collide. `bin/worktree-teardown.sh` stops the stacks of all three file
 combinations (and the `test` profile); `bin/worktree-done.sh` calls it.
 
+The `php-client` and `php-test` images run as an unprivileged `app` user, and Compose builds that
+user with the host owner's `HOST_UID`/`HOST_GID` (default `1000`). The IDs matter because `.:/app`
+is a bind mount: Composer and PHPUnit must be able to write `vendor/` and `.phpunit.cache/` in the
+checkout. The `Makefile` and the E2E runner scripts export both from `id -u`/`id -g`, so `make` and
+`composer test:e2e` need no setup; a direct `docker compose` call needs them in the environment
+(`HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose ...`), and changing them needs `make build`
+because they are build args. A host GID that collides with an Alpine system group falls back to a
+free GID for `app` (the bind mount is governed by the owner UID), a host UID that already exists is
+reused numerically, and `APP_UID=0` is refused. The base image is pinned by digest, and
+`.dockerignore` keeps local credentials (`**/*.pem`, `**/*.crt`, `**/*.key`, `**/*.p12`, …) and
+`**/.env*` files out of every layer. Existing checkouts whose `vendor/` and `.phpunit.cache/` were
+created by the old root container need a one-time `sudo chown -R "$(id -u):$(id -g)" vendor
+.phpunit.cache` (see `docs/helpers/faq.md`).
+
 ## CI
 
 `.github/workflows/ci.yml` runs on pull requests to `master` and on pushes to `master`. The
 `changes` job detects documentation-only changes and the `docs` job checks them fast. `lint`,
 the unit matrix, `grpc-unit-tests`, `integration-tests`, `e2e-tests` and `e2e-tests-apiv2` run only
-for code changes. `ci-ok` aggregates the results and is the check to require. The `lint` job does
-the setup (PHP, Composer, hadolint) and runs only `bin/lint.sh`. Workflow runs of external
+for code changes. None of them has a path filter of its own: a pull request that touches only
+`tests/Unit/**` still runs both E2E jobs, and `tests/Unit/Ci/CiWorkflowGateTest.php` fails when a
+narrower gate, a `paths` trigger filter (block or flow style) or a weakened `ci-ok` aggregation is
+reintroduced (issue #365). `ci-ok` aggregates the
+results and is the check to require. The `lint` job does
+the setup (PHP, Composer, hadolint), runs `composer audit --locked` and then `bin/lint.sh`. Workflow runs of external
 contributors need maintainer approval (repository setting); there is no custom actor gate.
 
 The `grpc-unit-tests` job runs the `Unit` and `Grpc` suites together under PCOV, uploads the Clover
@@ -131,4 +158,6 @@ locally (it needs `ext-grpc` and a coverage driver: PCOV, or Xdebug in `coverage
 - New code gets tests: unit tests in `tests/Unit/` mirroring `src/Client/`. Tests that need
   `ext-grpc` are listed in the `Grpc` suite in `phpunit.xml`, not in `Unit`.
 - Update `CHANGELOG.md` under `## [Unreleased]` in every user-visible change.
-- `composer.lock` is not committed; CI resolves the newest dev dependencies on every run.
+- `composer.lock` is committed and CI installs from it. `config.platform.php` pins resolution to
+  PHP 8.2.0, the lowest supported version. Update with `composer update <package>`. Do not run a
+  bare `composer update` without reviewing the lock diff. See `docs/helpers/decisions.md`.

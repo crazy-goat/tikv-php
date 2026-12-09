@@ -68,6 +68,24 @@ class RegionCacheTest extends TestCase
         );
     }
 
+    private function makeRegionWithNonVotingPeers(): RegionInfo
+    {
+        return new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 10,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'z',
+            peers: [
+                new PeerInfo(peerId: 10, storeId: 1),
+                new PeerInfo(peerId: 20, storeId: 2, role: PeerInfo::ROLE_LEARNER),
+                new PeerInfo(peerId: 30, storeId: 3, isWitness: true),
+            ],
+        );
+    }
+
     public function testImplementsInterface(): void
     {
         $cache = new RegionCache();
@@ -289,6 +307,77 @@ class RegionCacheTest extends TestCase
     public function testGetRegionsInRangeReturnsEmptyOnEmptyCache(): void
     {
         $this->assertSame([], (new RegionCache())->getRegionsInRange('a', 'z'));
+    }
+
+    public function testGetRegionBelowReturnsTheRegionContainingAnInteriorKey(): void
+    {
+        $cache = new RegionCache();
+        $region1 = $this->makeRegion(1, 'a', 'm');
+        $region2 = $this->makeRegion(2, 'm', '');
+        $cache->put($region1);
+        $cache->put($region2);
+
+        // 'h' is inside [a, m): that region holds the greatest key below it.
+        $this->assertSame($region1, $cache->getRegionBelow('h'));
+    }
+
+    public function testGetRegionBelowReturnsTheRegionBelowABoundary(): void
+    {
+        $cache = new RegionCache();
+        $region1 = $this->makeRegion(1, 'a', 'm');
+        $region2 = $this->makeRegion(2, 'm', '');
+        $cache->put($region1);
+        $cache->put($region2);
+
+        $this->assertSame($region1, $cache->getRegionBelow('m'));
+        $this->assertSame($region2, $cache->getRegionBelow('z'));
+    }
+
+    public function testGetRegionBelowReturnsNullAtTheStartOfTheKeyspace(): void
+    {
+        $cache = new RegionCache();
+        $cache->put($this->makeRegion(1, '', 'm'));
+
+        $this->assertNull($cache->getRegionBelow(''));
+    }
+
+    public function testGetRegionBelowSkipsAnEmptyRange(): void
+    {
+        $cache = new RegionCache();
+        $empty = $this->makeRegion(1, 'a', 'a');
+        $region = $this->makeRegion(2, '', 'a');
+        $cache->put($empty);
+        $cache->put($region);
+
+        // 'a' is the region's exclusive end, so the non-empty ['', 'a') is
+        // the one that actually holds keys below the cursor.
+        $this->assertSame($region, $cache->getRegionBelow('a'));
+    }
+
+    public function testGetRegionBelowReturnsNullAcrossAGap(): void
+    {
+        $cache = new RegionCache();
+        $lower = $this->makeRegion(1, 'k037', 'k038');
+        $upper = $this->makeRegion(3, 'k039', '');
+        $cache->put($lower);
+        $cache->put($upper);
+
+        // Region [k038, k039) is not cached: the region below the cursor is
+        // a gap, not [k037, k038), and the caller must resolve it through PD.
+        $this->assertNull($cache->getRegionBelow('k039'));
+        $this->assertNull($cache->getRegionBelow('k038-00'));
+        // The cached upper region still answers for a cursor above it.
+        $this->assertSame($upper, $cache->getRegionBelow('k040'));
+    }
+
+    public function testGetRegionBelowDropsAnExpiredEntry(): void
+    {
+        $cache = new TestableRegionCache(1000, ttlSeconds: 10);
+        $cache->put($this->makeRegion(1, '', 'a'));
+        $cache->setTime(2000);
+
+        $this->assertNull($cache->getRegionBelow('b'));
+        $this->assertNull($cache->getByKey('x'), 'the expired entry is dropped, not reported');
     }
 
     public function testMultipleRegionsBinarySearch(): void
@@ -540,6 +629,36 @@ class RegionCacheTest extends TestCase
         $resolved = $cache->getByKey('m');
         $this->assertNotNull($resolved);
         $this->assertSame(1, $resolved->leaderStoreId);
+    }
+
+    public function testSwitchLeaderRefusesLearnerPeer(): void
+    {
+        $cache = new RegionCache();
+        $cache->put($this->makeRegionWithNonVotingPeers());
+
+        $result = $cache->switchLeader(1, 2);
+
+        $this->assertFalse($result);
+
+        $resolved = $cache->getByKey('m');
+        $this->assertNotNull($resolved);
+        $this->assertSame(1, $resolved->leaderStoreId);
+        $this->assertSame(10, $resolved->leaderPeerId);
+    }
+
+    public function testSwitchLeaderRefusesWitnessPeer(): void
+    {
+        $cache = new RegionCache();
+        $cache->put($this->makeRegionWithNonVotingPeers());
+
+        $result = $cache->switchLeader(1, 3);
+
+        $this->assertFalse($result);
+
+        $resolved = $cache->getByKey('m');
+        $this->assertNotNull($resolved);
+        $this->assertSame(1, $resolved->leaderStoreId);
+        $this->assertSame(10, $resolved->leaderPeerId);
     }
 
     public function testSwitchLeaderWithUnknownRegionIdReturnsFalse(): void
@@ -956,6 +1075,39 @@ class RegionCacheTest extends TestCase
         $this->assertNull($cache->getByKey('b'));
         $this->assertNull($cache->getByKey('n'));
         $this->assertNotNull($cache->getByKey('zz'));
+    }
+
+    public function testCachedRegionsReturnsASnapshotKeyedByRegionId(): void
+    {
+        $cache = new RegionCache();
+        $one = $this->makeRegion(1, 'a', 'm');
+        $two = $this->makeRegion(2, 'm', '');
+        $cache->put($one);
+        $cache->put($two);
+
+        $snapshot = $cache->getCachedRegions();
+
+        $this->assertSame([1 => $one, 2 => $two], $snapshot);
+
+        // A later mutation does not change an already-taken snapshot.
+        $cache->invalidate(1);
+        $this->assertArrayHasKey(1, $snapshot);
+        $this->assertArrayNotHasKey(1, $cache->getCachedRegions());
+    }
+
+    public function testCachedRegionsIncludesAnExpiredEntryUntilALookupDropsIt(): void
+    {
+        // Issue #425: a refresh tick is what revives a cache that sat idle
+        // past its TTL, so the enumeration must not hide the expired entry.
+        $cache = new TestableRegionCache(1000, ttlSeconds: 10);
+        $region = $this->makeRegion(1, 'a', 'm');
+        $cache->put($region);
+
+        $cache->setTime(2000);
+
+        $this->assertSame([1 => $region], $cache->getCachedRegions());
+        $this->assertNull($cache->getById(1));
+        $this->assertSame([], $cache->getCachedRegions());
     }
 
     private function makeLeaderlessRegion(int $id, string $startKey, string $endKey = ''): RegionInfo

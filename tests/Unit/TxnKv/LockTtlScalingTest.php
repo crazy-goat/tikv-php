@@ -19,8 +19,8 @@ use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
-use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
 use CrazyGoat\TiKV\Client\TxnKv\Transaction;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
@@ -128,6 +128,8 @@ final class LockTtlScalingTest extends TestCase
             regionResolver: $resolver,
             maxBackoffMs: 20000,
             retryDeadlineMs: 3000,
+            // Fixed clock: no uptime is added to the TTL (issue #429).
+            clock: fn (): int => $this->nowMs,
         );
 
         for ($i = 0; $i < 500; ++$i) {
@@ -149,7 +151,7 @@ final class LockTtlScalingTest extends TestCase
     public function testOptimisticLockTtlIsCappedAtMaximum(): void
     {
         $committer = $this->createCommitter();
-        $method = new \ReflectionMethod(TwoPhaseCommitter::class, 'optimisticLockTtlMs');
+        $method = new \ReflectionMethod(TwoPhaseCommitter::class, 'scaledOptimisticLockTtlMs');
 
         $mutations = array_fill(0, 15000, new Mutation());
 
@@ -180,11 +182,12 @@ final class LockTtlScalingTest extends TestCase
         $state->setWrite('a1', 'v'); // primary — region 1, processed first
         $state->setWrite('b1', 'v'); // secondary — region 2
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): ?BackoffType => null);
+        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(1, $this->heartbeatRequests);
         self::assertGreaterThan(3000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
-        self::assertSame(3020, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        // TiKV counts the TTL from the start: uptime (5000) + TTL (3020).
+        self::assertSame(8020, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
         self::assertSame('a1', $this->heartbeatRequests[0]->getPrimaryLock());
     }
 
@@ -206,7 +209,7 @@ final class LockTtlScalingTest extends TestCase
         $state->setWrite('a1', 'v');
         $state->setWrite('b1', 'v');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): ?BackoffType => null);
+        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(0, $this->heartbeatRequests);
         self::assertCount(2, $this->prewriteRequests);
@@ -248,7 +251,7 @@ final class LockTtlScalingTest extends TestCase
         $state = new TransactionState();
         $state->setWrite('a1', 'v');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): ?BackoffType => null);
+        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(0, $this->heartbeatRequests);
         self::assertSame(12345, $state->getCommitTs());
@@ -274,12 +277,12 @@ final class LockTtlScalingTest extends TestCase
         $state->setWrite('a1', 'v');
         $state->addPendingLockKey('a1');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): ?BackoffType => null);
+        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(1, $this->prewriteRequests);
         self::assertSame(30000, (int) $this->prewriteRequests[0]->getLockTtl());
         self::assertCount(1, $this->heartbeatRequests);
-        self::assertSame(30000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        self::assertSame(50000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
     }
 
     private function createCommitter(

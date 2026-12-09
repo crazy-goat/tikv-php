@@ -8,6 +8,11 @@ use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\Proto\Metapb\Region;
 use CrazyGoat\Proto\Metapb\RegionEpoch;
 use CrazyGoat\Proto\Metapb\Store;
+use CrazyGoat\Proto\Metapb\StoreState;
+use CrazyGoat\Proto\Pdpb\Error;
+use CrazyGoat\Proto\Pdpb\ErrorType;
+use CrazyGoat\Proto\Pdpb\GetAllStoresRequest;
+use CrazyGoat\Proto\Pdpb\GetAllStoresResponse;
 use CrazyGoat\Proto\Pdpb\GetRegionRequest;
 use CrazyGoat\Proto\Pdpb\GetRegionResponse;
 use CrazyGoat\Proto\Pdpb\GetStoreResponse;
@@ -18,6 +23,7 @@ use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\PdClient;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\PdException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
@@ -62,9 +68,12 @@ class PdClientTest extends TestCase
         $response->setLeader($leader);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())
-            ->method('call')
-            ->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getRegion('my-key');
@@ -75,6 +84,75 @@ class PdClientTest extends TestCase
         $this->assertSame(3, $result->leaderStoreId);
         $this->assertSame(1, $result->epochConfVer);
         $this->assertSame(10, $result->epochVersion);
+    }
+
+    public function testGetPrevRegionReturnsRegionInfo(): void
+    {
+        $response = $this->makeGetRegionResponse();
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->with(
+                $this->anything(),
+                $this->anything(),
+                'GetPrevRegion',
+                $this->callback(function (GetRegionRequest $req): bool {
+                    $this->assertSame('my-key', $req->getRegionKey());
+                    return true;
+                }),
+                $this->anything(),
+            )
+            ->willReturn($response);
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $result = $client->getPrevRegion('my-key');
+
+        $this->assertInstanceOf(RegionInfo::class, $result);
+        $this->assertSame(1, $result->regionId);
+    }
+
+    public function testGetPrevRegionReturnsNullWhenPdHasNoPreviousRegion(): void
+    {
+        $header = new ResponseHeader();
+        $header->setClusterId(100);
+
+        $response = new GetRegionResponse();
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetPrevRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+
+        $this->assertNull($client->getPrevRegion('my-key'));
+    }
+
+    public function testGetPrevRegionSendsMceEncodedKeyInTxnMode(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->with(
+                $this->anything(),
+                $this->anything(),
+                'GetPrevRegion',
+                $this->callback(function (GetRegionRequest $req): bool {
+                    // EncodeBytes("my-key") = 6d 79 2d 6b 65 79 00 00 fd.
+                    $this->assertSame('6d792d6b65790000fd', bin2hex($req->getRegionKey()));
+                    return true;
+                }),
+                $this->anything(),
+            )
+            ->willReturn($this->makeGetRegionResponse());
+
+        $client = new PdClient($grpc, 'pd:2379', codec: new CodecV1(Mode::Txn));
+        $client->getPrevRegion('my-key');
     }
 
     public function testClusterIdMismatchRetries(): void
@@ -135,6 +213,60 @@ class PdClientTest extends TestCase
         $client->close();
     }
 
+    public function testGetStoreUsesDefaultCacheWithThreeArguments(): void
+    {
+        $store = new Store();
+        $store->setId(1);
+        $store->setAddress('tikv1:20160');
+
+        $header = new ResponseHeader();
+        $header->setClusterId(100);
+
+        $response = new GetStoreResponse();
+        $response->setHeader($header);
+        $response->setStore($store);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379', new NullLogger());
+        for ($i = 0; $i < 100; $i++) {
+            $this->assertSame('tikv1:20160', $client->getStore(1)?->getAddress());
+        }
+    }
+
+    public function testCloseClearsDefaultStoreCache(): void
+    {
+        $store = new Store();
+        $store->setId(1);
+        $store->setAddress('tikv1:20160');
+
+        $header = new ResponseHeader();
+        $header->setClusterId(100);
+
+        $response = new GetStoreResponse();
+        $response->setHeader($header);
+        $response->setStore($store);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $client->getStore(1);
+        $client->close();
+        $client->getStore(1);
+    }
+
     public function testCloseResetsClusterId(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
@@ -178,9 +310,12 @@ class PdClientTest extends TestCase
         $response = $this->makeGetRegionResponse();
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())
-            ->method('call')
-            ->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd1:2379', $logger);
         $client->getRegion('key');
@@ -196,9 +331,12 @@ class PdClientTest extends TestCase
         $response = $this->makeGetRegionResponse();
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())
-            ->method('call')
-            ->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', $logger);
         $client->getRegion('key');
@@ -212,6 +350,9 @@ class PdClientTest extends TestCase
             ->with('Cluster ID mismatch, retrying', ['method' => 'GetRegion', 'clusterId' => 99]);
 
         $response = $this->makeGetRegionResponse();
+        $responseHeader = new ResponseHeader();
+        $responseHeader->setClusterId(99);
+        $response->setHeader($responseHeader);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->exactly(2))
@@ -265,7 +406,12 @@ class PdClientTest extends TestCase
         $response->setLeader($leader);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getRegion('key');
@@ -285,7 +431,12 @@ class PdClientTest extends TestCase
         $response = $this->makeGetRegionResponse();
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getRegion('key');
@@ -309,7 +460,12 @@ class PdClientTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
 
@@ -338,7 +494,12 @@ class PdClientTest extends TestCase
         // No leader set.
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getRegion('key');
@@ -415,7 +576,12 @@ class PdClientTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('', '');
@@ -448,7 +614,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([$leader]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('a', 'b');
@@ -500,7 +671,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([$leader1, $leader2]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('', '');
@@ -545,7 +721,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([$leader]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('', '');
@@ -578,7 +759,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('', '');
@@ -628,7 +814,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([$leader1]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->scanRegions('', '');
@@ -729,7 +920,12 @@ class PdClientTest extends TestCase
         $response->setLeader($this->makePeer(1, 1));
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', codec: new CodecV1(Mode::Txn));
         $result = $client->getRegion('my-key');
@@ -751,7 +947,12 @@ class PdClientTest extends TestCase
         $response->setLeader($this->makePeer(1, 1));
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', codec: new CodecV1(Mode::Txn));
         $result = $client->getRegion('my-key');
@@ -827,7 +1028,12 @@ class PdClientTest extends TestCase
         $response->setLeaders([$this->makePeer(1, 1)]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', codec: new CodecV1(Mode::Txn));
         $result = $client->scanRegions('', '');
@@ -868,7 +1074,12 @@ class PdClientTest extends TestCase
         ]);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', codec: new CodecV1(Mode::Txn));
         $result = $client->scanRegions('', '');
@@ -953,7 +1164,12 @@ class PdClientTest extends TestCase
         $response->setStore($store);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', new NullLogger(), $cache);
         $result = $client->getStore(1);
@@ -975,7 +1191,12 @@ class PdClientTest extends TestCase
         $response->setStore($store);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getStore(1);
@@ -992,7 +1213,12 @@ class PdClientTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getStore(99);
@@ -1013,7 +1239,12 @@ class PdClientTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetStore' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379', new NullLogger(), $cache);
         $result = $client->getStore(1);
@@ -1022,7 +1253,182 @@ class PdClientTest extends TestCase
     }
 
     // ========================================================================
-    //  extractClusterIdFromError tests (indirect via callWithClusterIdRetry)
+    //  getAllStores tests
+    // ========================================================================
+
+    public function testGetAllStoresReturnsEveryStoreFromPd(): void
+    {
+        $stores = [
+            $this->makeStore(1, 'tikv1:20160'),
+            $this->makeStore(2, 'tikv2:20160'),
+            $this->makeStore(3, 'tikv3:20160'),
+        ];
+
+        $response = new GetAllStoresResponse();
+        $response->setHeader($this->makeResponseHeader());
+        $response->setStores($stores);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->with(
+                'pd:2379',
+                'pdpb.PD',
+                'GetAllStores',
+                $this->callback(function (GetAllStoresRequest $request): bool {
+                    // Tombstones are excluded by PD, not by the client, so the
+                    // request must ask for that exclusion (issue #347).
+                    $this->assertTrue($request->getExcludeTombstoneStores());
+                    return true;
+                }),
+                GetAllStoresResponse::class,
+            )
+            ->willReturn($response);
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $result = $client->getAllStores();
+
+        $this->assertCount(3, $result);
+        $this->assertSame([1, 2, 3], array_map(
+            static fn (Store $store): int => (int) $store->getId(),
+            $result,
+        ));
+        $this->assertSame(
+            ['tikv1:20160', 'tikv2:20160', 'tikv3:20160'],
+            array_map(static fn (Store $store): string => $store->getAddress(), $result),
+        );
+    }
+
+    public function testGetAllStoresReturnsEmptyArrayWhenPdHasNoStores(): void
+    {
+        $response = new GetAllStoresResponse();
+        $response->setHeader($this->makeResponseHeader());
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetAllStores' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+
+        $this->assertSame([], $client->getAllStores());
+    }
+
+    public function testGetAllStoresIncludesTombstoneStores(): void
+    {
+        // The client asks PD to exclude tombstone stores and returns whatever
+        // PD sends. A tombstone that still arrives is passed through rather
+        // than filtered here, so the exclusion is PD-side only and a caller
+        // that acts on the list (SstIngestor switches every returned store
+        // into import mode) must not assume a second client-side filter.
+        $tombstone = $this->makeStore(3, 'tikv3:20160', StoreState::Tombstone);
+
+        $response = new GetAllStoresResponse();
+        $response->setHeader($this->makeResponseHeader());
+        $response->setStores([$this->makeStore(1, 'tikv1:20160'), $tombstone]);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetAllStores' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $result = $client->getAllStores();
+
+        $this->assertCount(2, $result);
+        $this->assertSame($tombstone, $result[1]);
+        $this->assertSame(StoreState::Tombstone, $result[1]->getState());
+    }
+
+    public function testGetAllStoresIncludesOfflineStores(): void
+    {
+        // exclude_tombstone_stores covers tombstone stores only: an offline
+        // store is still returned, and pinning it keeps the request flag from
+        // being widened into "only Up stores" unnoticed.
+        $offline = $this->makeStore(2, 'tikv2:20160', StoreState::Offline);
+
+        $response = new GetAllStoresResponse();
+        $response->setHeader($this->makeResponseHeader());
+        $response->setStores([$this->makeStore(1, 'tikv1:20160'), $offline]);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetAllStores' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $result = $client->getAllStores();
+
+        $this->assertCount(2, $result);
+        $this->assertSame($offline, $result[1]);
+        $this->assertSame(StoreState::Offline, $result[1]->getState());
+    }
+
+    public function testGetAllStoresPropagatesPdHeaderError(): void
+    {
+        // A header error arrives with a gRPC OK status and an empty payload.
+        // Returning that payload as an empty list would let SstIngestor report
+        // a successful ingest that touched no store, so the error must surface
+        // instead of being read as "no stores" (issue #347).
+        $error = new Error();
+        $error->setType(ErrorType::NOT_BOOTSTRAPPED);
+        $error->setMessage('cluster is not bootstrapped');
+
+        $header = $this->makeResponseHeader();
+        $header->setError($error);
+
+        $response = new GetAllStoresResponse();
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetAllStores' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+
+        try {
+            $client->getAllStores();
+            self::fail('expected a PdException instead of an empty store list');
+        } catch (PdException $e) {
+            $this->assertSame('GetAllStores', $e->method);
+            $this->assertSame(ErrorType::NOT_BOOTSTRAPPED, $e->errorType);
+            $this->assertStringContainsString('cluster is not bootstrapped', $e->getMessage());
+        }
+    }
+
+    private function makeStore(int $id, string $address, int $state = StoreState::Up): Store
+    {
+        $store = new Store();
+        $store->setId($id);
+        $store->setAddress($address);
+        $store->setState($state);
+
+        return $store;
+    }
+
+    private function makeResponseHeader(): ResponseHeader
+    {
+        $header = new ResponseHeader();
+        $header->setClusterId(100);
+
+        return $header;
+    }
+
+    // ========================================================================
+    //  cluster-id mismatch parsing (indirect via callWithClusterIdRetry)
     // ========================================================================
 
     public function testNonMismatchErrorDoesNotRetry(): void
@@ -1081,10 +1487,204 @@ class PdClientTest extends TestCase
     }
 
     // ========================================================================
+    //  expectedClusterId (issue #308, SEC-05)
+    // ========================================================================
+
+    public function testExpectedClusterIdAcceptsMatchingHeaderId(): void
+    {
+        $response = $this->makeGetRegionResponse();
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
+        $result = $client->getRegion('key');
+
+        $this->assertSame(1, $result->regionId);
+        $this->assertSame(12345, $client->getClusterId());
+    }
+
+    public function testExpectedClusterIdRejectsMismatchingHeaderId(): void
+    {
+        $response = $this->makeGetRegionResponse();
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 999);
+
+        try {
+            $client->getRegion('key');
+            $this->fail('Expected TiKvException for a mismatching header cluster ID');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 999, server reported 12345',
+                $e->getMessage(),
+            );
+        }
+
+        // The server-reported ID must not be adopted.
+        $this->assertNull($client->getClusterId());
+    }
+
+    public function testExpectedClusterIdRejectsMismatchingErrorStringId(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())
+            ->method('call')
+            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
+
+        try {
+            $client->getRegion('key');
+            $this->fail('Expected TiKvException for a mismatching error-string cluster ID');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertNull($client->getClusterId());
+    }
+
+    public function testExpectedClusterIdRejectsHeaderlessResponse(): void
+    {
+        $response = new GetRegionResponse();
+        $response->setRegion($this->makeRegion('', ''));
+        $response->setLeader($this->makePeer(1, 1));
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
+
+        try {
+            $client->getRegion('key');
+            $this->fail('Expected TiKvException for a response without a cluster-ID header');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID missing: expected 12345, response carried none',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertNull($client->getClusterId());
+    }
+
+    public function testEstablishedClusterIdCannotBeOverwrittenByErrorString(): void
+    {
+        $response = $this->makeGetRegionResponse();
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnCallback(function () use ($response): Message {
+                static $callCount = 0;
+                $callCount++;
+                if ($callCount === 1) {
+                    return $response;
+                }
+
+                throw new GrpcException('mismatch cluster id, need 999 but got 0', 2);
+            });
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $client->getRegion('key1');
+        $this->assertSame(12345, $client->getClusterId());
+
+        try {
+            $client->getRegion('key2');
+            $this->fail('Expected TiKvException for an error-string overwrite');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: established 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(12345, $client->getClusterId());
+    }
+
+    public function testExpectedClusterIdIsCheckedOnLaterResponseHeaders(): void
+    {
+        $matching = $this->makeGetRegionResponse();
+
+        $mismatchingHeader = new ResponseHeader();
+        $mismatchingHeader->setClusterId(999);
+        $mismatching = new GetRegionResponse();
+        $mismatching->setHeader($mismatchingHeader);
+        $mismatching->setRegion($matching->getRegion());
+        $mismatching->setLeader($matching->getLeader());
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnOnConsecutiveCalls($matching, $mismatching);
+
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
+        $client->getRegion('key1');
+        $this->assertSame(12345, $client->getClusterId());
+
+        try {
+            $client->getRegion('key2');
+            $this->fail('Expected TiKvException for a later mismatching header');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 12345, server reported 999',
+                $e->getMessage(),
+            );
+        }
+    }
+
+    public function testSetClusterIdRejectsValueThatDiffersFromExpected(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('Cluster ID mismatch: expected 12345, server reported 999');
+
+        $client->setClusterId(999);
+    }
+
+    public function testExpectedClusterIdRejectsZero(): void
+    {
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('expectedClusterId must be greater than 0, got 0');
+
+        new PdClient($this->createMock(GrpcClientInterface::class), 'pd:2379', expectedClusterId: 0);
+    }
+
+    public function testExpectedClusterIdRejectsNegative(): void
+    {
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('expectedClusterId must be greater than 0, got -1');
+
+        new PdClient($this->createMock(GrpcClientInterface::class), 'pd:2379', expectedClusterId: -1);
+    }
+
+    // ========================================================================
     //  learnClusterId tests (indirect via getRegion)
     // ========================================================================
 
-    public function testLearnClusterIdDoesNotRelearnAfterFirstCall(): void
+    public function testLaterResponseHeaderWithDifferentClusterIdThrows(): void
     {
         $epoch = new RegionEpoch();
         $epoch->setConfVer(1);
@@ -1124,8 +1724,113 @@ class PdClientTest extends TestCase
         $client->getRegion('key1');
         $this->assertSame(100, $client->getClusterId());
 
-        $client->getRegion('key2');
+        try {
+            $client->getRegion('key2');
+            $this->fail('Expected TiKvException for a later response from another cluster');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: established 100, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
         $this->assertSame(100, $client->getClusterId());
+    }
+
+    public function testLaterResponseHeaderWithSameClusterIdIsAccepted(): void
+    {
+        $response = $this->makeGetRegionResponse();
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $client->getRegion('key1');
+        $client->getRegion('key2');
+
+        $this->assertSame(12345, $client->getClusterId());
+    }
+
+    public function testHeaderClusterIdZeroIsNotLearned(): void
+    {
+        $header = new ResponseHeader();
+        $header->setClusterId(0);
+
+        $response = $this->makeGetRegionResponse();
+        $response->setHeader($header);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $client->getRegion('key');
+
+        $this->assertNull($client->getClusterId());
+    }
+
+    public function testHeaderClusterIdZeroAfterLearningKeepsEstablishedId(): void
+    {
+        $learned = $this->makeGetRegionResponse();
+
+        $zeroHeader = new ResponseHeader();
+        $zeroHeader->setClusterId(0);
+        $zero = $this->makeGetRegionResponse();
+        $zero->setHeader($zeroHeader);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnOnConsecutiveCalls($learned, $zero);
+
+        $client = new PdClient($grpc, 'pd:2379');
+        $client->getRegion('key1');
+        $this->assertSame(12345, $client->getClusterId());
+
+        // A header reporting 0 means "not reported", not a different cluster:
+        // it must neither clear nor replace the established ID.
+        $client->getRegion('key2');
+        $this->assertSame(12345, $client->getClusterId());
+    }
+
+    public function testSetClusterIdRejectsZero(): void
+    {
+        $client = new PdClient($this->createMock(GrpcClientInterface::class), 'pd:2379');
+
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('clusterId must be greater than 0, got 0');
+
+        $client->setClusterId(0);
+    }
+
+    public function testSetClusterIdRejectsNegative(): void
+    {
+        $client = new PdClient($this->createMock(GrpcClientInterface::class), 'pd:2379');
+
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('clusterId must be greater than 0, got -1');
+
+        $client->setClusterId(-1);
+    }
+
+    public function testSetClusterIdRejectsDifferentEstablishedId(): void
+    {
+        $client = new PdClient($this->createMock(GrpcClientInterface::class), 'pd:2379');
+        $client->setClusterId(100);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('Cluster ID mismatch: established 100, server reported 999');
+
+        $client->setClusterId(999);
     }
 
     public function testLearnClusterIdWithResponseWithoutHeader(): void
@@ -1147,7 +1852,12 @@ class PdClientTest extends TestCase
         $response->setLeader($leader);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $client->getRegion('key');
@@ -1268,7 +1978,12 @@ class PdClientTest extends TestCase
         $tsoResponse->setTimestamp($ts);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($tsoResponse);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => $tsoResponse,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $result = $client->getTimestamp();
@@ -1307,7 +2022,13 @@ class PdClientTest extends TestCase
         $tsoResponse->setTimestamp($ts);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($getRegionResponse, $tsoResponse);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => $getRegionResponse,
+                'Tso' => $tsoResponse,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $client = new PdClient($grpc, 'pd:2379');
         $client->getRegion('key');

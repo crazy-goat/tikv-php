@@ -12,11 +12,18 @@ Complete guide to configuring the TiKV PHP Client for development and production
 6. [Replica Reads](#replica-reads)
 7. [Batch Commands Multiplexing (Experimental)](#batch-commands-multiplexing-experimental)
 8. [Fast Commit Modes (TxnKV)](#fast-commit-modes-txnkv)
-9. [Transaction Priority (TxnKV)](#transaction-priority-txnkv)
-10. [Retry and Backoff](#retry-and-backoff)
-11. [Caching](#caching)
-12. [Timeouts](#timeouts)
-13. [Production Configuration](#production-configuration)
+9. [Lock TTLs and the Primary Lock Keepalive (TxnKV)](#lock-ttls-and-the-primary-lock-keepalive-txnkv)
+10. [Pessimistic Lock Wait Timeout (TxnKV)](#pessimistic-lock-wait-timeout-txnkv)
+11. [Transaction Size Limits and Request Batching (TxnKV)](#transaction-size-limits-and-request-batching-txnkv)
+12. [Transaction Priority (TxnKV)](#transaction-priority-txnkv)
+13. [Resource Control (Resource Groups)](#resource-control-resource-groups)
+14. [Request Context Controls (issue #426, GAP-12)](#request-context-controls-issue-426-gap-12)
+15. [Retry and Backoff](#retry-and-backoff)
+16. [Caching](#caching)
+17. [Timeouts](#timeouts)
+18. [Production Configuration](#production-configuration)
+19. [Configuration Checklist](#configuration-checklist)
+20. [See Also](#see-also)
 
 ## Basic Configuration
 
@@ -32,10 +39,16 @@ $client = RawKvClient::create(['127.0.0.1:2379']);
 
 ### Full Configuration Options
 
+> **Monolog is optional.** This snippet uses Monolog for illustration, but it
+> is a **dev-only** dependency of this library. Install it with
+> `composer require monolog/monolog`, or pass any PSR-3 `LoggerInterface`
+> implementation instead — the client itself only depends on `psr/log`.
+
 ```php
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadMode;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use Monolog\Logger;
 use Monolog\Handler\StreamHandler;
 
@@ -46,15 +59,17 @@ $logger->pushHandler(new StreamHandler('php://stderr', Logger::INFO));
 // Client options
 $options = [
     // Concurrency cap for operations that fan out per-region/per-store RPCs
-    // (batchScan, deleteRange/deletePrefix/checksum, SST store-mode
-    // switches): at most this many units (ranges, regions or stores) are in
-    // flight at once. Default: 16. Must be >= 1.
+    // (an unbounded scan()/scanPrefix()/reverseScan() page, batchScan,
+    // deleteRange/deletePrefix/checksum, SST store-mode switches): at most
+    // this many units (ranges, regions or stores) are in flight at once.
+    // Default: 16. Must be >= 1.
     'maxConcurrency' => 16,
     // Row cap for an unbounded scan (scan()/scanPrefix()/reverseScan() with
     // limit: 0, issue #191). limit: 0 returns the whole range by paging
     // internally (up to RawKvClient::MAX_SCAN_LIMIT = 10240 rows per RPC), so
-    // the whole result is buffered in one PHP array. The guard is evaluated
-    // once per fetched page (after that page is buffered), so it is
+    // the whole result is buffered in one PHP array. A negative limit is
+    // rejected with InvalidArgumentException before any RPC. The guard is
+    // evaluated once per fetched page (after that page is buffered), so it is
     // page-granular rather than a strict per-row memory bound: when it is
     // smaller than the page size a whole page is read before the throw, and
     // ScanLimitExceededException's getScannedRows() can exceed getMaxRows().
@@ -62,6 +77,13 @@ $options = [
     // scanIterator()/scanPrefixIterator() are unaffected. Default: 100000.
     // Must be >= 1.
     'maxScanRows' => 100000,
+    // Payload cap for one RawKvClient::ingest() call (issue #297): the sum of
+    // every key and value length, in bytes. 0 (default) = unlimited.
+    // Exceeding it throws IngestTooLargeException before the cluster is
+    // switched into import mode and before any RPC, so the caller can split
+    // the batch. Unlike maxScanRows this is a whole-payload guard, not a
+    // page-granular one.
+    'maxIngestSize' => 0,
     // GC safe-point validation at TxnKvClient::begin() (issue #422): when
     // true (default), a fresh start timestamp below the cluster's GC safe
     // point throws TxnAbortedByGcException immediately instead of failing
@@ -95,14 +117,50 @@ $options = [
     // 1 disables pooling (one Tso RPC per call). Must be >= 1 and <= 1000.
     // See "Timestamp Batching and Pooling" below.
     'tsoPoolSize' => 64,
+    // Expected PD cluster ID (issue #308, SEC-05). When set, every PD/TSO
+    // response must carry a cluster ID equal to this value; a mismatch or a
+    // missing cluster-ID header throws TiKvException before any data-path
+    // request. Independently of this option, an established cluster ID can
+    // never be overwritten by a value parsed out of an error string. Default:
+    // unset = learn and adopt the first ID PD reports. Must be a positive int.
+    // See "Cluster Identity Verification" below.
+    'expectedClusterId' => 123456789,
     // Replica read preference (issue #421): an instance of
     // ReplicaReadPolicy controlling which peer serves read requests.
     // Default: leader-only (unchanged behaviour). See "Replica Reads".
     'replicaRead' => new ReplicaReadPolicy(ReplicaReadMode::PreferLeader),
+    // Optional kvrpcpb.Context control fields (issue #426): isolation level,
+    // not-fill-cache, server-side max execution duration, request source,
+    // resource group tag/name and busy threshold. Applied to every request
+    // this client sends. Omitted: none of the fields is written, so the
+    // serialized Context stays byte-for-byte unchanged. See "Request Context
+    // Controls" below.
+    'requestContext' => new RequestContextOptions(
+        notFillCache: true,
+        requestSource: RequestContextOptions::DEFAULT_REQUEST_SOURCE,
+    ),
     // Experimental BatchCommands stream multiplexing for the RawKV batch
     // fan-outs (issue #418). Must be a boolean, default false. See
     // "Batch Commands Multiplexing" below.
     'batchCommands' => false,
+    // Minimum interval between two non-forced refreshRegionCache() calls, in
+    // milliseconds (issue #425). The method is the PHP-process-model
+    // replacement for client-go's background runner: a long-running worker
+    // calls it from its own tick and it re-queries PD for the cached regions
+    // at most once per interval. 0 (the default) disables the throttled
+    // refresh, so an application that does not opt in pays no extra PD
+    // traffic; a forced refresh still works. Must be >= 0. See "Region Cache
+    // Refresh and Preload" below.
+    'regionCacheRefreshMs' => 60000,
+    // Resource control (issue #427): the TiKV resource group every request
+    // belongs to, and an opaque tag used for query attribution. Both are
+    // optional and default to unset, which sends neither field. The name
+    // must be 1-64 characters of letters, digits, underscores or hyphens;
+    // the tag must be a non-empty string. TxnKvClient::begin() accepts the
+    // same two keys per transaction and overrides them individually. See
+    // "Resource Control (Resource Groups)" below.
+    'resourceGroup' => 'tenant-a',
+    'resourceGroupTag' => 'nightly-job',
     'tls' => [
         'caCertFile' => '/path/to/ca.crt',
         'clientCertFile' => '/path/to/client.crt',
@@ -194,6 +252,66 @@ really was deleted. A leader URL PD advertises that is not one of the
 configured endpoints is ignored, so a rogue or rewritten PD member list cannot
 redirect traffic.
 
+### Cluster Identity Verification (issue #308, SEC-05)
+
+By default the client learns its cluster ID from the first PD response header
+and adopts it: whatever cluster answers the configured endpoint becomes the
+cluster the client talks to. That is convenient for a first connection, but it
+also means a DNS-poisoned, stale or on-path PD — or simply a staging
+configuration pointed at production — is indistinguishable from the intended
+cluster, and it becomes the authority for region routing and store addresses.
+
+Set `options['expectedClusterId']` to pin the cluster identity:
+
+```php
+$client = RawKvClient::create(
+    ['127.0.0.1:2379'],
+    options: ['expectedClusterId' => 7123456789012345678],
+);
+```
+
+The value is the ID PD reports (`getClusterId()` / `healthCheck()`), for
+example from `pd-ctl cluster` or a trusted client. When it is set:
+
+- every PD response must carry a cluster ID equal to it; a different ID
+  throws `TiKvException` (`Cluster ID mismatch: expected X, server reported
+  Y`) before the response reaches the caller and before any data-path request
+  is issued, and a response with no cluster-ID header at all throws
+  `TiKvException` (`Cluster ID missing: expected X, response carried none`) —
+  a server cannot bypass the check by omitting the header;
+- a cluster ID parsed out of a `mismatch cluster id, need X but got Y` gRPC
+  error string is validated the same way before the retry that adopts it, so a
+  server cannot steer the client onto an ID of its choosing;
+- `TimestampOracle` applies the same checks to TSO response headers and TSO
+  cluster-id mismatch errors, so the timestamp path cannot be redirected
+  either.
+
+Independently of the option, once a cluster ID has been established, every
+later PD response header must report the same ID; a different ID throws
+`TiKvException` (`Cluster ID mismatch: established X, server reported Y`)
+before the response reaches the caller. An error string naming a different ID
+is rejected the same way instead of silently overwriting the established ID.
+Both rules are unconditional: they also apply when `expectedClusterId` is
+unset. A reported ID of `0` means "not reported" (proto3 omits an unset
+scalar), so it is never adopted and never treated as a mismatch:
+`healthCheck()` and `getClusterId()` keep returning `null` instead of pinning
+the client to cluster 0. The header and error-string rules live in one shared
+`ClusterIdGuard` used by `PdClient` and `TimestampOracle` (issue #250,
+REG-19).
+
+An absent or explicitly `null` option keeps the historical initial
+learn-and-adopt behaviour: the first non-zero cluster ID PD reports is
+adopted. Existing deployments that relied on an error string replacing an
+already established ID do change — intentionally. The option must be a
+positive integer; any other type, `0` or a negative value throws
+`InvalidArgumentException` at client creation. The value must fit in a PHP
+`int`: PD cluster IDs are `uint64`, and the protobuf runtime clamps a decoded
+value above `PHP_INT_MAX` to `PHP_INT_MAX`, so a cluster whose ID exceeds
+that bound cannot be pinned through this option. This is a partial control on
+its own: it detects a wrong cluster but does not authenticate the server —
+genuine server authentication comes from TLS (`allowInsecure: false` plus a
+verified CA, see the TLS section below).
+
 ### Timestamp Batching and Pooling (issues #420, #292)
 
 `PdClientInterface::getTimestamp()` hands out timestamps from a small
@@ -229,7 +347,11 @@ Two additional APIs reduce PD traffic where that is safe and explicit:
 
 Additionally, the pessimistic-lock path in `TwoPhaseCommitter` acquires
 one `for_update_ts` per locking pass instead of one per region, cutting
-one PD round trip per additional region.
+one PD round trip per additional region. The same timestamp is reused by
+every retry of that pass: only a new statement allocates a new read
+timestamp, so a retried lock cannot silently advance past a concurrent
+commit and let a stale read-modify-write pass the prewrite constraint
+check.
 
 ### Store Address Validation
 
@@ -355,10 +477,13 @@ deterministically for that data, even though the client's scan limit allows
 ```php
 $options = [
     'grpc' => [
-        'maxReceiveMessageBytes' => 67108864, // default: 64 MB (gRPC core default: 4 MB)
-        'maxSendMessageBytes'    => 67108864, // default: 64 MB
-        'keepaliveTimeMs'        => 10000,    // default: 10 s — ping interval on idle connections
-        'keepaliveTimeoutMs'     => 3000,     // default: 3 s
+        'maxReceiveMessageBytes'      => 67108864, // default: 64 MB (gRPC core default: 4 MB)
+        'maxSendMessageBytes'         => 67108864, // default: 64 MB
+        'keepaliveTimeMs'             => 10000,    // default: 10 s — ping interval on idle connections
+        'keepaliveTimeoutMs'          => 3000,     // default: 3 s
+        'keepalivePermitWithoutCalls' => true,     // default: true — ping while no call is in flight
+        'compression'                 => 'none',   // default: none; 'gzip' or 'deflate' to compress requests
+        'initialWindowSizeBytes'      => 0,        // default: 0 = let the gRPC core auto-tune
     ],
 ];
 
@@ -368,12 +493,49 @@ $client = RawKvClient::create(
 );
 ```
 
-All values must be ints `>= 1`. Keepalive pings (sent every `keepaliveTimeMs`,
-even without in-flight calls) keep idle connections alive behind stateful
-firewalls / NAT gateways — which typically drop idle flows after ~5 minutes —
-so a dead connection is detected rather than blocking until TCP retransmission
-gives up. Lowering `maxReceiveMessageBytes` is a valid hardening choice when
-you know your values are small.
+The byte limits and keepalive timings must be ints `>= 1`;
+`keepalivePermitWithoutCalls` must be a bool, `compression` one of `none`,
+`gzip` or `deflate`, and `initialWindowSizeBytes` an int `>= 0`.
+
+Keepalive pings (sent every `keepaliveTimeMs`, even without in-flight calls
+when `keepalivePermitWithoutCalls` is true) keep idle connections alive behind
+stateful firewalls / NAT gateways — which typically drop idle flows after
+~5 minutes — so a dead connection is detected rather than blocking until TCP
+retransmission gives up.
+
+`maxReceiveMessageBytes` is enforced by grpc-core as the
+`grpc.max_receive_message_length` channel argument, so an oversized response
+frame is rejected **before** its payload is materialised as a PHP string. That
+is the control which bounds response memory; the client-side size check in
+`GrpcResponseParser` runs only after the string exists and therefore cannot
+prevent that allocation (SEC-16, issue #319). The 64 MB default is deliberately
+larger than the gRPC core's 4 MB: full-limit scans and batch reads exceed 4 MB
+and would fail with `RESOURCE_EXHAUSTED` (issue #265). Lowering
+`maxReceiveMessageBytes` is a valid hardening choice when you know your values
+are small.
+
+Compression is off by default and applies to the **outgoing** side:
+`'gzip'` or `'deflate'` sets `grpc.default_compression_algorithm` on every
+channel, so requests are compressed. Responses are not controlled by this
+option — the server compresses them (or not) based on the client's advertised
+`grpc-accept-encoding`, which the core sends regardless of the default. The
+trade-off is CPU for wire size on large values. The server must support the
+algorithm, and gzip is the one every gRPC implementation ships; deflate is
+optional.
+
+`initialWindowSizeBytes` sets `grpc.http2.lookahead_bytes`, the gRPC core's
+HTTP/2 initial stream window (0 leaves the core's BDP-based auto-tuning in
+place). Raise it for known high-latency links with large responses. A positive
+value also sets `grpc.http2.bdp_probe` to `0`: without that, BDP probing
+re-tunes the window from its bandwidth estimate almost immediately, so the
+configured value would only be a starting point. The trade-off is a fixed
+window that no longer adapts to the link.
+
+All three of `keepalivePermitWithoutCalls`, `compression` and
+`initialWindowSizeBytes` add or change channel arguments, and ext-grpc keys
+its persistent channels on those arguments. A client configured with a
+different value therefore uses a distinct underlying channel (a separate TCP
+connection) from a default-configured client for the same store address.
 
 ### Channel Pool (maxChannels, idleTtlMs)
 
@@ -404,6 +566,21 @@ the *connection* alive, not the *entry* in the cache). Lowering the cap
 limits the memory the channel cache can use; a channel is evicted only when
 another one is needed, so the cap never breaks a request.
 
+The transport drops an idle channel (one that was unused for `idleTtlMs`)
+when it opens a new channel. It also drops idle channels when a request
+reuses a cached channel, so the handle of a store that left the cluster does
+not stay in the cache. This sweep runs at most once per interval. The
+interval is one tenth of `idleTtlMs`, at least 1 second and at most
+`idleTtlMs`. The sweep drops the cached handle and frees the slot. It does
+not always close the connection: the ext-grpc persistent channel can outlive
+the handle (see the FAQ entry "ext-grpc's persistent channels are shared and
+reference-counted (#283)" in `docs/helpers/faq.md`). A channel with an
+in-flight call and the channel that the request uses are never dropped.
+
+A long-running worker that is quiet for a long time calls
+`$client->reapIdleChannels()` from its own tick to run the sweep without a
+request. `RawKvClient` and `TxnKvClient` have this method.
+
 ### Sharing One Transport Between Clients
 
 The gRPC transport is **long-lived and shared**: it caches one channel per
@@ -433,35 +610,74 @@ $grpc->close();
 
 `options['grpcClient']` accepts a `GrpcClientInterface` (any implementation —
 `GrpcClient`, a test double, an application-specific transport). The client
-then uses it as it is and **never closes it**: the transport belongs to the
-application, so closing one client cannot break the other clients sharing it.
-A client that built its own transport (the normal case) closes it in
-`close()` as before.
+then uses it as it is and **never closes it** — neither in `close()` nor in
+`__destruct()`, which delegates to `close()`: the transport belongs to the
+application, so closing or destroying one client cannot break the other
+clients sharing it. A client that built its own transport (the normal case)
+closes it in `close()`, and therefore in `__destruct()` too.
+
+A `TxnKvClient` still owns the transactions it began when the transport is
+shared: `close()` rolls the still-active ones back before releasing its other
+resources, so the rollback can reach TiKV even though the client does not
+close the transport. Finish transactions explicitly anyway — a rollback that
+fails during `close()` is only logged (see
+[`close()` semantics](operations.md#close-semantics)).
 
 Because the supplied transport was configured by the application, the
 transport options (`tls`, `allowInsecure`, `maxChannels`, `idleTtlMs`,
 `grpc`) cannot be combined with it — they would configure a transport the
 factory does not build, so they are rejected with an
 `InvalidArgumentException` instead of being silently ignored. Configure them
-on the `GrpcClient` you pass in.
+on the `GrpcClient` you pass in. An explicit `'tls' => null` is the one
+exception: it means "no TLS configuration" everywhere else, so it is treated
+as absent rather than as a conflict (issue #695).
 
-One caveat of sharing: on a retryable transport error the client closes the
-channel of the affected address. With a shared transport that affects every
-client using the same address — the channel is dropped from the cache and
-reopened on the next request, but a request in flight on it can be
-interrupted. The close does **not** force a reconnect, though: ext-grpc keeps
-the channel in its process-global persistent table, so the reopened channel is
-the same underlying channel and the same TCP connection (see below).
+One caveat of sharing: on a retryable transport error the client calls
+`closeChannel()` on the affected address. With a shared transport
+(`options['grpcClient']`) every client shares **one** `GrpcClient` and hence
+one channel cache: the close drops that transport's cached handle and arms the
+forced reconnect, and whichever client calls that store next consumes it — so
+every client using that transport reconnects to that store, not only the one
+whose call failed. A call already in flight on the old handle is not
+interrupted: the close is deferred while the channel is busy (issue #278) and
+ext-grpc reference-counts the channel. Other transports in the process are
+unaffected; they keep their own cache and their own persistent and subchannel
+pool entries.
+
+The replacement is built with `'force_new' => true` and
+`'grpc.use_local_subchannel_pool' => 1`, so it is a new underlying channel on
+a new subchannel and a new TCP connection (see below, issue #717).
 
 Sharing the transport shares the **channels** only. Every client keeps its own
 region cache and its own store-address cache, so the two clients do not warm
-each other's caches.
+each other's caches. Store addresses are cached for 600 s plus up to 60 s of
+jitter; a `StoreNotMatch` region error or a retryable transport failure against
+a store evicts that store's entry early, so a TiKV pod that was rescheduled to
+a new address is found again on the next attempt instead of after the TTL
+(issue #247). The `closeChannel()` that follows a transport failure targets the
+store the failed attempt used — a replica-read follower, or the leader the
+attempt resolved — rather than whatever the region cache names as the leader
+when the error is handled, and it runs only for `UNAVAILABLE`, not for a
+`DEADLINE_EXCEEDED` on a slow but healthy connection (issue #248).
 
 `options['metrics']` is a **client-side** option and is always applied: it
 backs the client-side counters (region cache, retries). The transport's own
 RPC counters follow the transport — with an injected transport they are the
-ones it was built with, so pass the same backend to the transport
-(`new GrpcClient(metrics: $metrics)`) to get them everywhere.
+ones it was built with, and `options['metrics']` is **not** forwarded to it.
+Pass the same backend to the transport (`new GrpcClient(metrics: $metrics)`)
+to get them everywhere.
+
+The `ConnectionBundle` that `ConnectionFactory::create()` returns — an
+internal value object, not part of the public client API — also reports the
+transport's TLS state. `ConnectionBundle::$tlsState` is
+`Connection\TlsState::Unknown` for a supplied transport, because the factory
+does not inspect its TLS configuration. For a transport the factory built it
+is `Connection\TlsState::Plaintext` when the configuration carries no TLS
+material (including an empty `'tls' => []`), and `Connection\TlsState::Tls`
+when `TlsConfig::isEnabled()` is true.
+`ConnectionBundle::$tlsConfig` alone cannot express that difference: it is
+`null` both for a factory-built plaintext transport and for an injected one,
+and non-null but disabled for an empty TLS configuration (issue #695).
 
 #### What the shared channel really is
 
@@ -484,15 +700,30 @@ client holds — it only drops that client's own reference to it. Verified
 against the deployed extension (grpc 1.83.0; the persistent-channel code is
 unchanged in the oldest supported release, 1.57).
 
+The connection lives one layer below the channel. `grpc_channel_create()`
+builds a `ClientChannel`, and the `ClientChannel` takes its subchannel — the
+object that owns the TCP connection — from either a local pool or gRPC core's
+process-global subchannel pool (`client_channel.cc`, `GetSubchannelPool()`).
+The global pool is the default (`grpc.use_local_subchannel_pool` defaults to
+false) and shares subchannels among channels, so two distinct
+`grpc_channel` objects with the same target and channel arguments can still
+share one TCP connection. Resetting only the ext-grpc layer therefore does not
+reset the connection.
+
 The practical consequences for the API:
 
 - `close()` releases this client's handles; the TCP connection stays warm in
   the process (until the process ends or the per-target persist bound drops
   the entry). It does not tear the connection down.
-- `closeChannel()` drops the cached handle but does **not** force a
-  reconnect: the persistent entry survives, so the next call reuses the same
-  underlying channel and the same TCP connection. Forcing a real reconnect
-  needs a new persistent entry.
+- `closeChannel()` drops the cached handle and forces a new connection: the
+  replacement channel is created with `'force_new' => true` and
+  `'grpc.use_local_subchannel_pool' => 1`. `force_new` keeps it out of
+  ext-grpc's persistent table; the local subchannel pool keeps it out of gRPC
+  core's global subchannel pool, which would otherwise hand it the existing
+  subchannel and the same TCP connection (verified against grpc 1.83.0 by
+  counting accepted TCP connections; issue #717). The retry path is its
+  caller. The idle and the LRU evictions keep both pools and reuse the warm
+  connection.
 
 Two clients with **different** channel arguments (`options['grpc']`) or
 different credentials for the same store address do not share a channel: the
@@ -573,8 +804,11 @@ $client = RawKvClient::create(['tikv.example.com:2379'], options: $options);
 `caCertBaseDir` and `clientCertBaseDir` are optional and restrict **where the
 certificate files may live**. The path is canonicalized with `realpath()`
 before the comparison, so `..` segments and symlinks are resolved first, and
-the canonicalized path has to start with the canonicalized base directory — a
-path that does not is rejected with `InvalidArgumentException` ("TLS file path
+the canonicalized path must be the canonicalized base directory itself or lie
+beneath it — the check compares whole path components, not a string prefix, so
+a sibling directory whose name merely starts with the base name (for example
+`/etc/tikv-attacker` against a base of `/etc/tikv`) is rejected. A path outside
+the base directory is rejected with `InvalidArgumentException` ("TLS file path
 is outside the allowed base directory"). That is what stops a certificate path
 — or a symlink planted in the certificate directory — from loading a file you
 did not intend.
@@ -588,7 +822,8 @@ Each option restricts only the read it belongs to:
 
 Without a base directory the file is still canonicalized with `realpath()`, but
 nothing keeps it inside one particular directory. Certificate files must have a
-`.pem`, `.crt` or `.key` extension.
+`.pem`, `.crt` or `.key` extension; any other extension is rejected with
+`InvalidArgumentException` ("TLS file has disallowed extension ...").
 
 ### Using Certificate Content (Inline PEM)
 
@@ -608,19 +843,58 @@ $options = [
 ];
 ```
 
+### TLS Option Precedence
+
+`options['tls']` accepts the same credential in more than one form. When
+several forms are present, the factory uses exactly one of them and ignores
+the rest, in this order:
+
+| Credential | Precedence (highest first) |
+| --- | --- |
+| CA certificate | `caCertFile` → `caCertPem` → `caCert` (deprecated) |
+| Client certificate and key | `clientCertFile` + `clientKeyFile` → `clientCertPem` + `clientKeyPem` → `clientCert` + `clientKey` (deprecated) |
+
+The precedence is per credential, not per key:
+
+- A file form wins over the matching PEM form: `caCertFile` over
+  `caCertPem`, and the complete `clientCertFile` + `clientKeyFile` pair over
+  `clientCertPem` + `clientKeyPem`. Supplying both forms is redundant rather
+  than an error, but only the file is read — the PEM value is never parsed,
+  so an invalid PEM there does not fail the configuration.
+- The deprecated keys are the last fallback: `caCertPem` wins over `caCert`
+  even though the latter can also carry inline PEM, and a complete
+  `clientCertPem` + `clientKeyPem` pair wins over
+  `clientCert` + `clientKey`.
+- The client pair is chosen as a pair. Mixing the forms across the two
+  halves — for example `clientCertFile` with `clientKeyPem` — does not form
+  a pair. When no complete pair is present at all, that configuration is
+  rejected with `Incomplete client certificate pair` (see
+  [Troubleshooting](troubleshooting.md#tls-configuration-errors)) instead of
+  connecting in plaintext; when a complete lower-precedence pair is also
+  present, that pair is used and the mixed halves are ignored.
+
+The deprecated keys themselves are described in
+[Deprecated TLS Option Keys](#deprecated-tls-option-keys).
+
 ### Deprecated TLS Option Keys
 
 `caCert`, `clientCert` and `clientKey` are **deprecated**. They still work for
 backward compatibility, but they guess between a file path and inline PEM
 content from the value itself: a value containing a `-----BEGIN` header is read
-as inline PEM, anything else is read as a file path (a path that does not exist
-or is not readable throws `InvalidArgumentException`). For the client pair the
-guess is made for both values together — if either value looks like a file
-path, both are read as file paths — so mixing an inline PEM certificate with a
-file path (or the other way round) fails with `TLS file has disallowed
-extension ""`. The guess makes the same key mean two different things
-depending on the string, and — because the legacy keys have no base-directory
-counterpart — the `*BaseDir` restriction cannot be applied to them at all.
+as inline PEM, anything else is read as a file path. A single value that looks
+like a path but does not exist or is not readable throws
+`InvalidArgumentException` ("TLS value looks like a file path but the file does
+not exist or is not readable"). For the client pair the guess is made for both
+values together, so the two values must be given in the same form: a pair that
+mixes an inline PEM certificate with a file key (or the other way round) throws
+`InvalidArgumentException` ("TLS client certificate and key must be given in the
+same form, both file paths or both inline PEM"), whether or not the path half
+exists. A pair given as two file paths is read like
+`clientCertFile`/`clientKeyFile`, so a missing or unreadable file throws
+"Cannot read TLS file: file does not exist or is not readable". The guess makes
+the same key mean two different things depending on the string, and — because
+the legacy keys have no base-directory counterpart — the `*BaseDir` restriction
+cannot be applied to them at all.
 
 Use the explicit keys instead: `caCertFile`, `clientCertFile` + `clientKeyFile`
 (with `caCertBaseDir` / `clientCertBaseDir` if you want the path restriction),
@@ -638,21 +912,45 @@ use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 use CrazyGoat\TiKV\Client\Tls\TlsConfigBuilder;
 
 $builder = new TlsConfigBuilder();
-$builder->withCaCertFile('/path/to/ca.crt')
-    ->withClientCertFile('/path/to/client.crt', '/path/to/client.key');
+$builder->withCaCertFile('/etc/tikv/certs/ca.crt', '/etc/tikv/certs')
+    ->withClientCertFile(
+        '/etc/tikv/certs/client.crt',
+        '/etc/tikv/certs/client.key',
+        '/etc/tikv/certs',
+    );
 
 $tlsConfig = $builder->build();
 
 // Use with custom client construction
 $grpc = new GrpcClient($logger, $tlsConfig);
-// The store cache is the fourth argument of PdClient: without it every
-// store address is looked up in PD again on every request.
+// The store cache is the fourth argument of PdClient. It is mandatory: when
+// you omit it, PdClient creates a default StoreCache. Pass your own to set
+// the TTL, the size or the logger. A StoreNotMatch region error or a
+// transport failure against a store drops that store's entry, so the next
+// request re-resolves the address through PD (issue #247).
 $storeCache = new StoreCache(logger: $logger);
 $pdClient = new PdClient($grpc, 'tikv.example.com:2379', $logger, $storeCache);
-// The client closes the transport it was given in close() — pass
-// ownsGrpcClient: false to keep the ownership with the application.
-$client = new RawKvClient($pdClient, $grpc);
+// The client does not own the transport or the PD client it is given:
+// close() and the destructor leave both open. Pass ownsGrpcClient: true
+// and/or ownsPdClient: true to transfer ownership.
+// Pass the same storeCache, or a StoreNotMatch / transport failure cannot
+// drop the stale address: the client's resolver has no cache to invalidate
+// while PdClient keeps serving that entry. Omitting storeCache disables
+// early invalidation.
+$client = new RawKvClient($pdClient, $grpc, storeCache: $storeCache);
 ```
+
+Both file methods take an optional trailing `$baseDir` argument:
+`withCaCertFile($path, $baseDir = null)` and
+`withClientCertFile($certPath, $keyPath, $baseDir = null)`. It is the
+builder-level equivalent of `caCertBaseDir` / `clientCertBaseDir` and applies
+the same restriction: the base directory is canonicalized with `realpath()`
+(it must exist), and every file passed to that call must canonicalize to the
+base directory itself or lie beneath it. Omit the argument — or pass `null` —
+to disable the restriction. The client form applies the one base directory to
+both the certificate and the key. A path outside it throws
+`InvalidArgumentException` ("TLS file path is outside the allowed base
+directory"), like the matching option does.
 
 > **Note:** the manual path above is for the rare case where the client has
 > to be assembled by hand. `RawKvClient::create()` /
@@ -660,24 +958,37 @@ $client = new RawKvClient($pdClient, $grpc);
 > client for you, and accept the same TLS options through
 > `options['tls']` — see [Basic Configuration](#basic-configuration).
 
-**Who closes the transport on the manual path.** The rule of
+**Who closes the connections on the manual path.** The rule of
 [Sharing One Transport Between Clients](#sharing-one-transport-between-clients)
-is "the transport belongs to whoever created it", and it holds for the factory
-path. A client assembled by hand is *given* a transport it did not create and
-still closes it: `close()` (and the destructor) closes `$grpc`, exactly like a
-client built by `create()` closes the transport it built. If the application
-keeps the transport — to share it with a second client, or to close it later —
-say so explicitly:
+is "the connections belong to whoever created them". A client assembled by
+hand is *given* a transport and a PD client it did not create, but the two
+clients do not treat them the same way today:
+
+- `RawKvClient` defaults `ownsGrpcClient` and `ownsPdClient` to `false`:
+  `close()` — and therefore `__destruct()`, which delegates to it — leaves
+  both open (issue #204). That makes sharing safe: destroying one client
+  cannot close the channels another one still uses. The client still clears
+  its own region cache.
+- `TxnKvClient` differs: `ownsGrpcClient` still defaults to `true`, and
+  `close()` closes the PD client unconditionally (there is no `ownsPdClient`
+  flag). Pass `ownsGrpcClient: false` to keep a shared transport open; the PD
+  client it is given is always closed. #990 tracks aligning the two clients.
+
+If the application wants to hand ownership over on a `RawKvClient`, say so
+explicitly:
 
 ```php
-$client = new RawKvClient($pdClient, $grpc, ownsGrpcClient: false);
+$client = new RawKvClient(
+    $pdClient,
+    $grpc,
+    ownsGrpcClient: true,
+    ownsPdClient: true,
+);
 ```
 
-With `ownsGrpcClient: false` the client never closes the transport and the
-application stays its owner. The flag defaults to `true` today; issue #204
-tracks the change (a client should close only what it owns), so pass the flag
-explicitly whenever the ownership matters. `TxnKvClient` takes the same
-parameter.
+With `ownsGrpcClient: true` / `ownsPdClient: true` the `RawKvClient` closes
+the matching dependency in `close()` (and in the destructor). `TxnKvClient`
+accepts `ownsGrpcClient` only, and still defaults it to `true`.
 
 ### Security: Fail-Closed TLS
 
@@ -782,6 +1093,11 @@ Recognised `options['tls']` keys:
 
 ## Logging
 
+> **Monolog is optional.** The snippets in this section use Monolog for
+> illustration, but it is a **dev-only** dependency of this library. Install it
+> with `composer require monolog/monolog`, or pass any PSR-3 `LoggerInterface`
+> implementation instead — the client itself only depends on `psr/log`.
+
 ### PSR-3 Logger Integration
 
 The client supports any PSR-3 compatible logger:
@@ -832,55 +1148,119 @@ raised to `INFO` keeps building a context that is discarded. Configure the
 logger's level and handlers **before** you create the client, and create a
 new client after you change them.
 
+### Shutdown and destructors
+
+Logging from a destructor is best-effort. PHP releases objects in an order
+that is not guaranteed, so a handler's stream, buffer or network transport
+may already be gone when a client's destructor closes its channels or rolls
+back an abandoned transaction. The client therefore emits every record on a
+close or destructor path through a guard that swallows a logger failure: a
+broken logger cannot replace the original diagnostic with `Fatal error:
+Uncaught ... thrown in destructor`. Those records are lost in that case.
+
+Once PHP has entered its shutdown sequence, `Transaction::__destruct()` and
+`TxnKvClient::close()` also skip the rollback RPC: ext-grpc may already be in
+or past module shutdown, where a call's behaviour is undefined. An abandoned
+transaction keeps its locks until the lock TTL expires, so callers that need
+an immediate release must `commit()` or `rollback()` explicitly, or call
+`close()` before shutdown. An explicit `close()` outside shutdown still rolls
+back the live transactions before it releases the transport.
+
+The flag is set by a callback registered with `register_shutdown_function()`,
+and shutdown callbacks run in registration order. An object released by a
+shutdown callback that was registered **before** the client was created —
+a bootstrap cleanup function, say — is therefore destroyed before the flag
+is set and keeps the normal destructor behaviour (including the rollback
+RPC). Register the client's cleanup after the bootstrap callbacks, or call
+`close()` explicitly, if that ordering matters.
+
 ### What Gets Logged
 
-The client logs:
+The client writes these levels:
 
-- **DEBUG**: Connection attempts, cache operations, request details
-- **INFO**: Successful operations, region cache hits/misses
-- **WARNING**: Retry attempts, region invalidations, slow operations (only when the `slowLog` option is enabled — see [Slow Operation Logging](#slow-operation-logging))
-- **ERROR**: Failed operations, exhausted retries, fatal errors
+- **DEBUG**: Region cache hits and misses, store cache hits and misses, channel opening and eviction, request detail. This level is verbose. Do not use it in production.
+- **INFO**: Region and store invalidation, region leader switch, PD failover, transaction start, fallback from one-phase or async commit to two-phase commit.
+- **WARNING**: Retry attempts (`Retrying operation`), failed regions in a batch, channel reconnects, partial prewrite failure, `Pessimistic lock retry budget exhausted`, a skipped GC safe-point check, and slow operations (only when the `slowLog` option is enabled — see [Slow Operation Logging](#slow-operation-logging)).
+- **ERROR**: The general retry loop (`RetryExecutor`) writes `Retry attempt cap exhausted`, `Retry budget exhausted`, `ServerBusy budget exhausted`, `Retry deadline exhausted` and `Fatal error, not retrying`. The client also writes ERROR records for an exhausted batch deadline, a failed TSO request, an undetermined primary commit, and failed `close()` steps.
+
+Region cache hits and misses are **not** INFO records. A logger at the `INFO` level does not show them.
 
 Keys in the log details are redacted — see
-[Log Redaction](#log-redaction) for the exact format.
+[Log Redaction](#log-redaction) for the format.
 
 ### Log Redaction
 
 The client never writes a raw key it holds into the log context: every key
 it formats for a log line or an exception message passes through
-[`KeyRedactor`](../src/Client/Util/KeyRedactor.php), which replaces it with
-the first `min(8, length)` bytes as lowercase hex plus the total length of
-the key:
+[`KeyRedactor`](../src/Client/Util/KeyRedactor.php), which replaces it with a
+truncated keyed hash and the total length of the key:
 
 | Key | Logged as |
 |---|---|
-| `key_a` (5 bytes) | `"6b65795f61" (5 bytes)` |
-| `user:session` (12 bytes) | `"757365723a736573... (12 bytes)` |
+| `key_a` (5 bytes) | `#3c469e9d6c5875d3 (5 bytes)` |
+| `user:session` (12 bytes) | `#60303ae22b998861 (12 bytes)` |
 | empty key | `"" (0 bytes)` |
 
-That is the exact output of the code, not a paraphrase of it. A key of 8
-bytes or fewer is hex-encoded in full and quoted on both sides; a longer key
-is quoted only at the front, and its 16-character hex prefix is followed by
-`...` **without a closing quote**. The byte count is the length of the whole
-key, not of the prefix. The shape is pinned by the unit tests — do not
-"repair" the missing quote when you copy these strings, and do not quote the
-redacted value a second time in a message template (pass it to an unquoted
-`%s`; see [`helpers/faq.md`](helpers/faq.md)).
+The digest is the first 16 hex characters (64 bits) of
+`hash_hmac('sha256', $key, $salt)`. The salt is 32 random bytes generated on
+first use, so the same key produces the same token for the lifetime of the
+process — log correlation still works — while two processes (or two restarts)
+produce different tokens. The digest is one-way: unlike the old hex prefix it
+cannot be decoded back into the key, including for keys of 8 bytes or fewer.
+The byte count is the length of the whole key. The examples above show the
+shape only: the actual digest depends on the process salt, so do not copy
+them as literal values.
+
+Configure a fixed salt when tokens must be comparable across processes or
+restarts. It must be at least 16 bytes (128 bits); 32 random bytes are
+recommended. `KeyRedactor::generateSalt()` returns 64 hex characters (32
+random bytes), suitable for storing in an environment variable or a secret
+store:
+
+```php
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+
+// Once: echo KeyRedactor::generateSalt(); and store the value securely.
+KeyRedactor::setSalt(getenv('TIKV_LOG_REDACTION_SALT') ?: null);
+```
+
+A non-`null` salt shorter than 16 bytes is rejected with
+`InvalidArgumentException` naming the minimum; the empty string is rejected the
+same way, because a short salt is cheap to brute-force and an empty one would
+turn the keyed hash into an unkeyed one. A placeholder such as
+`TIKV_LOG_REDACTION_SALT=1` therefore fails at bootstrap instead of silently
+weakening the digest. `setSalt(null)` restores the default (a fresh random salt
+per process). Call it before the first redaction: `setSalt()` throws
+`LogicException` once a key has been redacted, because changing the salt
+afterwards would break the in-process correlation the token exists for.
+
+The redacted form is not quoted: pass it to an unquoted `%s` in a message
+template (the empty-key form still carries its own quotes; see
+[`helpers/faq.md`](helpers/faq.md)).
 
 **Values are never logged at all** — not redacted, not truncated. The client
 puts no value into any log context or exception message, so there is nothing
 to redact on that side: only keys cross the log boundary, and only in their
 redacted form.
 
-**The channel the redactor does not cover: TiKV's own error text.** Two log
-lines copy the message of a `RegionException` into the log context — the
-aggregated prewrite-failure warning
-(`TwoPhaseCommitter::logPrewritePartialFailure()`) and the pessimistic-lock
-retry warning — and that message can be TiKV's own text:
+**The channel the redactor does not cover: TiKV's own error text.** Several
+log lines copy the message of a `RegionException` or another TiKV/gRPC
+exception into the log context — the fan-out aggregate warnings (prewrite,
+rollback, pessimistic rollback and secondary commit; the first three come
+from `TwoPhaseCommitter::logFanOutPartialFailure()`, the last from the
+secondary-commit summary), the per-region secondary-commit failure warning
+and the pessimistic-lock retry warning — and that message can be TiKV's own
+text:
 `RegionException::fromRegionError()` copies `errorpb.Error::getMessage()`
-verbatim. TiKV can name a key in such a message, and the client cannot
-redact a key it never saw. Every key the client itself holds is redacted; a
-key only the server ever saw is not (tracked in issue #307).
+into the exception message. That text is sanitised by
+[`ServerText::sanitise()`](../src/Client/Util/ServerText.php) — control
+characters and ANSI escapes are removed, and the text is truncated to 512
+bytes and marked with `...` — but it is **not redacted**. TiKV can name a key
+in such a message, and the client cannot redact a key it never saw. Every key
+the client itself holds is redacted; a key only the server ever saw is not.
+The structured `errorpb` fields that do carry keys are never serialized into a
+message: `SstIngestor` appends only the store error's `message` to a `RawWrite`
+failure, not the protobuf (issue #307).
 
 The redactor is applied wherever a key can reach a log line:
 
@@ -903,32 +1283,44 @@ the region-shrink error (`RawKvRangeOps`), the heartbeat and primary-key
 errors of the committer (`TwoPhaseCommitter` — a retryable
 `TxnRetryableException` and a fatal `InvalidStateException`), the
 retry-budget and lock-wait exceptions (`RetryBudgetExhaustedException`,
-`LockWaitTimeoutException`) and the API V2 keyspace check
+`LockWaitTimeoutException`), the SST-write store error (`SstIngestor` — only
+the store error's message is appended, never the serialized protobuf) and
+the API V2 keyspace check
 (`KeyOutOfBoundsException`) therefore name the redacted key. When your own
 code needs the raw key, read it from the typed accessor instead of parsing
 it out of a message — `RetryBudgetExhaustedException::getRawKey()` and
 `LockWaitTimeoutException::getKey()`.
 
-#### Installing a stricter redactor
+#### Installing a custom redactor
 
 `KeyRedactor::setRedactor()` replaces the default redactor:
 
 ```php
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 
+$secret = getenv('TIKV_LOG_REDACTION_SECRET');
+if ($secret === false || $secret === '') {
+    throw new \RuntimeException('TIKV_LOG_REDACTION_SECRET must be set');
+}
+
 KeyRedactor::setRedactor(
-    fn (string $key): string => 'sha256:' . substr(hash('sha256', $key), 0, 16)
+    fn (string $key): string => 'hmac:' . substr(hash_hmac('sha256', $key, $secret), 0, 16)
 );
 ```
 
-The callable receives the raw key and returns the string that is logged in
-its place. Install a hash when an 8-byte prefix is still sensitive in your
-key scheme — the prefix alone can leak a tenant identifier. Pass `null` to
-restore the default:
+The default is already a keyed SHA-256 hash with a per-process CSPRNG salt, so
+override it only when you need to match an existing token scheme (a prefix, a
+different digest length, or an HMAC secret your log pipeline already uses).
+If you only need tokens that are comparable across processes or restarts, use
+`KeyRedactor::setSalt()` above instead.
 
-```php
-KeyRedactor::setRedactor(null);
-```
+The callable receives the raw key and returns the string that is logged in
+its place. Install it once, before the first client is created and before the
+first key is redacted. The setter is one-shot: it throws `LogicException`
+after the first `redact()` call, so a debug helper or a dependency cannot
+silently replace the redactor once the client is running. There is no way to
+restore the default in a running process; configure the redactor at
+bootstrap.
 
 > **The redactor is process-global.** `KeyRedactor::setRedactor()` is a
 > static method and the custom callable is held in a static property, so it
@@ -988,13 +1380,15 @@ $client = RawKvClient::create(
 ```
 
 Every key is optional and keeps its default when it is omitted. A threshold of
-`0` — or any negative value — disables the warning for that operation type,
-so `'readThresholdMs' => 0` silences the read warning while the other six stay
-active. Omitting the whole `slowLog` key disables slow logging entirely.
+`0` disables the warning for that operation type, so `'readThresholdMs' => 0`
+silences the read warning while the other six stay active. A negative value is
+a configuration error and throws `InvalidArgumentException`, and so is a key
+the client does not know or a value that is not an integer. Omitting the whole
+`slowLog` key disables slow logging entirely.
 
 | Option key               | Default | Operations covered                                                                    |
 |--------------------------|---------|---------------------------------------------------------------------------------------|
-| `readThresholdMs`        | 100     | `get()`, `getKeyTTL()`                                                                 |
+| `readThresholdMs`        | 100     | `get()`, `getKeyTTL()`, `getKeyTTLResult()`                                            |
 | `writeThresholdMs`       | 200     | `put()`, `delete()`, `compareAndSwap()`, `putIfAbsent()`                              |
 | `batchReadThresholdMs`   | 500     | `batchGet()`                                                                           |
 | `batchWriteThresholdMs`  | 500     | `batchPut()`, `batchDelete()`                                                          |
@@ -1011,7 +1405,7 @@ When an operation takes longer than its threshold, the client emits a PSR-3
 | Context field  | Meaning                                                                                                                                                     |
 |----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `operation`    | The operation type: `read`, `write`, `batch_read`, `batch_write`, `scan`, `delete_range` or `checksum`.                                                      |
-| `key`          | The redacted key (`KeyRedactor::redact()`) — the first 8 bytes in hex plus the total length, with an ellipsis after the hex when the key is longer than 8 bytes, e.g. `"7573657231" (5 bytes)` for a short key and `"757365725f656d61... (28 bytes)` for a longer one. It is the key the operation is anchored on: the key itself for a single-key read or write, the **first key of the batch** for a batch operation, and the key the range starts at for a scan or range operation (the exclusive upper bound for a reverse scan, the start of the per-region sub-range when the range spans regions). |
+| `key`          | The redacted key (`KeyRedactor::redact()`) — a truncated keyed hash plus the total length, e.g. `#3c469e9d6c5875d3 (5 bytes)`; the digest depends on the process salt. It is the key the operation is anchored on: the key itself for a single-key read or write, the **first key of the batch** for a batch operation, and the key the range starts at for a scan or range operation (the exclusive upper bound for a reverse scan, the start of the per-region sub-range when the range spans regions). |
 | `duration_ms`  | The measured duration in milliseconds, rounded to two decimals.                                                                                               |
 | `threshold_ms` | The threshold that was exceeded, in milliseconds.                                                                                                            |
 
@@ -1019,7 +1413,7 @@ An emitted line therefore looks like this (the prefix depends on the logger's
 formatter):
 
 ```
-WARNING  Slow TiKV operation  {"operation":"scan","key":"\"7573657231\" (5 bytes)","duration_ms":1420.5,"threshold_ms":1000}
+WARNING  Slow TiKV operation  {"operation":"scan","key":"#3c469e9d6c5875d3 (5 bytes)","duration_ms":1420.5,"threshold_ms":1000}
 ```
 
 The duration is measured around the RPC: for the batch fan-outs it covers the
@@ -1119,8 +1513,10 @@ retry/region-error semantics) happens when:
   (`RawCompareAndSwap`, `RawGetKeyTTL`, `RawChecksum`, `KvGC`, `KvImport`,
   and every other unary RPC outside the map above);
 - the multiplexed response carries a region error — those entries are
-  re-dispatched on the unary path, whose retry executor invalidates the
-  region cache and re-resolves on every attempt;
+  re-dispatched on the unary path, whose retry executor re-resolves on every
+  attempt and invalidates the region cache only when the error is a routing
+  error (`EpochNotMatch`, `RegionNotFound`, `StoreNotMatch`, …), not for
+  `ServerIsBusy`-style store overload;
 - the stream layer fails (peer closed the stream, drain deadline expired).
 
 Properties and limitations of the current implementation:
@@ -1162,7 +1558,7 @@ $txn = $client->begin([
 
 | Mode               | When it applies                                                            | What it saves                                  |
 |--------------------|----------------------------------------------------------------------------|------------------------------------------------|
-| `enable1Pc`        | Transaction touches a **single region** and has ≤ 128 keys.                 | The commit phase and the PD `getTimestamp()` round trip. |
+| `enable1Pc`        | Transaction fits in a **single prewrite batch**: one region, ≤ 128 keys, and within [`maxTxnBatchSize`/`maxTxnBatchCount`](#transaction-size-limits-and-request-batching-txnkv). | The commit phase and the PD `getTimestamp()` round trip. |
 | `enableAsyncCommit`| Transaction has ≤ 256 keys (any number of regions).                        | The commit phase (the PD round trip stays implicit in prewrite's `min_commit_ts`). |
 
 Details:
@@ -1174,7 +1570,7 @@ Details:
   prewrite), the client silently falls back to the normal two-phase path.
 - Async commit sets `use_async_commit`, the secondary keys and
   `max_commit_ts` (start timestamp + a bounded TSO gap) on the primary
-  region's prewrite, and derives the commit timestamp as the maximum of the
+  batch's prewrite, and derives the commit timestamp as the maximum of the
   returned `min_commit_ts` values (no extra increment — TiKV writes the data
   at `min_commit_ts`, so a reader whose snapshot ts equals it must see the
   write). The transaction is committed once the primary lock
@@ -1185,36 +1581,175 @@ Details:
   `min_commit_ts` values (client-go's recovery protocol: an undecided
   transaction whose secondaries are all still locked is help-committed at
   `max(min_commit_ts)` rather than stalled until the lock TTL expires).
-  The prewrite loop prewrites the primary region last (the commit-decision
+  The prewrite loop prewrites the primary batch last (the commit-decision
   barrier, client-go parity). When TiKV declines, the client falls back to
   two-phase commit.
-- If both options are set, one-phase commit is tried first (single region
+- If both options are set, one-phase commit is tried first (single batch
   only); async commit covers multi-region small transactions.
 - Both modes remain safe under TiKV's own server-side guards — the server
   never applies an unsafe fast commit, it just answers with a decline and the
   client proceeds with two-phase commit.
 
-## Pessimistic Lock Wait Timeout (TxnKV)
+## Lock TTLs and the Primary Lock Keepalive (TxnKV)
 
-A pessimistic-lock request tells TiKV how long it may block on a contended
-key before it answers with a "locked" error, which the client then retries
-inside its lock-wait budget (`maxBackoffMs`). The wait is configured per
-transaction, on `begin()` (issue #443, DIV-07):
+A lock that a transaction holds expires after its TTL. After that, a
+concurrent transaction can resolve the lock and roll the owner back. The
+TTLs are set per transaction, on `begin()` (issue #429, GAP-15):
 
 ```php
 $txn = $client->begin([
-    'lockWaitTimeMs' => 1000, // default; 0 = "let TiKV use its own default"
+    'optimisticLockTtlMs'  => 3000,  // default
+    'pessimisticLockTtlMs' => 30000, // default
 ]);
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `lockWaitTimeMs` | `1000` (the same timeout TiKV applies by default, `pessimistic-txn.wait-for-lock-timeout`) | How long TiKV may wait for a contended key, in milliseconds. `0` means "use TiKV's own default timeout" — the only value that is not shrunk as the budget is consumed. Must be `>= 0`; anything else throws `InvalidArgumentException`. |
+| `optimisticLockTtlMs` | `3000` | Baseline TTL of the optimistic prewrite locks, in milliseconds. The prewrite adds 10 ms for each mutation and caps the result at 120000 ms. |
+| `pessimisticLockTtlMs` | `30000` | TTL of the pessimistic locks and of the prewrite locks of a pessimistic transaction, in milliseconds. |
+
+Each value must be an `int` from `1` to `120000`. Any other value throws
+`InvalidArgumentException`.
+
+### Heartbeat interval and TTL
+
+TiKV counts a lock TTL from the start timestamp of the transaction: a lock
+is expired when `start time + TTL` is in the past. For this reason the client
+adds the time the transaction has already run (`uptime`) to every lock TTL: the
+pessimistic-lock requests, the prewrite requests and the heartbeats all
+carry `min(uptime + TTL, 3600000)` ms. A heartbeat can only raise a TTL, so
+a value at or below the current TTL changes nothing. The client stops extending
+a lock when the total TTL reaches one hour.
+
+The client sends a heartbeat in these cases:
+
+1. A pessimistic transaction sends a heartbeat inside `get()`, `batchGet()`,
+   `scan()`, `set()`, `delete()` and `commit()` when less than half of the lock TTL
+   remains. The first pessimistic lock starts the keepalive.
+2. `commit()` first sends a heartbeat when less than half of the TTL remains
+   (pessimistic transactions), and the prewrite sends a heartbeat between
+   region prewrites (issue #218).
+3. Your code calls `Transaction::heartbeat()`.
+
+An optimistic transaction holds no lock before `commit()`, so it sends no
+opportunistic heartbeat. A heartbeat for a lock that does not exist fails.
+
+PHP has no background thread. A transaction that waits on an external call
+without touching TiKV does not send a heartbeat. If the wait can be longer than
+half of the TTL, call `Transaction::heartbeat()` before the wait. Without
+an argument it asks for `uptime + TTL` of the transaction mode. An explicit
+argument is a total TTL in milliseconds, counted from the start of the
+transaction. The same applies to a single RPC that takes longer than the TTL.
+
+If a heartbeat fails, the operation throws the typed exception of
+`Transaction::heartbeat()` (issue #492) and the next operation tries again.
+The usual cause is a lock that is already gone. In that case, roll the
+transaction back.
+
+### A single prewrite or commit RPC can outlive the lock TTL
+
+The automatic keepalive has one inherent limit: it can only send a heartbeat
+at a point where control returns to PHP. Those points are
+
+1. at the start of `commit()` for a pessimistic transaction, before the
+   prewrite phase,
+2. after the primary region's prewrite has been acknowledged, and
+3. after the parallel fan-out of the secondary prewrites has completed.
+
+In the default two-phase path those are two separate checks. A multi-region
+async commit deliberately prewrites the primary **last** (the primary lock is
+the commit-decision barrier), so its primary prewrite follows the fan-out and
+the two points coincide: it checks once, after the primary prewrite, and not
+again when the fan-out returns.
+
+There is no heartbeat **inside** a `KvPrewrite` or `KvCommit` call: the gRPC
+call blocks in the extension and PHP has no timer that could run while it is
+in flight. Nor is there one between the individual secondary batches, because
+they are dispatched in parallel and the committer waits for the whole fan-out
+before checking the clock. If one RPC — or the gap between the last prewrite
+heartbeat and the primary commit, plus that commit RPC — takes longer than the
+lock TTL, the lock expires and a concurrent reader may resolve (roll back) the
+transaction. The later commit then fails with `TxnLockNotFound`. A
+single-region transaction **that fits in one request batch** (the default for
+small write sets) is the simplest case: it has exactly one prewrite RPC and
+therefore no between-RPC point at which a heartbeat could be sent. A larger
+single-region write set is split into a primary batch plus secondary batches
+in the same region and gets the same batch-boundary checks as a multi-region
+transaction, but no individual request can be heartbeated mid-flight.
+
+Four settings determine whether that can happen:
+
+| Setting | Effect |
+|---|---|
+| `optimisticLockTtlMs` / `pessimisticLockTtlMs` | The base lock lifetime. Optimistic locks use `min(optimisticLockTtlMs + 10 ms × mutations, 120000)`, where the mutation count is the **whole write set**, not one batch; pessimistic locks use `pessimisticLockTtlMs`. The value sent with the request is `min(uptime + base, 3600000)`, so a lock created at the start of prewrite expires roughly `base` milliseconds later (less only when the transaction has already run for more than `3600000 − base`). |
+| `writeTimeoutMs` (default `5000`) | The upper bound of the gRPC deadline of **each** `KvPrewrite` and `KvCommit` attempt. The deadline actually sent is `min(writeTimeoutMs, remaining retry deadline)`, so one attempt can occupy the wire for at most this long and never past the operation's deadline. With the defaults, an optimistic transaction with fewer than ~200 mutations has a base TTL below `writeTimeoutMs` (`3000 + 10 × mutations`), so a single slow prewrite can outlive it. |
+| Retry budget (`retryDeadlineMs`, default `30000`; `maxBackoffMs`, default `20000` sleep budget) | A region's prewrite may be attempted more than once. Each attempt gets up to `writeTimeoutMs`, capped by the remaining retry deadline, so one region can consume several timeout windows only until `retryDeadlineMs` is reached. |
+| `batchDeadlineMs` (default `60000`) | The wall-clock deadline of the parallel secondary-prewrite fan-out (and of the secondary commit fan-out). It can exceed the lock TTL and does not itself extend any lock. |
+
+Guidance:
+
+- **Keep the per-RPC timeout below the lock TTL.** Set `writeTimeoutMs`
+  comfortably below the effective base TTL, ideally below half of it (the
+  point at which a heartbeat becomes due). For an optimistic transaction the
+  default TTL is small, so either raise `optimisticLockTtlMs` (for example to
+  `10000`, comfortably above the default `writeTimeoutMs` of `5000`) or lower
+  `writeTimeoutMs`. `pessimisticLockTtlMs` defaults to `30000`, which already
+  covers the default write timeout.
+- **Make each request small.** `maxTxnBatchSize` and `maxTxnBatchCount` split
+  a region's prewrite, pessimistic-lock, commit and rollback requests (see
+  [Transaction Size Limits and Request Batching](#transaction-size-limits-and-request-batching-txnkv)).
+  A smaller request finishes sooner and is less likely to outlive the TTL.
+  Batching does **not** create extra heartbeat points: the secondary batches
+  are sent in parallel and the heartbeat is checked only after all of them
+  have returned.
+- **Raise the TTL for a slow store or a large transaction.** The optimistic
+  base TTL can be raised to `120000` ms and heartbeats extend a lock up to one
+  hour (`MAX_TXN_TTL_MS`). Size it for the worst case of the whole prewrite
+  phase — store latency, any retry windows, and the fan-out — not for the
+  average request.
+- **Do not rely on a heartbeat to rescue a hung RPC.** `writeTimeoutMs` is the
+  only bound on one call; once the deadline fires, the attempt has already
+  consumed that much of the lock's lifetime.
+
+One-phase commit leaves no lock, and async commit carries the commit decision
+on the primary lock during prewrite, so 1PC has no lock to expire and async
+commit has no separate primary `KvCommit` RPC. Both still perform prewrites,
+so the per-RPC timeout guidance above applies to them too.
+
+## Pessimistic Lock Wait Timeout (TxnKV)
+
+A pessimistic-lock request tells TiKV how long it may block on a contended
+key before it answers with a "locked" error, which the client then retries
+inside its lock-wait budget (`maxBackoffMs`). The wait is configured
+client-wide on `create()` and overridable per transaction on `begin()`
+(issue #443, DIV-07; client-wide default from issue #229, TXN-24):
+
+```php
+// Client-wide default for every transaction this client begins
+$client = TxnKvClient::create(['127.0.0.1:2379'], options: [
+    'lockWaitTimeMs' => 1000, // default; 0 = "let TiKV use its own default"
+]);
+
+// Per-transaction override
+$txn = $client->begin([
+    'lockWaitTimeMs' => 500,
+]);
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lockWaitTimeMs` | `1000` (the same timeout TiKV applies by default, `pessimistic-txn.wait-for-lock-timeout`) | How long TiKV may wait for a contended key, in milliseconds. Accepted by `create()` (client-wide) and `begin()` (per transaction; the `begin()` value wins). `0` means "use TiKV's own default timeout" — the only value that is not shrunk or capped as the budget is consumed. Must be `>= 0`; anything else throws `InvalidArgumentException`. |
 
 The value is sent as `PessimisticLockRequest.wait_timeout` and is
-`min(lockWaitTimeMs, remaining lock-wait budget)`: it never exceeds the
-budget and shrinks as the budget is consumed (client-go's
-`calculateEffectiveWaitTime`). TiKV caps the wait at its own
+`min(lockWaitTimeMs, remaining lock-wait budget, RPC deadline - 100 ms)`: it
+never exceeds the budget and shrinks as the budget is consumed (client-go's
+`calculateEffectiveWaitTime`). The deadline cap keeps the server's wait
+shorter than the gRPC deadline of the same request, so TiKV can answer with
+`KeyIsLocked` before the client cancels the call; without it a
+`lockWaitTimeMs` at or above the write timeout would surface as a
+`GrpcException` (`DEADLINE_EXCEEDED`) instead of a lock error. When the RPC
+deadline is shorter than the 100 ms headroom the request carries the
+protobuf's "do not wait" value (`-1`) instead. TiKV caps the wait at its own
 `pessimistic-txn.wait-for-lock-timeout` (1000 ms by default), so a larger
 `lockWaitTimeMs` does not make the server wait longer. When the budget runs
 out, the transaction fails with `LockWaitTimeoutException` — it never
@@ -1226,6 +1761,110 @@ server-side waits of the attempts — the budget counts the client's backoff
 sleeps, not the time the lock RPCs themselves take. Lower the value to keep a
 PHP worker slot free; raise it to let TiKV park the request instead of
 answering early and having the client send it again.
+
+## Transaction Size Limits and Request Batching (TxnKV)
+
+A transaction buffers its write set in the PHP worker until `commit()`, so a
+runaway write set can exhaust `memory_limit` and leave locks behind; and one
+region with many mutations produces a single prewrite/commit request that TiKV
+can reject with `RaftEntryTooLarge`. Both are configurable per transaction on
+`begin()` (issue #430):
+
+```php
+$txn = $client->begin([
+    'maxTxnEntryCount' => 10000,   // entries, 0 = unlimited (default)
+    'maxTxnEntrySize'  => 1048576, // key+value bytes, 0 = unlimited
+    'maxTxnTotalSize'  => 4194304, // whole write set, 0 = unlimited
+    'trackReadSet'     => true,    // opt in to the read set (default false)
+    'maxReadSetEntries' => 100000, // read-set entries, 0 = unlimited
+    'maxReadSetTotalSize' => 8388608, // whole read set, 0 = unlimited
+    'maxTxnBatchSize'  => 16384,   // bytes per prewrite/lock/commit/rollback request
+    'maxTxnBatchCount' => 512,     // mutations/keys per request
+]);
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `maxTxnEntryCount` | `0` (unlimited) | Maximum number of write-set entries. |
+| `maxTxnEntrySize` | `0` (unlimited) | Maximum bytes of one entry, measured as key length plus value length. A delete contributes the key length only. |
+| `maxTxnTotalSize` | `0` (unlimited) | Maximum bytes of the whole write set: the sum of every entry's key plus value length. |
+| `trackReadSet` | `false` | Opt in to the read set populated by `get()`/`batchGet()`/`getForUpdate()` and by `scan()`/`reverseScan()`. Disabled by default because nothing in the commit path consumes it. Must be a bool. |
+| `maxReadSetEntries` | `0` (unlimited) | Maximum number of tracked read-set entries. Has no effect unless `trackReadSet` is true. |
+| `maxReadSetTotalSize` | `0` (unlimited) | Maximum bytes of the whole tracked read set: key length plus value length per entry. A not-found read contributes the key length only. Has no effect unless `trackReadSet` is true. |
+| `maxTxnBatchSize` | `16384` | Maximum **payload** bytes of one prewrite, pessimistic-lock, commit or rollback request per region: key plus value length for a prewrite mutation, key length for a pessimistic-lock mutation, a commit key, or a `KvBatchRollback` / `KVPessimisticRollback` key. Excludes request framing, `Context`, `primary_lock` and the async `secondaries` list; a single mutation larger than this still forms its own batch. Matches client-go's `DefTxnCommitBatchSize`. |
+| `maxTxnBatchCount` | `512` | Maximum payload items — mutations (prewrite or pessimistic lock) or keys (commit, `KvBatchRollback` or `KVPessimisticRollback`) — of one request per region. Matches RawKV's `MAX_BATCH_LIMIT`. |
+
+The size limits are **opt-in** (`0` = unlimited) because there is no single
+correct value for every application; set them for untrusted or unbounded
+workloads. Exceeding one throws `TransactionTooLargeException`. A write is
+rejected from `set()`/`delete()` **before** it is buffered and before any RPC —
+in a pessimistic transaction that means before the eager lock request, so a
+rejected write leaves no server-side lock. A read is rejected from
+`get()`/`batchGet()`/`getForUpdate()` before the fetched value is retained in
+the read set; the RPC has already happened by then, because the value's size is
+only known after the response arrives. A tracked `scan()`/`reverseScan()`
+records the rows after the range has been read, so an oversized scan fails
+after the RPC and leaves the rows that fit in the read set. The bound applies
+to what the transaction **retains**,
+not to the peak of one call: a single `get()` response or a whole `KvBatchGet`
+response is received in full before the check runs, so the peak of one read can
+exceed `maxReadSetTotalSize` even though the value is not added to the map. The exception names the limit
+(`getLimitName()`), the configured value (`getLimit()`) and the value the
+operation would have produced (`getActual()`). Overwriting (or re-reading) an
+existing key accounts for the entry it replaces, so a replace does not consume
+additional budget.
+
+`Transaction::getWriteSetSize()` / `getWriteSetCount()` and
+`Transaction::getReadSetSize()` / `getReadSetCount()` return the current bytes
+and entry counts, so a transaction can be logged or exported as a metric
+without walking `getWriteSet()` / `getReadSet()`.
+
+Read-set tracking is **off by default**, so a transaction that only reads does
+not retain the read **values**. Memory can still grow slightly: a pessimistic
+transaction records one read timestamp per distinct key read
+(`readTsByKey`) — including every row a scan returns — until that key is
+written or the transaction ends. `get()`, `batchGet()`, `getForUpdate()` and
+`scan()`/`reverseScan()` populate the read-set map only when `trackReadSet` is
+true. A scan is bounded by `Transaction::MAX_SCAN_LIMIT` (10240) rows, so one
+scan adds at most that many entries and timestamps; a key the transaction also
+wrote keeps its buffered value and is not recorded as a snapshot read. For a
+long-lived worker that opts in and performs many large reads, set
+`maxReadSetEntries` and/or `maxReadSetTotalSize`, or call
+`Transaction::clearReadSet()` after a batch of reads, instead of allowing the
+transaction to grow until `memory_limit` is exhausted.
+
+Batching is always on. `TwoPhaseCommitter` splits each region's prewrite
+mutations, pessimistic-lock keys, commit keys and rollback keys with
+`RawKvSplitter::splitIntoBatches()` into requests bounded by both
+`maxTxnBatchSize` and `maxTxnBatchCount` **in payload terms**: key plus value
+bytes for a prewrite mutation, key bytes for a pessimistic-lock mutation, a
+commit key or a rollback key, and item count. The bound does not cover request framing,
+`Context`, `primary_lock` or the async `secondaries` list, so an async primary
+prewrite can exceed `maxTxnBatchSize`; a single mutation larger than the budget
+still forms its own batch. The primary key's batch is still committed first;
+the remaining batches — including other batches of the primary's region — are
+secondary commits and are fanned out in parallel. Pessimistic-lock requests
+use the same split, and `is_first_lock` is set only on the batch whose
+mutations contain the primary key, not on the first region batch (issue #225).
+Both rollback RPCs use the same split (issue #791): `KvBatchRollback` and
+`KVPessimisticRollback` carry only keys, so each batch is bounded by the key
+bytes and the item count, and the rollback of a transaction that the limits
+allow cannot fail with `RaftEntryTooLarge` because a single request gathered
+a whole region's key list.
+One-phase commit remains limited to a single batch (a transaction split across
+several 1PC prewrites would be partially committed), and async commit carries
+its decision on the batch that holds the primary key. A batch that fails before
+the commit point still fails the whole transaction; after the primary commit,
+secondary-batch failures are logged and the transaction stays committed,
+exactly as for whole secondary regions.
+
+Batching bounds each **request**, not the prewrite phase. The secondary
+batches of all regions are dispatched in parallel, and the prewrite heartbeat
+is checked only after the whole fan-out returns, so a smaller batch reduces
+the duration of one `KvPrewrite` but does not add a heartbeat opportunity
+between batches. If a single request can take longer than the lock TTL, lower
+`writeTimeoutMs` or raise the lock TTL as well — see
+[A single prewrite or commit RPC can outlive the lock TTL](#a-single-prewrite-or-commit-rpc-can-outlive-the-lock-ttl).
 
 ## Transaction Priority (TxnKV)
 
@@ -1262,6 +1901,127 @@ path uses the default or `'priority' => 2`.
 
 The value is forwarded to TiKV unchanged — it is not validated, so use one
 of the three values above.
+
+## Resource Control (Resource Groups)
+
+TiKV clusters can be split into **resource groups** through PD's resource
+manager: each group has its own Request Unit quota, and TiKV enforces it only
+for requests that carry the group name. The client participates with two
+option keys, on both `RawKvClient::create()` / `TxnKvClient::create()` and —
+for TxnKV — per transaction in `begin()`:
+
+```php
+use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
+use CrazyGoat\TiKV\Client\TxnKv\TxnKvClient;
+
+$raw = RawKvClient::create(['127.0.0.1:2379'], options: [
+    'resourceGroup' => 'tenant-a',
+    'resourceGroupTag' => 'nightly-job',
+]);
+
+$txn = TxnKvClient::create(['127.0.0.1:2379'], options: [
+    'resourceGroup' => 'tenant-a',
+])->begin([
+    'resourceGroup' => 'tenant-a-batch', // overrides the client default
+    'resourceGroupTag' => 'import-2026-11-06',
+]);
+```
+
+| Option | Wire field | Meaning |
+|---|---|---|
+| `resourceGroup` | `Context.resource_control_context.resource_group_name` | The resource group the request belongs to. 1–64 characters: letters, digits, `_` and `-`. |
+| `resourceGroupTag` | `Context.resource_group_tag` | Opaque bytes for query attribution (for example a job or statement identifier). Must be non-empty when set. |
+
+Both keys are optional. When they are unset, neither field is written to the
+`Context`, so the serialized request is byte-identical to a request from
+before this feature existed. Only the fields that are configured are set;
+`begin()` overrides each key independently, so a transaction can change its
+group while still inheriting the client-wide tag (and vice versa).
+
+The fields reach **every** RPC built by the client: RawKV reads, writes, CAS,
+batch operations, scans, range deletes/checksums and SST ingest; TxnKV reads,
+prewrite, pessimistic locks, commit, heartbeat, rollback and lock resolution.
+This gives attribution and server-side quota enforcement. It does **not**
+perform client-side Request Unit accounting: the client does not read
+`ExecDetailsV2`/`RUV2` from responses and does not feed a local token bucket,
+so flow control remains entirely server-side (a larger follow-on, not part of
+the current option).
+
+Group names are validated locally against PD's naming rule; the tag is
+forwarded as opaque bytes. The client does not verify that the group exists:
+the cluster decides what happens to an unknown name — TiKV normally falls
+back to the default/uncontrolled behaviour rather than returning an error.
+
+`options['requestContext']` (below) can also carry `resourceGroupTag` and
+`resourceGroupName`. The two option sets are independent and both reach the
+wire: `resourceGroup` / `resourceGroupTag` are applied first, and a
+non-default value of the same field in `requestContext` wins when both are
+set. A client that uses only `resourceGroup` / `resourceGroupTag` keeps the
+behaviour described above.
+
+## Request Context Controls (issue #426, GAP-12)
+
+`options['requestContext']` on `RawKvClient::create()` and
+`TxnKvClient::create()` takes a
+`CrazyGoat\TiKV\Client\Region\RequestContextOptions` object. It populates the
+optional control fields of `kvrpcpb.Context` on every request the client
+sends. The object is immutable and has no mutable setters: build a new one to
+change a value.
+
+```php
+use CrazyGoat\Proto\Kvrpcpb\IsolationLevel;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+
+$client = RawKvClient::create(['127.0.0.1:2379'], options: [
+    'requestContext' => new RequestContextOptions(
+        isolationLevel: IsolationLevel::SI,
+        notFillCache: true,                       // full scan must not evict the block cache
+        maxExecutionDurationMs: 2000,             // TiKV stops working on an abandoned request
+        requestSource: 'nightly-export',          // load attribution in TiKV metrics
+        resourceGroupTag: 'analytics',
+        busyThresholdMs: 100,
+        resourceGroupName: 'batch',
+    ),
+]);
+```
+
+| Field | `Context` field | Default | Effect |
+|---|---|---|---|
+| `isolationLevel` | `isolation_level` | `IsolationLevel::SI` (0) | TxnKV read isolation: `SI`, `RC` or `RCCheckTS`. |
+| `notFillCache` | `not_fill_cache` | `false` | Keeps the request out of TiKV's block cache, so a scan does not evict the working set. |
+| `maxExecutionDurationMs` | `max_execution_duration_ms` | `0` (unset) | Server-side execution bound in milliseconds. It is **not** derived from `timeout`: a client-side deadline still leaves TiKV working on an abandoned request, so set it explicitly. Must be between 0 and 3 600 000. |
+| `requestSource` | `request_source` | `''` (unset) | Label TiKV records against the request. `RequestContextOptions::DEFAULT_REQUEST_SOURCE` (`'tikv-php'`) is provided for attribution but is **opt-in**: applying it by default would change the bytes of every request. |
+| `resourceGroupTag` | `resource_group_tag` | `''` (unset) | Tag read by the resource manager. |
+| `busyThresholdMs` | `busy_threshold_ms` | `0` (unset) | Server-side busy threshold in milliseconds. Must be between 0 and 3 600 000. |
+| `resourceGroupName` | `resource_control_context.resource_group_name` | `''` (unset) | Resource manager group name. |
+
+Every field defaults to its proto3 default and is written only when it differs
+from that default, so a client without `requestContext` sends exactly the same
+bytes as before. The values are validated when the object is constructed; an
+unknown isolation level or an out-of-range duration throws
+`InvalidArgumentException`.
+
+**Transaction-level override (TxnKV).** `TxnKvClient::begin()` accepts a
+`requestContext` option that replaces the client-level object for that
+transaction only. It must be a `RequestContextOptions` instance or `null`;
+`null` disables the client-level controls for the transaction. The
+transaction-level value wins over the client-level one (it is a replacement,
+not a field-level merge).
+
+```php
+$txn = $txnClient->begin([
+    'requestContext' => new RequestContextOptions(notFillCache: true),
+]);
+```
+
+The controls reach both clients' reads and writes: RawKV `RawGet`,
+`RawPut`, `RawDelete`, `RawBatchGet`, `RawBatchPut`, `RawBatchDelete`,
+`RawScan`, `RawDeleteRange`, `RawChecksum`, `RawCAS`, `RawGetKeyTTL`,
+`Ingest`; TxnKV `KvGet`, `KvBatchGet`, `KvScan`, pessimistic lock, prewrite,
+commit, heartbeat, rollback and the lock-resolution RPCs. `priority` is not
+part of this object: it keeps its own transaction option (see
+[Transaction Priority](#transaction-priority-txnkv)).
+
 ## Retry and Backoff
 
 ### Automatic Retry
@@ -1274,10 +2034,9 @@ $client = RawKvClient::create(['127.0.0.1:2379']);
 // - Max backoff: 20 seconds (non-ServerBusy errors, cumulative)
 // - Server busy budget: 60 seconds (cumulative ServerBusy sleep)
 // - Retry deadline: 30 seconds (checked before each retry attempt AND before
-//   each backoff sleep, which is clamped to the remaining budget; occupancy
-//   can still exceed it by the duration of the last in-flight RPC, which is
-//   bounded only by the gRPC timeout option (options['timeout']), not by the
-//   retry deadline)
+//   each backoff sleep, which is clamped to the remaining budget; the TxnKV
+//   data-path RPCs and the PD lookups of lock resolution are also capped by
+//   the remaining budget, so they cannot outlive it)
 
 // Custom retry deadline (issue #294) — bounds the blocking backoff loop so a
 // sustained ServerIsBusy episode cannot pin a PHP-FPM worker for minutes:
@@ -1288,17 +2047,48 @@ $client = RawKvClient::create(['127.0.0.1:2379'], [
 
 > **Occupancy note:** the deadline is checked before every attempt AND
 > before every backoff sleep (which is clamped to the remaining budget), so
-> sleeping cannot overshoot it — but an in-flight RPC cannot be interrupted.
-> Example: `retryDeadlineMs => 1000` with a gRPC call that runs 5 s ⇒ real
-> occupancy ≈ 6 s (the deadline is enforced when that RPC returns).
+> sleeping cannot overshoot it. The TxnKV data-path RPCs (`KvGet`,
+> `KvBatchGet`, `KvScan`, `KvPrewrite`, `KvCommit`, `KvTxnHeartBeat`,
+> `KvPessimisticLock` and the rollback calls) are also given a deadline of
+> `min(configured timeout, remaining budget)`, so one slow attempt cannot
+> outlive the operation either (issue #257). A path that does not expose a
+> live operation budget to its caller — a RawKV point/batch call, or the PD
+> failover/discovery step inside a metadata call — remains bounded by its
+> configured timeout.
 
-> **Worker occupancy note:** `serverBusyBudgetMs` is effectively a
-> worker-occupancy setting — it caps how long ONE operation may block a PHP
-> process in `usleep()` while TiKV reports `ServerIsBusy`. The default of
-> 60 seconds suits request-driven runtimes such as PHP-FPM. Long-running CLI
-> workers that prefer to wait out long overload episodes can raise the budget
-> (and/or disable the retry deadline with `'retryDeadlineMs' => 0`) via the
-> `RawKvClient` constructor arguments.
+> **Lock resolution (TxnKV):** a `KeyError.locked` conflict during prewrite,
+> rollback or a transactional read is resolved inside the retry loop, so its
+> `KvCheckTxnStatus` (and the PD TSO fetch it performs),
+> `KvCheckSecondaryLocks` and `KvResolveLock` calls are capped by the
+> operation's **remaining** retry deadline. The resolver converts that
+> remaining budget into one absolute deadline at its entry, so the nested
+> RPCs share the same live budget and none is given a deadline beyond the
+> operation's `retryDeadlineMs`. Each PD `GetRegion`/`ScanRegions` lookup
+> the resolution performs is capped by the remaining budget at the time of
+> the attempt (issue #257), so a single lookup cannot outlive it. The cap is
+> recomputed from the same relative value for each `ScanRegions` page and
+> each PD failover endpoint, so a multi-page scan or a failover can consume
+> the remaining budget once per page/endpoint; the resolution as a whole is
+> bounded by the deadline plus one configured `pdTimeoutMs` per extra page
+> or endpoint. A live lock is still reported as a retryable
+> error (the executor owns the backoff) and the resolver never sleeps for the
+> lock TTL; the executor's own deadline check raises
+> `RetryBudgetExhaustedException` when the budget is spent. With
+> `retryDeadlineMs => 0` the configured `lockResolveTimeoutMs` / `tsoTimeoutMs`
+> apply unchanged.
+
+> **Worker occupancy note:** `serverBusyBudgetMs` is a worker-occupancy
+> setting — it caps how long ONE operation may block a PHP process in
+> `usleep()` while TiKV reports `ServerIsBusy`. It is **not** the binding
+> bound under the defaults: the 30 s deadline is reached first, because the
+> budget sits far enough above it (see
+> [ServerBusy Budget vs Retry Deadline](#serverbusy-budget-vs-retry-deadline)).
+> The default of 60 seconds suits request-driven runtimes such as PHP-FPM.
+> Long-running CLI workers that prefer to wait out long overload episodes
+> must raise `serverBusyBudgetMs` **as well**: raising or disabling only
+> `retryDeadlineMs` still caps the wait at the 60 s budget. Keep the
+> deadline above the new budget (or disable it with
+> `'retryDeadlineMs' => 0`) so the deadline does not bind first.
 
 ### GC Safe Points (TxnKV)
 
@@ -1326,16 +2116,46 @@ cluster-wide `gc_life_time`.
 
 ### Retry Behavior
 
-The client retries on these errors:
+`ErrorClassifier` maps each retryable error to a real `BackoffType` case
+(`src/Client/Retry/BackoffType.php`). The case name is what the retry log
+records under `backoffType` and what `MetricsInterface::retryAttempted()`
+receives, so a metrics adapter can label retries by backoff type (the
+Prometheus example in [Metrics Collection](advanced.md#metrics-collection) uses
+`retries_total{backoff_type}`).
 
-| Error Type | Backoff Strategy | Description |
-|------------|------------------|-------------|
-| `EpochNotMatch` | Jittered (2–500 ms) | Region epoch mismatch, small backoff (like client-go's `BoEpochNotMatch`) |
-| `NotLeader` | Fast | Leader changed, quick retry |
-| `ServerIsBusy` | Progressive | Server overloaded, increasing delays |
-| `RegionNotFound` | Medium | Region not found, moderate delay |
-| `StaleCommand` | Fast | Stale command, quick retry |
-| gRPC errors | Progressive | Network issues, increasing delays |
+For attempt *n*, `BackoffType::sleepMs()` computes
+`min(cap, base × 2^n)` and then applies **equal jitter**: the actual sleep is
+uniformly random in `[delay/2, delay]` (issue #242). Every case is jittered;
+`None` is the only case without a sleep. The ranges below are the exponential
+envelope before jitter, in milliseconds.
+
+| `BackoffType` | Base → cap (ms) | Jitter | Retried error / condition |
+|---------------|-----------------|--------|---------------------------|
+| `None` | 0 (no sleep) | none (no sleep) | `DataIsNotReady` — replica lag on a follower or stale read |
+| `EpochNotMatch` | 2 → 500 | equal | `EpochNotMatch` — stale region epoch |
+| `ServerBusy` | 2000 → 10000 | equal | `ServerIsBusy`; gRPC `RESOURCE_EXHAUSTED`. Charged to the separate 60 s ServerBusy budget |
+| `StaleCmd` | 2 → 1000 | equal | `StaleCommand` |
+| `RegionMiss` | 2 → 500 | equal | `RegionNotFound`, `StoreNotMatch`, `MismatchPeerId`, `BucketVersionNotMatch`, `UndeterminedResult`, an `errorpb.Error` variant the client does not know yet (bounded retry) |
+| `TiKvRpc` | 100 → 2000 | equal | gRPC `UNAVAILABLE`, `ABORTED`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED`; a store in health cooldown (`StoreUnavailableException`) |
+| `NotLeader` | 2 → 500 | equal | `NotLeader` — leader transfer |
+| `DiskFull` | 500 → 5000 | equal | `DiskFull` |
+| `RegionNotInitialized` | 2 → 1000 | equal | `RegionNotInitialized` |
+| `ReadIndexNotReady` | 2 → 500 | equal | `ReadIndexNotReady` |
+| `ProposalInMergingMode` | 2 → 500 | equal | `ProposalInMergingMode` |
+| `RecoveryInProgress` | 100 → 10000 | equal | `RecoveryInProgress` |
+| `IsWitness` | 1000 → 10000 | equal | `IsWitness` |
+| `MaxTimestampNotSynced` | 2 → 500 | equal | `MaxTimestampNotSynced` |
+| `TxnLock` | 200 → 3000 | equal | A `KeyError.locked` conflict (or `TxnLockNotFound`) during a TxnKV prewrite, rollback or read; chosen by the lock-resolution paths, not by `ErrorClassifier` |
+
+The mapping lives in `ErrorClassifier::classifyByKind()` (the typed `ErrorKind`
+carried by `RegionException`), `ErrorClassifier::classifyGrpcStatus()` (gRPC
+status codes) and the message-text fallback in
+`ErrorClassifier::classifyToBackoffType()` for non-region exceptions without a
+typed kind.
+See [Retry Strategies](advanced.md#retry-strategies) for the retry budgets and
+why an application-level retry loop on top of the client is counterproductive.
+
+Region errors are classified from the typed `errorpb.Error` oneof only. Message text is never inspected on that path: a TiKV wording change, or a key embedded in the message, cannot reclassify an error. A synthetic `RegionException` that wraps a response-level error string or a top-level `KeyError` is not a region error and stays fatal.
 
 ### Non-Retryable Errors
 
@@ -1344,6 +2164,11 @@ These errors are not retried:
 - `KeyNotInRegion` - Key outside region range
 - `RaftEntryTooLarge` - Value too large
 - `FlashbackInProgress` - Region in flashback mode
+- `FlashbackNotPrepared` - Region not prepared for flashback
+- Any other gRPC status code: `CANCELLED`, `INVALID_ARGUMENT`, `NOT_FOUND`,
+  `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNIMPLEMENTED`,
+  `FAILED_PRECONDITION`, `ALREADY_EXISTS`, `OUT_OF_RANGE`, `DATA_LOSS`, and
+  any unrecognised code (fail closed)
 
 ### Retry Bounds
 
@@ -1356,63 +2181,180 @@ since issue #241):
 | Bound | Default | Description |
 |-------|---------|-------------|
 | `maxAttempts` | `30` | Maximum number of times the operation is invoked before the executor gives up. |
-| `deadlineMs` | `30000` (`RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`; `0` disables) | Wall-clock deadline from the start of the call. Checked before each attempt and before each backoff sleep (the sleep is clamped to the remaining budget); the executor terminates when it is reached, regardless of `sleepMs`. |
+| `deadlineMs` | `30000` (`RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`; `0` disables) | Wall-clock deadline from the start of the operation. Checked before each attempt and before each backoff sleep (the sleep is clamped to the remaining budget); the executor terminates when it is reached, regardless of `sleepMs`. The TxnKV data-path RPCs and the PD lookups of lock resolution are capped by the same remaining budget (issue #257). |
 
 When either bound is reached the executor throws
-`RetryBudgetExhaustedException` (extends `TiKvException`). This exception
-exposes `attempts()` and `elapsedOrBackoffMs()` for diagnostics, and
-`getRawKey()` for the un-redacted key (the key is redacted in the message —
-see issue #269).
+`RetryBudgetExhaustedException` (extends `TiKvException`). The two sleep
+budgets (`maxBackoffMs` and `serverBusyBudgetMs`) throw the same class, so
+every exhaustion path reports "the client stopped retrying" rather than the
+underlying region or transport error. This exception exposes `attempts()` and
+`elapsedOrBackoffMs()` for diagnostics, `getPrevious()` for the original
+error, and `getRawKey()` for the un-redacted key (the key is redacted in the
+message — see issue #269).
+
+The time budgets (`maxBackoffMs`, `serverBusyBudgetMs` and `deadlineMs`) are
+scoped to **one logical operation** (issue #223, TXN-18):
+`RetryExecutor::beginOperation()` returns an executor whose `execute()`
+calls share one budget, and the client's fan-out operations (`scan()`,
+`batchGet()`, `commit()`, `deleteRange()`, `checksum()`, …) use one for all
+their regions and pages. A later operation starts from zero, so a read-heavy
+transaction cannot starve its commit, while a single operation's fan-out is
+bounded by one budget instead of one per region. `maxAttempts` stays per
+retry loop (one region/page), so a wide fan-out does not exhaust it on
+ordinary one-retry-per-region traffic.
+
+### ServerBusy Budget vs Retry Deadline
+
+`RetryExecutor` enforces two independent stop conditions for a
+`ServerIsBusy` storm: the cumulative ServerBusy sleep budget
+(`serverBusyBudgetMs`, 60 s by default) and the wall-clock retry deadline
+(`retryDeadlineMs`, 30 s by default). They do not have equal weight.
+
+The deadline is checked before every attempt **and** before every backoff
+sleep, and the sleep is clamped to the remaining deadline. A ServerBusy
+backoff therefore cannot push an operation past its deadline. The budget,
+however, is charged from the scheduled backoff **before** that clamp, so
+the accumulator can exceed the wall clock by up to one maximum ServerBusy
+sleep. With the defaults (30 s deadline, 60 s budget) the accumulated
+charge is bounded by roughly `deadline + 10 s` ≈ 40 s, still below the
+60 s budget: the deadline always binds first and the budget never fires —
+raising it alone changes nothing.
+
+The deadline is guaranteed to bind first only while the budget is at least
+one maximum ServerBusy backoff (~10 s) above it, as with the defaults. When
+the two are within ~10 s of each other, either can bind; when the budget is
+below the deadline, the budget usually binds first. The budget check runs
+before `usleep()`, so an over-budget charge throws without sleeping.
+
+Both paths throw the same exception type, so a `catch` block handles them
+identically; only the message names the binding bound, which matters when
+reading logs:
+
+| Bound reached first | Exception | `getPrevious()` |
+|---|---|---|
+| Retry deadline (the default) | `RetryBudgetExhaustedException` (`Retry deadline (...) exhausted`) | the original `ServerIsBusy` error |
+| ServerBusy budget | `RetryBudgetExhaustedException` (`ServerBusy budget (...) exhausted`) | the original `ServerIsBusy` error |
+
+A sustained `ServerIsBusy` episode therefore surfaces as
+`RetryBudgetExhaustedException`, not as the raw region error, whichever of the
+two bounds binds first; the `ServerIsBusy` error is always available through
+`getPrevious()`. Both budgets are scoped to one logical operation
+(issue #223), like the other time budgets.
 
 ### Custom Retry (Advanced)
 
-`RawKvClient` is `final` and its retry loop cannot be customised by
-subclassing — there is no `classifyError()` hook on the client and no
-`BackoffType::Custom` case. The supported extension point is the optional
-`$classifier` callable accepted by `RetryExecutor::execute()`
-(`src/Client/Retry/RetryExecutor.php`): it receives the caught
-`TiKvException` and returns a `BackoffType` (see
-`src/Client/Retry/BackoffType.php` for the full case list) or `null`
-to fall through to the built-in classification — and if that also returns
-`null`, the error is fatal and the exception is rethrown. Note that a
-`NotLeader` error is classified before your classifier is consulted.
+`RawKvClient` and `TxnKvClient` are `final` and their retry loop cannot be
+customised by subclassing — there is no `classifyError()` hook on the client
+and no `BackoffType::Custom` case. Instead, both clients accept a custom
+error classifier (issue #719):
 
-To use it you must construct the `RetryExecutor` yourself and invoke your
-operation through it, rather than going through `RawKvClient`'s methods:
+| Entry point | Seam |
+|---|---|
+| `RawKvClient::create()` / `TxnKvClient::create()` | `options['retryClassifier']` |
+| `RawKvClient` / `TxnKvClient` constructor | `retryClassifier: $callable` |
+| `RetryExecutor` | constructor `classifier:`, or per-call `classifier:` |
+
+The callable receives the caught `TiKvException` and returns a
+`RetryVerdict` (`src/Client/Retry/RetryVerdict.php`):
+
+- `RetryVerdict::retry($backoffType)` retries with that `BackoffType` (see
+  `src/Client/Retry/BackoffType.php` for the full case list);
+- `RetryVerdict::fatal()` stops immediately and runs the executor's fatal
+  path, including region invalidation and the broken-channel cleanup;
+- `RetryVerdict::pass()` falls through to the built-in classification, which
+  itself always answers Retry or Fatal and never Pass.
+
+The backoff taxonomy mirrors client-go's set: besides the region-error curves,
+`BackoffType` exposes `PDRpc` (500–3000 ms), `TxnLockFast` (10–3000 ms), and
+`TxnNotFound` and `CommitTSLag` (2–500 ms each), the equivalents of client-go's
+`BoPDRPC`, `BoTxnLockFast`, `BoTxnNotFound` and `BoCommitTSLag`.
 
 ```php
-use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
+use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 
-$executor = new RetryExecutor(
-    maxBackoffMs: 20000,
-    serverBusyBudgetMs: 60000,
-    regionCache: $regionCache,
-    grpc: $grpc,
-    regionResolver: $regionResolver,
-    logger: $logger,
-);
+$client = RawKvClient::create(
+    ['127.0.0.1:2379'],
+    options: [
+        'retryClassifier' => static function (TiKvException $e): RetryVerdict {
+            // Fail fast on a busy cluster instead of backing off.
+            if ($e instanceof RegionException && $e->errorKind === ErrorKind::ServerIsBusy) {
+                return RetryVerdict::fatal();
+            }
 
-$result = $executor->execute(
-    $key,
-    function () use ($key): string {
-        // your RawKV RPC call
-        return $value;
-    },
-    classifier: function (TiKvException $e): ?BackoffType {
-        if (str_contains($e->getMessage(), 'CustomError')) {
-            return BackoffType::StaleCmd; // pick a real BackoffType case
-        }
-        return null; // fall through to the built-in ErrorClassifier
-    },
+            return RetryVerdict::pass(); // fall through to the built-in ErrorClassifier
+        },
+    ],
 );
 ```
 
-Note that `maxAttempts` (default 30) and `deadlineMs` (default 30000,
-`0` disables) are constructor parameters of `RetryExecutor` and are **not**
-settable through `RawKvClient::create()` options — `create()` only exposes
-`retryDeadlineMs` (see the [Automatic Retry](#automatic-retry) section
-above); `maxBackoffMs` and `serverBusyBudgetMs` are likewise constructor
-arguments of `RawKvClient`, not `create()` options.
+`TxnKvClient::create()` accepts the same option; the classifier is handed to
+every transaction `begin()` returns, so reads, writes, commit, rollback and
+lock resolution share it:
+
+```php
+use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
+use CrazyGoat\TiKV\Client\TxnKv\TxnKvClient;
+
+$client = TxnKvClient::create(
+    ['127.0.0.1:2379'],
+    options: [
+        'retryClassifier' => static function (TiKvException $e): RetryVerdict {
+            if ($e instanceof RegionException && $e->errorKind === ErrorKind::ServerIsBusy) {
+                return RetryVerdict::fatal();
+            }
+
+            return RetryVerdict::pass();
+        },
+    ],
+);
+
+$txn = $client->begin();
+```
+
+The classifier applies to every retry loop the client builds: point
+operations, batch fan-outs, scans, range operations and SST ingest on RawKV,
+and every transaction on TxnKV. A client assembled by hand accepts the same
+callable as the `retryClassifier` constructor argument.
+
+Resolution order:
+
+1. the library's own per-call classifier (for example a transaction's
+   `TxnRetryableException` handling);
+2. your `retryClassifier`;
+3. the built-in `ErrorClassifier`.
+
+A `NotLeader` error is classified before any classifier is consulted, and
+`RetryVerdict::pass()` from your classifier preserves the built-in decision.
+`RetryVerdict::fatal()` runs the executor's full fatal path, so a custom
+classifier cannot skip the region invalidation or the broken-channel cleanup.
+
+If you drive a `RetryExecutor` yourself (a fan-out outside the client, as in
+earlier versions of this section), pass `classifier:` to the constructor for
+the same client-level default, or `classifier:` to one `execute()` call to
+override it for that operation. Both accept any PHP callable (a closure,
+`[$object, 'method']`, a function name or an invokable object); the executor
+normalises it to a `Closure` internally. Per-call classifiers win over the
+constructor-level one, so a library-owned per-call classifier cannot be
+shadowed. For a user-level fan-out that must share one budget, call
+`$executor = $executor->beginOperation()` once and pass the returned executor
+to every `execute()` call of that logical operation; call `beginOperation()`
+again for the next operation. A standalone executor keeps the per-call reset
+described above.
+
+The retry budget stays configurable independently of the classifier:
+`retryDeadlineMs` is a `create()` option (see [Automatic
+Retry](#automatic-retry)), while `maxBackoffMs` and `serverBusyBudgetMs` are
+constructor arguments of the clients, and `maxAttempts` (default 30) and
+`deadlineMs` (default 30000, `0` disables) are constructor parameters of
+`RetryExecutor`. None of them is settable through `create()` except
+`retryDeadlineMs`.
 
 ## Caching
 
@@ -1426,9 +2368,103 @@ $client = RawKvClient::create(['127.0.0.1:2379']);
 ```
 
 **Cache behavior**:
-- Cache entries expire automatically on region errors
-- `NotLeader` errors update the cache with new leader info
-- `EpochNotMatch` errors invalidate affected regions
+- Cache entries are invalidated on routing errors
+- `NotLeader` errors update the cache with new leader info when the hinted
+  peer is a voter and not a witness; a hint naming a learner or a witness
+  invalidates the region instead, so the retry re-resolves it through PD
+  (issue #258)
+- `EpochNotMatch` errors refresh the affected regions from TiKV's
+  `current_regions` payload when it is usable, so the retry needs no PD
+  `GetRegion`; an empty, undecodable, leaderless, older-epoch or
+  non-covering payload invalidates the region and falls back to PD
+  (issue #246)
+- `ServerIsBusy`, `DiskFull`, `IsWitness` and `RecoveryInProgress` keep the
+  cached region — the request reached the right region, so the retry reuses it
+- Both scan paths read the cache first and ask PD only for the uncovered
+  ranges, including TxnKV's `Transaction::scan()` (issue #425) — see
+  [Scan-path Region Cache Use](#scan-path-region-cache-use)
+
+### Region Cache Refresh and Preload
+
+PHP has no background threads, so the client starts no timer and no loop. Two
+explicit methods cover the two use cases a long-lived worker has (issue #425):
+
+```php
+$client = RawKvClient::create(
+    ['127.0.0.1:2379'],
+    options: ['regionCacheRefreshMs' => 60000],
+);
+
+// At worker boot: resolve and cache the regions a job will touch, without
+// serving a user read. Each pair is a half-open [startKey, endKey) range; ''
+// as the end key means +infinity.
+$client->preloadRegions([['user:1000', 'user:2000'], ['job:', 'job;']]);
+
+// From the worker's own tick (the same place reapIdleChannels() is called):
+$refreshed = $client->refreshRegionCache();
+```
+
+`refreshRegionCache(bool $force = false)` re-queries PD for a bounded slice
+of the cached regions through `GetRegion` on each region's start key:
+
+- a newer epoch or leader updates the entry in place and refreshes its TTL;
+- a split or merge that produced another region ID stores the replacement and
+  drops the superseded entry silently (a superseding update, not an
+  error-driven invalidation — no `regionInvalidated()` metric);
+- a PD answer that does not cover the entry's start key drops the entry, so
+  the next request resolves it again.
+
+A non-forced call performs at most one refresh per `regionCacheRefreshMs`
+and returns `0` when the interval has not elapsed. The default is `0`
+(disabled, so a plain refresh is a no-op), so refreshing is opt-in; `60000`
+(one minute) is a reasonable tick interval, and the first call after client
+creation always refreshes. `$force = true` performs a one-off refresh
+regardless of the interval. `preloadRegions()` works independently of the
+option.
+
+One tick refreshes at most `RegionCacheWarmer::DEFAULT_MAX_REGIONS_PER_REFRESH`
+(128) entries, round-robin: successive ticks continue where the previous one
+stopped, so a large cache is fully refreshed over several ticks without any
+single tick turning into thousands of sequential PD round trips. The first PD
+failure aborts the tick (one `getRegion()` already walks every configured PD
+endpoint, so retrying the remaining entries only repeats the failure); the
+entries keep their cached values.
+
+Both methods are non-throwing on a PD failure: the failure is logged at
+warning level and the affected cache entries are kept as they were. A
+malformed or reversed range is a programmer error and throws
+`InvalidArgumentException` before any RPC. Both are no-ops after `close()`.
+The interval is measured on a monotonic clock, so a wall-clock step cannot
+delay a tick.
+
+Refresh cost is one PD round trip per refreshed entry, bounded per tick as
+above, so size `regionCacheRefreshMs` against the cache size. A short interval
+on a worker with a large warm cache sends more PD traffic than the cache
+saves.
+
+### Scan-path Region Cache Use
+
+RawKV and TxnKV scans read the region cache first:
+
+- **RawKV forward** (`scan()`, `scanPrefix()`, `batchScan()` and the
+  iterators) and **TxnKV** (`Transaction::scan()`) enumerate regions through
+  the cache. A contiguous cached run is served locally; PD is asked only for
+  the uncovered gap, starting at the gap's first key, and the answer is cached
+  for the next page and the next scan.
+- **RawKV `reverseScan()`** and **TxnKV `Transaction::reverseScan()`** (or
+  `scan(..., reverse: true)`) resolve regions from the upper bound downwards
+  through `RegionResolver::getRegionBelow()`: the cache answers the common
+  case, and a miss asks PD for the region containing the cursor or, when the
+  cursor sits exactly on a region boundary, for the adjacent region below it.
+  They do not use `RegionScanSource`, so their cache counters are labelled
+  `region_resolution` (per lookup), not `scan` / `txn_scan`.
+- A split or merge the client has not seen yet is still handled by the usual
+  region-error retry (the stale entry is invalidated from `EpochNotMatch`,
+  then the retry re-resolves the gap through PD).
+- The forward scan path increments the same counters as point lookups,
+  labelled `scan` (RawKV) and `txn_scan` (TxnKV), so `regionCacheHit()` /
+  `regionCacheMiss()` cover it; `reverseScan()` reports
+  `region_resolution` (see [Metrics and Observability](#metrics-and-observability)).
 
 ### Store Cache
 
@@ -1439,13 +2475,15 @@ Store addresses are also cached:
 
 ### Cache Statistics
 
-Monitor cache performance via logs:
+Monitor cache performance via logs. The region cache writes these records (PSR-3 message and context):
 
 ```
-[INFO] Region cache hit: region_id=123
-[INFO] Region cache miss: key="user:123"
-[INFO] Invalidated region: region_id=123, reason=EpochNotMatch
+DEBUG  Region cache hit    {"key":"#3c469e9d6c5875d3 (5 bytes)","regionId":123}
+DEBUG  Region cache miss   {"key":"#3c469e9d6c5875d3 (5 bytes)"}
+INFO   Region invalidated  {"regionId":123}
 ```
+
+The hit and miss records need a logger that handles `DEBUG`. The `key` field is always redacted — see [Log Redaction](#log-redaction). The invalidation record has no `reason` field.
 
 ## Timeouts
 
@@ -1464,11 +2502,14 @@ $options = [
         'deleteRangeTimeoutMs' => 30000, // default: 30000
         'checksumTimeoutMs' => 30000,    // default: 30000
         'ingestTimeoutMs' => 60000,      // default: 60000 (SST ingest)
-        'batchDeadlineMs' => 0,          // default: 0 (disabled) — wall-clock deadline
+        'batchDeadlineMs' => 60000,      // default: 60000 — wall-clock deadline
                                          // for batch fan-out dispatch+wait across all
                                          // regions; exceeding it throws
                                          // BatchDeadlineExceededException after
-                                         // cancelling in-flight futures
+                                         // cancelling in-flight futures.
+                                         // 0 disables it. Must be >= every per-call
+                                         // timeout used inside a batch fan-out
+                                         // (not readTimeoutMs)
         'pdTimeoutMs' => 3000,           // default: 3000 (PD metadata RPCs)
         'tsoTimeoutMs' => 3000,          // default: 3000 (PD TSO)
         'lockResolveTimeoutMs' => 5000,  // default: 5000 (lock resolution)
@@ -1481,6 +2522,8 @@ $client = RawKvClient::create(
 );
 ```
 
+`checksumTimeoutMs` sizes `checksum()`, which reads a whole key range and is the operation most likely to need a longer deadline. `ingestTimeoutMs` sizes the SST ingest RPCs (the `SwitchMode` fan-out, the `RawWrite` stream and `Ingest`). Both are read from `options['timeout']` like every other key, so neither is a fixed deadline.
+
 The last three are **metadata-plane** deadlines and are configured separately from the
 store-RPC ones above because they address different failure modes: a hung PD (a
 blackholed connection, a PD process that accepts but never answers) takes down every
@@ -1489,18 +2532,35 @@ per-region problem the retry executor already handles. `pdTimeoutMs` covers
 `GetRegion` / `ScanRegions` / `GetStore` / `GetAllStores` / `GetMembers` /
 `LoadKeyspace` and the GC safe-point RPCs; `tsoTimeoutMs` covers every `Tso` RPC
 (so also the timestamp `checkTxnStatus()` fetches); `lockResolveTimeoutMs` covers
-`KvCheckTxnStatus` / `KvCheckSecondaryLocks` / `KvResolveLock`.
+`KvCheckTxnStatus` / `KvCheckSecondaryLocks` / `KvResolveLock`. When lock
+resolution runs inside a retry loop, both the TSO and the lock-resolution
+deadline are further capped by that loop's remaining `retryDeadlineMs`; the
+configured value is the upper bound, not an independent budget.
 
 Every gRPC call carries a deadline. `GrpcClientInterface::call()`'s `$timeoutMs`
-argument of `null` means the library default (30 s) and a value of `0` is the
-explicit opt-out meaning "no deadline at all" — see [Deadlines are never
-infinite](#deadlines-are-never-infinite).
+argument of `null` means the library default (30 s); a non-positive value is a
+configuration error and throws `InvalidArgumentException` — see [Deadlines are
+never infinite](#deadlines-are-never-infinite).
 
 When a timeout is exceeded, the gRPC call throws `GrpcException` which is caught and retried by the retry executor unless the budget is exhausted.
 
 ### Default Timeouts
 
-By default all timeouts are set to sensible values (5s for reads/writes, 10s for batch, 20s for scans, 30s for delete-range, 3s for PD and TSO, 5s for lock resolution). Set any value to `0` to disable it (not recommended in production).
+By default all timeouts are set to sensible values (5s for reads/writes, 10s for batch, 20s for scans, 30s for delete-range and checksum, 60s for SST ingest, 3s for PD and TSO, 5s for lock resolution). Every timeout except `batchDeadlineMs` must be greater than `0`: a `0` (or a negative value) is rejected when the `TimeoutConfig` is built, and again when it is passed through `options['timeout']` — the error names the offending key. Use a large finite value instead of disabling a deadline. `batchDeadlineMs` is the one exception: `0` disables the overall batch deadline.
+
+`batchDeadlineMs` is finite by default (`TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS`, 60000 ms). When it is above `0`, it must not be less than any per-call timeout that a batch fan-out uses: `writeTimeoutMs`, `batchReadTimeoutMs`, `batchWriteTimeoutMs`, `scanTimeoutMs`, `deleteRangeTimeoutMs`, `checksumTimeoutMs` and `ingestTimeoutMs` (`readTimeoutMs` is not in the list: only point reads use it). If it is less, the `TimeoutConfig` constructor throws an `InvalidArgumentException` that names both fields. One wait is not interrupted by the deadline, so a deadline that is less than one call cannot be honoured. Such a setting has no meaning.
+
+A batch that answers within a positive `batchDeadlineMs` is unaffected: the deadline is a ceiling, not a minimum. The batch deadline is checked at dispatch boundaries and at wait boundaries. It is not checked during one blocking wait. One wait on a retryable call runs that region's share of the operation's retry budget; all regions of a batch share one `RetryExecutor` budget (issue #223), so `retryDeadlineMs` bounds the fan-out as a whole (up to `RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`, 30000 ms, plus one per-call timeout). The worst case is therefore `batchDeadlineMs` plus the operation's remaining retry deadline. For scans the batch deadline applies per region batch (up to `RegionScanBatch::MAX_REGIONS` regions), not per `scan()` call. One deadline covers all windows of a batch: a batch with many windows cannot run for the deadline times the number of windows.
+
+Every key of the table above is configurable under its own name — the mapping is
+derived from `TimeoutConfig`'s constructor, so a field that is added to the
+class is configurable the moment it exists. A key the client does not know is
+reported instead of silently dropped: `options['timeout'] => ['ingestTimeout' => 300000]`
+(a missing `Ms`) throws `InvalidArgumentException` naming the unknown key
+rather than quietly applying the 60-second default. A value of the wrong type
+(`'readTimeoutMs' => '60000'`) is rejected the same way, and the group itself
+must be an array — unless it is absent or explicitly `null`, which both mean
+"not configured". The same holds for `options['slowLog']`.
 
 ### Deadlines are never infinite
 
@@ -1520,12 +2580,15 @@ argument of `call()`, `callAsync()` and `callStreaming()` reads as:
 |--------------|--------------------------------------------------------------|
 | positive int | that many milliseconds from now                              |
 | `null`       | the library default — `GrpcClient::DEFAULT_TIMEOUT_MS` (30 s)  |
-| `0`          | explicit opt-out: no deadline at all                          |
+| `0` or less  | a configuration error — `InvalidArgumentException` is thrown   |
 
-A caller that omits the argument therefore gets a bounded call; only a caller that
-passes `0` (or a `TimeoutConfig` field set to `0`) gets an unbounded one. Prefer a
-large finite value: an unbounded call is a resource that a hung peer can pin
-indefinitely, in a process that has no way to give the slot back.
+A caller that omits the argument therefore gets a bounded call, and there is no
+way to ask for an unbounded one. `0` used to be the explicit opt-out, but it is
+also what an unset environment variable coerces to — `(int) getenv('TIKV_READ_TIMEOUT_MS')`
+yields `0` when the variable is missing — so the opt-out turned a configuration
+mistake into a call that never expires. Prefer a large finite value: an
+unbounded call is a resource that a hung peer can pin indefinitely, in a process
+that has no way to give the slot back.
 
 ### Handling Slow Operations
 
@@ -1544,20 +2607,16 @@ try {
 }
 ```
 
-Or use async patterns:
-
-```php
-// For batch operations, process in chunks
-$chunks = array_chunk($keys, 100);
-foreach ($chunks as $chunk) {
-    $results = $client->batchGet($chunk);
-    // Process results
-}
-```
+Batch methods already send their sub-batches in parallel (default concurrency 16, `RawKvClient::DEFAULT_MAX_CONCURRENCY`). When you set the `batchDeadlineMs` timeout option to a value above 0, it bounds the whole fan-out. The default is `60000` ms, and `0` disables it. The deadline is checked between waits, so one slow region can run up to its whole retry loop past it (see [Timeouts](#timeouts)).
 
 ## Production Configuration
 
 ### Recommended Production Setup
+
+> **Monolog is optional.** This snippet uses Monolog for illustration, but it
+> is a **dev-only** dependency of this library. Install it with
+> `composer require monolog/monolog`, or pass any PSR-3 `LoggerInterface`
+> implementation instead — the client itself only depends on `psr/log`.
 
 ```php
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
@@ -1625,6 +2684,8 @@ readiness/liveness checks, etc.:
 try {
     $clusterId = $client->healthCheck();   // int|null
     // $clusterId is non-null when PD responded with a cluster-id header.
+    // With options['expectedClusterId'] set, a response without a cluster-id
+    // header is an error (wrapped in HealthCheckException), not null.
 } catch (\CrazyGoat\TiKV\Client\Exception\HealthCheckException $e) {
     // PD was unreachable, returned a non-OK gRPC status, or answered with a
     // PD-level error in the response header (issue #234). The underlying
@@ -1648,23 +2709,25 @@ change rather than only as an uptime check.
 
 The library exposes an opt-in `MetricsInterface` for capturing operational
 counters (RPC counts and latency, retry counts, region-cache hit/miss,
-region-cache invalidations). The default is a zero-cost no-op, so callers
-that do not opt in pay a single empty-method dispatch per call site.
+region-cache invalidations). The default is a no-op backend, so callers
+that do not opt in pay one empty-method dispatch per RPC; the optional
+detailed signals add an `instanceof` probe and a timestamp on the 2PC and
+lock-resolution paths.
+`PrometheusMetrics` is a dependency-free adapter that renders the Prometheus
+text exposition format; no extra Composer package is required.
 
 ```php
-use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
-use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
-
-class PrometheusMetrics implements MetricsInterface
-{
-    // ... your Prometheus / StatsD / OpenTelemetry adapter here ...
-}
+use CrazyGoat\TiKV\Client\Observability\PrometheusMetrics;
 
 $metrics = new PrometheusMetrics();   // or new InMemoryMetrics() for tests
 $client = RawKvClient::create(
     ['tikv.example.com:2379'],
     options: ['metrics' => $metrics],
 );
+
+// In the metrics endpoint:
+header('Content-Type: ' . PrometheusMetrics::CONTENT_TYPE);
+echo $metrics->render();
 ```
 
 The library emits the following counter tags:
@@ -1674,24 +2737,82 @@ The library emits the following counter tags:
 | `rpcStarted()`                 | `'tikvpb.Tikv/KvGet'`      | One outbound gRPC call was dispatched             |
 | `rpcCompleted()`               | `'tikvpb.Tikv/KvGet'`      | gRPC call returned (success or error); carries duration (ms) |
 | `retryAttempted()`             | `'NotLeader'`, `'ServerBusy'`, … | A retryable error triggered the next attempt |
-| `regionCacheHit()`             | `'region_resolution'`      | Region was found in the cache                     |
-| `regionCacheMiss()`            | `'region_resolution'`      | Region was not in the cache, had to query PD      |
-| `regionInvalidated()`          | `'region_error'`, `'not_leader'`, `'retry_region_error'`, `'fatal_region_error'`, `'lock_resolve'` | A region was actually removed from the cache — exactly once per actual drop, emitted from `RegionCache::invalidate()` with the caller's reason: top-level non-NotLeader region error (`RegionErrorHandler`), NotLeader handling in the retry loop (hint peer unknown / no hint), pre-retry invalidation on other retryable errors, a fatal routing error (e.g. `KeyNotInRegion`) dropped before the exception is rethrown (#233), or post-resolve cleanup in `LockResolver`. Invalidating an ID that is not cached emits nothing. |
+| `regionCacheHit()`             | `'region_resolution'`, `'scan'`, `'txn_scan'`, `'epoch_not_match_refresh'` | Region was found in the cache. `region_resolution` is the per-lookup label (point reads and the RawKV/TxnKV reverse scans' top-down resolver); the scan labels are emitted once per cache-served run of regions; `epoch_not_match_refresh` is emitted exactly once per successful `EpochNotMatch` `current_regions` cache refresh in the retry executor (issue #858), so a dashboard can tell "refreshed from the payload" from "fell back to PD" — the fallback emits no hit under that label |
+| `regionCacheMiss()`            | `'region_resolution'`, `'scan'`, `'txn_scan'` | Region was not in the cache, had to query PD. `region_resolution` is the per-lookup label; the scan labels are emitted once per `ScanRegions` call |
+| `regionInvalidated()`          | `'region_error:epoch_not_match'`, `'region_error'`, `'not_leader'`, `'retry_region_error:epoch_not_match'`, `'retry_region_error'`, `'fatal_region_error'`, `'lock_resolve'`, `'refresh'` | A region was actually removed from the cache — exactly once per actual drop, emitted from `RegionCache::invalidate()` with the caller's reason: top-level non-NotLeader **routing** region error handled by `RegionErrorHandler::check()`, tagged with its kind (`region_error:<kind>`; plain `region_error` for an unclassified error), NotLeader handling in the retry loop (hint peer unknown / no hint), pre-retry invalidation on a retryable **routing** error tagged with its kind (`retry_region_error:<kind>`), pre-retry invalidation on an unclassified retryable error (`retry_region_error`), a fatal routing error (e.g. `KeyNotInRegion`) dropped before the exception is rethrown (#233), post-resolve cleanup in `LockResolver`, or a `refreshRegionCache()` tick that found PD no longer maps the entry's start key to its cached range (a refresh that supersedes the entry with a newer answer is a `put()` and emits nothing). Both `RegionErrorHandler::check()` and the retry executor keep the cached region for non-routing errors (`ServerIsBusy`, `DiskFull`, `IsWitness`, `RecoveryInProgress`, …) and emit nothing for them. A successful `EpochNotMatch` `current_regions` refresh by the retry executor is a superseding `put()` and emits no `regionInvalidated()` — it is counted by `regionCacheHit('epoch_not_match_refresh')` instead (issue #858); `RegionErrorHandler::check()`'s earlier drop at TxnKV call sites keeps its own `region_error:epoch_not_match`, and the executor's empty/unusable-payload fallback keeps `retry_region_error:epoch_not_match` only where the stale entry is still cached (e.g. RawKV; at TxnKV sites `check()` already dropped it) (issue #246). Invalidating an ID that is not cached emits nothing. |
+
+#### Extended metrics and tracing
+
+`MetricsInterface` is frozen: backends that can record more implement
+`DetailedMetricsInterface` **in addition** to it, so adding those signals
+never breaks an existing implementation. The client probes with
+`instanceof DetailedMetricsInterface` and records:
+
+- `backoffCompleted()` — one retry backoff, with its type, attempt and the
+  duration actually slept;
+- `storeAttemptCompleted()` — one RPC attempt against a store, with the
+  store ID, success flag and error kind;
+- `lockResolved()` — one lock-resolution attempt (`resolved`, `live` or
+  `error`) and its duration;
+- `twoPhasePhaseCompleted()` — one 2PC phase (`prewrite` or `commit`) with
+  its duration and success flag. 1PC and async commit emit only `prewrite`.
+
+`PrometheusMetrics` and `InMemoryMetrics` implement both interfaces.
+
+Tracing is configured separately through `options['tracer']`, which accepts
+a `TraceEventInterface` callback:
+
+```php
+use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
+
+final class MyTracer implements TraceEventInterface
+{
+    public function traceEvent(string $category, string $event, array $fields = []): void
+    {
+        // Bridge to OpenTelemetry, OpenTracing or your own spans.
+    }
+}
+
+$client = RawKvClient::create(
+    ['tikv.example.com:2379'],
+    options: ['tracer' => new MyTracer()],
+);
+```
+
+The client emits `kv_request` events from the transport (`rpc_started`,
+`rpc_completed`), `txn_2pc` events from commit (prewrite/commit/1PC/async) and
+`txn_lock_resolve` events from lock resolution; the category constants are in
+`TraceCategory`. A tracer that throws is logged and swallowed, so tracing
+never breaks the data path. See
+[Advanced → Tracing](advanced.md#tracing) for an OpenTelemetry bridge.
+
+For calls sent through `GrpcClient::callAsync()` (batch fan-outs, scans, range operations, SST ingest, prewrite/commit fan-outs), `rpcCompleted()` fires when the future settles: on `wait()`, on a failure, on `cancel()`, or from `__destruct`. The duration covers the time from dispatch to settle, including the time before `wait()` is called (for example queueing in a windowed fan-out).
 
 Reasons are mutually exclusive per drop; the current source emits
-`'region_error'`, `'not_leader'`, `'retry_region_error'`,
-`'fatal_region_error'`, and `'lock_resolve'`
+`'region_error:<kind>'`, `'region_error'` (unclassified handler error),
+`'not_leader'`, `'retry_region_error:<kind>'`, `'retry_region_error'`
+(unclassified retryable error), `'fatal_region_error'`, and `'lock_resolve'`
 when those paths actually remove a region. A NotLeader response whose hinted
-peer is still valid only switches the cached leader and emits nothing.
+peer is still valid — a voter that is not a witness — only switches the
+cached leader and emits nothing; a hint naming an unknown peer, a learner or
+a witness is unusable and drops the region with `'not_leader'`, and a
+non-routing error keeps the cached region on both the handler and the retry
+executor paths.
 At executor-owned call sites, NotLeader drops are owned exclusively by the
 retry loop's leader handling: `RegionErrorHandler::check()` leaves the region
 cached so it can switch to a valid hint. Call sites without a surrounding
 retry executor pass `notLeaderOwnedByRetryExecutor: false` and self-invalidate
-with the same `'not_leader'` reason.
+with the same `'not_leader'` reason. `LockResolver` takes the flag from its
+caller and threads it through every region-error check it performs, including
+the async-commit finalization (`resolveAsyncCommitLocks()`, issue #568).
 
 `InMemoryMetrics` ships the same counters in-process, suitable for tests
 and benchmarks — see `getRpcStarted()`, `getRpcSucceeded()`, `getRetries()`,
-`getCacheHits()`, `getInvalidations()`, `getMeanLatencyMs()`, and `reset()`.
+`getCacheHits()`, `getInvalidations()`, `getMeanLatencyMs()`,
+`getBackoffCount()`, `getStoreSuccesses()`, `getStoreFailures()`,
+`getStoreErrorKinds()`, `getLockResolutions()`, `getTwoPhaseCount()`,
+`getTwoPhaseFailures()`, and `reset()`. `InMemoryTracer` records the trace
+events in order for the same purpose.
 
 Inspect live counters at any time:
 
@@ -1703,32 +2824,33 @@ $metrics = $client->getMetrics();     // returns whatever was injected
 
 The client maintains persistent gRPC channels:
 
-- Channels are reused across requests
-- Automatic connection management
-- No explicit connection pool configuration needed
+- Channel handles are cached and reused for the life of the client; ext-grpc's
+  persistent table can also reuse the underlying connection across PHP-FPM
+  requests served by the same worker
+- Connection management is automatic: a channel in a failed state is replaced
+  on the next request
+- The defaults need no configuration
 
 The pool caches 64 channels by default — the `maxChannels` cap of `GrpcClient`.
-The cap is **soft**: a channel that still carries calls is never closed,
+The cap is **soft**: eviction never closes a channel that still carries calls,
 because closing it would destroy those calls. When every cached channel is
 busy — a batch that fans out over more stores than the cap holds — the pool
-grows past the cap until the calls settle, and the overshoot is logged at
-warning level:
+grows past the cap while the calls are in flight, and the overshoot is logged
+at warning level:
 
 ```
 Channel cache at capacity but all channels are busy; exceeding soft cap
 ```
 
 That warning is the signal that the workload touches more stores than the cap
-allows. The pool does not shrink back on its own when the calls settle: the
-eviction removes one least-recently-used idle channel per new address, and a
-channel that stays unused is dropped after the idle TTL (10 minutes by
-default). `maxChannels` is a constructor argument of `GrpcClient`; a client
-built by `RawKvClient::create()` uses the default of 64, because the factory
-does not expose the knob yet.
+allows. The pool does not shrink back on its own when the calls settle: on a
+later cache miss the least-recently-used idle channels are evicted down to
+the cap, and a channel that stays unused is dropped after the idle TTL
+(10 minutes by default). `maxChannels` and `idleTtlMs` are `create()`
+options; the defaults are 64 and 600000 ms — see
+[Channel Pool](#channel-pool-maxchannels-idlettlms) and
+[Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model).
 
-The pool itself is configurable when the defaults do not fit: `maxChannels`
-caps the number of open channels and `idleTtlMs` sets how long an unused one
-is kept — see [Channel Pool](#channel-pool-maxchannels-idlettlms).
 ### Resource Limits
 
 Consider PHP's resource limits:
@@ -1739,20 +2861,26 @@ memory_limit = 256M
 max_execution_time = 300
 ```
 
-For long-running processes (workers, daemons):
+For long-running processes (workers, daemons), create the client once and
+reuse it for the life of the process. Closing and recreating it throws away
+the region cache and the channel handles. Reap idle channel handles from the
+worker tick instead:
 
 ```php
-// Periodic cleanup in long-running processes
+$client = RawKvClient::create($pdEndpoints, logger: $logger);
+
 while (true) {
     // Process work
-    
-    // Optional: Force reconnection periodically
+
+    // Drop channel handles that have been idle longer than idleTtlMs
     if ($iteration % 1000 === 0) {
-        $client->close();
-        $client = RawKvClient::create($pdEndpoints, logger: $logger);
+        $client->reapIdleChannels();
     }
 }
 ```
+
+See [Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model)
+for the cache defaults and the PHP-FPM guidance.
 
 ## Configuration Checklist
 

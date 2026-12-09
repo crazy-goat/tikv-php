@@ -5,18 +5,39 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Tests\Unit\Retry;
 
 use CrazyGoat\Proto\Errorpb\Error;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStoreAddressException;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\StoreUnavailableException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\ErrorClassifier;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class ErrorClassifierTest extends TestCase
 {
+    /**
+     * A null backoff means the built-in classifier's fatal verdict; any other
+     * value must be carried by a retry verdict (issue #534).
+     */
+    private function assertVerdict(?BackoffType $expected, RetryVerdict $verdict): void
+    {
+        if (!$expected instanceof BackoffType) {
+            $this->assertTrue($verdict->isFatal(), 'a null backoff means a fatal verdict');
+
+            return;
+        }
+
+        $this->assertTrue($verdict->isRetry(), 'a non-null backoff means a retry verdict');
+        $this->assertSame($expected, $verdict->backoffType());
+    }
+
     // ========================================================================
     // Typed path: classifyByKind() — the primary classification method
     // ========================================================================
@@ -81,7 +102,7 @@ class ErrorClassifierTest extends TestCase
         $error->$setter(new ($this->errorClassForKind($kind))());
 
         $exception = RegionException::fromRegionError($error);
-        $this->assertSame($expected, ErrorClassifier::classify($exception));
+        $this->assertVerdict($expected, ErrorClassifier::classify($exception));
     }
 
     /**
@@ -115,72 +136,203 @@ class ErrorClassifierTest extends TestCase
     }
 
     // ========================================================================
+    // ErrorKind <-> errorpb.Error oneof correspondence (issue #608)
+    // ========================================================================
+
+    /**
+     * Every ErrorKind case names a oneof field of errorpb.Error, so it must
+     * have a matching `has{PascalCase}()` detector. RegionException::
+     * detectErrorKind() builds that method name from the case value and calls
+     * it blindly, so a case without a oneof turns every
+     * RegionException::fromRegionError() into a raw `\Error` ("Call to
+     * undefined method") that escapes `catch (TiKvException)` — in a test run
+     * that surfaces as unrelated failures scattered across suites.
+     *
+     * @return array<string, array{ErrorKind}>
+     */
+    public static function provideErrorKindCases(): array
+    {
+        $cases = [];
+        foreach (ErrorKind::cases() as $kind) {
+            $cases[$kind->name] = [$kind];
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('provideErrorKindCases')]
+    public function testEveryErrorKindHasAnErrorpbOneofDetector(ErrorKind $kind): void
+    {
+        // Same derivation as RegionException::detectErrorKind().
+        $method = 'has' . str_replace('_', '', ucwords($kind->value, '_'));
+
+        $this->assertTrue(
+            method_exists(Error::class, $method),
+            sprintf(
+                'ErrorKind::%s (%s) has no matching %s::%s() oneof detector; '
+                . 'add the field to errorpb.Error or drop the case',
+                $kind->name,
+                $kind->value,
+                Error::class,
+                $method,
+            ),
+        );
+    }
+
+    /**
+     * The other direction of the same contract (issue #444, DIV-08): every
+     * errorpb.Error oneof must map to an ErrorKind, so a proto update that
+     * adds a variant fails here instead of silently falling into the
+     * bounded-retry default for unrecognised region errors.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function provideErrorpbOneofDetectors(): array
+    {
+        $cases = [];
+        foreach (get_class_methods(Error::class) as $method) {
+            if (str_starts_with($method, 'has')) {
+                $cases[$method] = [$method];
+            }
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('provideErrorpbOneofDetectors')]
+    public function testEveryErrorpbOneofMapsToAnErrorKind(string $method): void
+    {
+        // hasNotLeader -> NotLeader -> not_leader
+        $field = substr($method, 3);
+        $value = strtolower((string) preg_replace('/(?<!^)[A-Z]/', '_$0', $field));
+
+        $this->assertNotNull(
+            ErrorKind::tryFrom($value),
+            sprintf(
+                '%s::%s() has no matching ErrorKind case (%s); add one and '
+                . 'decide its BackoffType in ErrorClassifier::classifyByKind()',
+                Error::class,
+                $method,
+                $value,
+            ),
+        );
+    }
+
+    /**
+     * The classification table is an array literal, so a new ErrorKind case
+     * would leave it green and untested. PHPStan's match.unhandled already
+     * rejects a missing errorClassForKind() arm, but it never sees this
+     * provider; the guard makes the classifyByKind() decision mandatory at
+     * runtime too (issue #608).
+     */
+    public function testErrorKindMappingCoversEveryCase(): void
+    {
+        $covered = array_map(
+            static fn (array $row): string => $row[0]->name,
+            self::provideErrorKindMapping(),
+        );
+        sort($covered);
+
+        $cases = array_map(
+            static fn (ErrorKind $kind): string => $kind->name,
+            ErrorKind::cases(),
+        );
+        sort($cases);
+
+        $this->assertSame(
+            $cases,
+            $covered,
+            'every ErrorKind case needs a classifyByKind() expectation (issue #608)',
+        );
+    }
+
+    // ========================================================================
     // Fallback: message-text matching for exceptions without typed kind
     // ========================================================================
 
     public function testRaftEntryTooLargeIsFatalViaMessage(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('RaftEntryTooLarge')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('RaftEntryTooLarge')));
     }
 
     public function testKeyNotInRegionIsFatalViaMessage(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('KeyNotInRegion')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('KeyNotInRegion')));
     }
 
     public function testFlashbackInProgressIsFatalViaMessage(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('FlashbackInProgress')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('FlashbackInProgress')));
     }
 
     public function testFlashbackNotPreparedIsFatalViaMessage(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('FlashbackNotPrepared')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('FlashbackNotPrepared')));
     }
 
     public function testEpochNotMatchReturnsEpochNotMatchViaMessage(): void
     {
-        $this->assertSame(BackoffType::EpochNotMatch, ErrorClassifier::classify(new TiKvException('EpochNotMatch')));
+        $this->assertVerdict(BackoffType::EpochNotMatch, ErrorClassifier::classify(new TiKvException('EpochNotMatch')));
     }
 
     public function testEpochNotMatchLowercaseReturnsEpochNotMatchViaMessage(): void
     {
-        $this->assertSame(BackoffType::EpochNotMatch, ErrorClassifier::classify(new TiKvException('epoch not match')));
+        $this->assertVerdict(
+            BackoffType::EpochNotMatch,
+            ErrorClassifier::classify(new TiKvException('epoch not match')),
+        );
     }
 
     public function testDataIsNotReadyStaysNoneViaMessage(): void
     {
-        $this->assertSame(BackoffType::None, ErrorClassifier::classify(new TiKvException('DataIsNotReady')));
+        $this->assertVerdict(BackoffType::None, ErrorClassifier::classify(new TiKvException('DataIsNotReady')));
     }
 
     public function testServerIsBusyReturnsServerBusyViaMessage(): void
     {
-        $this->assertSame(BackoffType::ServerBusy, ErrorClassifier::classify(new TiKvException('ServerIsBusy')));
+        $this->assertVerdict(BackoffType::ServerBusy, ErrorClassifier::classify(new TiKvException('ServerIsBusy')));
+    }
+
+    /**
+     * The library's ServerBusy-budget message says "ServerBusy", but a
+     * give-up message that names the underlying "ServerIsBusy" error would
+     * match the fallback and classify as retryable. The typed exception must
+     * win: an outer executor must never retry a give-up (issue #256).
+     */
+    public function testRetryBudgetExhaustedIsFatalDespiteServerBusyMessage(): void
+    {
+        $this->assertVerdict(null, ErrorClassifier::classify(
+            new RetryBudgetExhaustedException(
+                'ServerIsBusy budget (60000 ms) exhausted for key #abc123 (3 bytes)',
+                0,
+                60000,
+            ),
+        ));
     }
 
     public function testStaleCommandReturnsStaleCmdViaMessage(): void
     {
-        $this->assertSame(BackoffType::StaleCmd, ErrorClassifier::classify(new TiKvException('StaleCommand')));
+        $this->assertVerdict(BackoffType::StaleCmd, ErrorClassifier::classify(new TiKvException('StaleCommand')));
     }
 
     public function testRegionNotFoundReturnsRegionMissViaMessage(): void
     {
-        $this->assertSame(BackoffType::RegionMiss, ErrorClassifier::classify(new TiKvException('RegionNotFound')));
+        $this->assertVerdict(BackoffType::RegionMiss, ErrorClassifier::classify(new TiKvException('RegionNotFound')));
     }
 
     public function testNotLeaderReturnsNotLeaderViaMessage(): void
     {
-        $this->assertSame(BackoffType::NotLeader, ErrorClassifier::classify(new TiKvException('NotLeader')));
+        $this->assertVerdict(BackoffType::NotLeader, ErrorClassifier::classify(new TiKvException('NotLeader')));
     }
 
     public function testDiskFullReturnsDiskFullViaMessage(): void
     {
-        $this->assertSame(BackoffType::DiskFull, ErrorClassifier::classify(new TiKvException('DiskFull')));
+        $this->assertVerdict(BackoffType::DiskFull, ErrorClassifier::classify(new TiKvException('DiskFull')));
     }
 
     public function testRegionNotInitializedReturnsRegionNotInitializedViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::RegionNotInitialized,
             ErrorClassifier::classify(new TiKvException('RegionNotInitialized')),
         );
@@ -188,7 +340,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testReadIndexNotReadyReturnsReadIndexNotReadyViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::ReadIndexNotReady,
             ErrorClassifier::classify(new TiKvException('ReadIndexNotReady')),
         );
@@ -196,7 +348,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testProposalInMergingModeReturnsProposalInMergingModeViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::ProposalInMergingMode,
             ErrorClassifier::classify(new TiKvException('ProposalInMergingMode')),
         );
@@ -204,7 +356,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testRecoveryInProgressReturnsRecoveryInProgressViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::RecoveryInProgress,
             ErrorClassifier::classify(new TiKvException('RecoveryInProgress')),
         );
@@ -212,7 +364,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testIsWitnessReturnsIsWitnessViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::IsWitness,
             ErrorClassifier::classify(new TiKvException('IsWitness')),
         );
@@ -220,7 +372,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testMaxTimestampNotSyncedReturnsMaxTimestampNotSyncedViaMessage(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::MaxTimestampNotSynced,
             ErrorClassifier::classify(new TiKvException('MaxTimestampNotSynced')),
         );
@@ -232,7 +384,7 @@ class ErrorClassifierTest extends TestCase
 
     public function testGrpcExceptionReturnsTiKvRpc(): void
     {
-        $this->assertSame(
+        $this->assertVerdict(
             BackoffType::TiKvRpc,
             ErrorClassifier::classify(new GrpcException('connection reset', 14)),
         );
@@ -273,10 +425,7 @@ class ErrorClassifierTest extends TestCase
     #[DataProvider('provideGrpcStatusCodes')]
     public function testGrpcExceptionClassifiedByStatusCode(int $code, ?BackoffType $expected): void
     {
-        $this->assertSame(
-            $expected,
-            ErrorClassifier::classify(new GrpcException('status details', $code)),
-        );
+        $this->assertVerdict($expected, ErrorClassifier::classify(new GrpcException('status details', $code)),);
     }
 
     #[DataProvider('provideGrpcStatusCodes')]
@@ -289,18 +438,101 @@ class ErrorClassifierTest extends TestCase
     {
         // gRPC details text must not be able to smuggle a message-based
         // classification: status-code classification runs first.
-        $this->assertSame(
-            null,
-            ErrorClassifier::classify(new GrpcException('NotLeader for UNAVAILABLE', 16)),
+        $this->assertVerdict(null, ErrorClassifier::classify(new GrpcException('NotLeader for UNAVAILABLE', 16)),);
+    }
+
+    public function testRegionExceptionWithoutKindGetsBoundedRegionMissRetry(): void
+    {
+        // Issue #444: an error variant the enum does not know yet is retried
+        // on a bounded RegionMiss curve instead of failing immediately. The
+        // retry path invalidates the cached region for a kind-less
+        // RegionException, so the next attempt re-resolves it.
+        $this->assertVerdict(
+            BackoffType::RegionMiss,
+            ErrorClassifier::classify(new RegionException('test', 'region error', fromErrorpb: true)),
         );
     }
 
-    public function testRegionExceptionWithoutKindReturnsRegionMiss(): void
+    /**
+     * The bounded retry is only reachable through the real factory, so pin
+     * the flag there (issue #444). An Error with a message but no oneof is
+     * the "variant this client does not know yet" case; if fromRegionError()
+     * ever stops setting fromErrorpb, this test fails instead of every
+     * synthetic-input test staying green.
+     */
+    public function testFromRegionErrorSetsFlagAndGetsBoundedRetry(): void
     {
-        $this->assertSame(
-            BackoffType::RegionMiss,
-            ErrorClassifier::classify(new RegionException('test', 'region error')),
+        $error = new Error();
+        $error->setMessage('a region error variant this client does not know');
+
+        $exception = RegionException::fromRegionError($error);
+
+        $this->assertTrue($exception->fromErrorpb);
+        $this->assertNull($exception->errorKind);
+        $this->assertVerdict(BackoffType::RegionMiss, ErrorClassifier::classify($exception));
+    }
+
+    public function testSyntheticRegionExceptionWithoutKindStaysFatal(): void
+    {
+        // A response-level error string or a top-level KeyError is wrapped in
+        // a RegionException but is not a region error, so it must not inherit
+        // the bounded retry (issue #251, REG-20).
+        $this->assertVerdict(
+            null,
+            ErrorClassifier::classify(new RegionException('BatchRequest', 'ttl is not enabled')),
         );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function provideRegionErrorMessageKeywords(): array
+    {
+        return [
+            'NotLeader' => ['NotLeader'],
+            'EpochNotMatch' => ['EpochNotMatch'],
+            'ServerIsBusy' => ['ServerIsBusy'],
+            'RaftEntryTooLarge' => ['RaftEntryTooLarge'],
+            'KeyNotInRegion' => ['KeyNotInRegion'],
+            'DataIsNotReady' => ['DataIsNotReady'],
+        ];
+    }
+
+    /**
+     * Issue #444 (DIV-08): message-string matching must not apply to a
+     * RegionException. Whatever the text says, a kind-less region error is
+     * the same bounded RegionMiss retry — a TiKV wording change or a key that
+     * happens to contain a keyword cannot reclassify it.
+     */
+    #[DataProvider('provideRegionErrorMessageKeywords')]
+    public function testRegionExceptionWithoutKindIgnoresMessageKeywords(string $keyword): void
+    {
+        $this->assertVerdict(
+            BackoffType::RegionMiss,
+            ErrorClassifier::classify(
+                new RegionException('test', 'some ' . $keyword . ' error', fromErrorpb: true),
+            ),
+        );
+    }
+
+    public function testKeyErrorExceptionIsFatal(): void
+    {
+        $this->assertVerdict(
+            null,
+            ErrorClassifier::classify(new KeyErrorException('per-pair error for key k: retryable: too old')),
+        );
+    }
+
+    public function testCasIndeterminateExceptionIsFatalRegardlessOfMessage(): void
+    {
+        // The message embeds a redacted key, and KeyRedactor::setRedactor() is
+        // a public extension point: a custom redactor can put any text there.
+        // "Never retried" must be carried by the type, not the message.
+        $this->assertVerdict(null, ErrorClassifier::classify(new CasIndeterminateException(
+            'RawCompareAndSwap failed for key EpochNotMatch NotLeader ServerIsBusy;'
+                . ' the swap outcome is indeterminate',
+            new GrpcException('Deadline Exceeded', 4),
+        )),);
     }
 
     // ========================================================================
@@ -309,12 +541,12 @@ class ErrorClassifierTest extends TestCase
 
     public function testUnknownErrorMessageReturnsNull(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('SomeUnknownError')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('SomeUnknownError')));
     }
 
     public function testEmptyMessageReturnsNull(): void
     {
-        $this->assertNull(ErrorClassifier::classify(new TiKvException('')));
+        $this->assertVerdict(null, ErrorClassifier::classify(new TiKvException('')));
     }
 
     // ========================================================================
@@ -323,9 +555,17 @@ class ErrorClassifierTest extends TestCase
 
     public function testInvalidStoreAddressExceptionIsAlwaysFatal(): void
     {
-        $this->assertNull(ErrorClassifier::classify(
+        $this->assertVerdict(null, ErrorClassifier::classify(
             new InvalidStoreAddressException('PD returned store address "127.0.0.1:20160" outside the allowed set'),
         ));
+    }
+
+    public function testStoreUnavailableExceptionIsRetriedAsTransportError(): void
+    {
+        $this->assertVerdict(
+            BackoffType::TiKvRpc,
+            ErrorClassifier::classify(new StoreUnavailableException(7)),
+        );
     }
 
     /**
@@ -364,6 +604,6 @@ class ErrorClassifierTest extends TestCase
             $keyword,
         ));
 
-        $this->assertNull(ErrorClassifier::classify($exception));
+        $this->assertVerdict(null, ErrorClassifier::classify($exception));
     }
 }

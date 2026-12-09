@@ -11,16 +11,17 @@ use CrazyGoat\Proto\Kvrpcpb\GetRequest;
 use CrazyGoat\Proto\Kvrpcpb\GetResponse;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteRequest;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteResponse;
-use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
-use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\TxnKv\Transaction;
+use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionStatus;
 use CrazyGoat\TiKV\Client\TxnKv\TxnKvClient;
+use CrazyGoat\TiKV\Tests\Unit\Support\RegionFixtures;
 use PHPUnit\Framework\TestCase;
 
 class TxnKvClientTest extends TestCase
@@ -56,6 +57,22 @@ class TxnKvClientTest extends TestCase
         $this->assertSame($metrics, $client->getMetrics());
     }
 
+    public function testPdClientReturnsTheInstanceUsedForTimestamps(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->expects($this->once())
+            ->method('getTimestamp')
+            ->willReturn(1000);
+        $client = new TxnKvClient($pdClient, $this->createMock(GrpcClientInterface::class));
+
+        $this->assertSame($pdClient, $client->pdClient());
+
+        // The accessor hands out the very client begin() uses, so a caller
+        // reusing it for extra PD calls does not open a second connection.
+        $txn = $client->begin();
+        $txn->rollback();
+    }
+
     public function testCreatePassesMetricsOptionToClient(): void
     {
         $metrics = new InMemoryMetrics();
@@ -78,6 +95,66 @@ class TxnKvClientTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage("options['eagerPessimisticLocks'] must be a bool");
         $client->begin(['eagerPessimisticLocks' => 'yes']); // @phpstan-ignore argument.type
+    }
+
+    public function testTransactionsShareOneResolvedStatusCache(): void
+    {
+        $region = RegionFixtures::region();
+        $store = RegionFixtures::store();
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(5000);
+        $pdClient->method('getLowResolutionTimestamp')->willReturn(5000);
+        $pdClient->method('getStore')->willReturn($store);
+        $pdClient->method('getRegion')->willReturn($region);
+        $pdClient->method('scanRegions')->willReturn([$region]);
+
+        $lock = new \CrazyGoat\Proto\Kvrpcpb\LockInfo();
+        $lock->setKey('k1');
+        $lock->setPrimaryLock('k1');
+        $lock->setLockVersion(2000);
+        $keyError = new \CrazyGoat\Proto\Kvrpcpb\KeyError();
+        $keyError->setLocked($lock);
+        $lockedResponse = new GetResponse();
+        $lockedResponse->setError($keyError);
+        $valueResponse = new GetResponse();
+        $valueResponse->setValue('v');
+        $status = new \CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse();
+        $status->setCommitVersion(3000);
+
+        $statusChecks = 0;
+        $locksServed = 0;
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $this->shimCallAsync($grpc);
+        $grpc->method('call')->willReturnCallback(
+            function (
+                string $a,
+                string $s,
+                string $method
+            ) use (
+                &$statusChecks,
+                &$locksServed,
+                $lockedResponse,
+                $valueResponse,
+                $status,
+            ): object {
+                return match ($method) {
+                    'KvGet' => $locksServed++ % 2 === 0 ? $lockedResponse : $valueResponse,
+                    'KvCheckTxnStatus' => $this->countAndReturn($statusChecks, $status),
+                    'KvResolveLock' => new \CrazyGoat\Proto\Kvrpcpb\ResolveLockResponse(),
+                    default => throw new \RuntimeException('Unexpected ' . $method),
+                };
+            },
+        );
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        foreach ([1, 2] as $_) {
+            $txn = $client->begin(['pessimistic' => false]);
+            $this->assertSame('v', $txn->get('k1'));
+            $txn->rollback();
+        }
+
+        $this->assertSame(2, intdiv($locksServed, 2), 'both transactions met the lock');
+        $this->assertSame(1, $statusChecks, 'the second transaction reuses the cached outcome');
     }
 
     public function testBeginDefaultsToPessimistic(): void
@@ -211,7 +288,7 @@ class TxnKvClientTest extends TestCase
         $this->assertSame(7000, $txn->getStartTs());
     }
 
-    public function testBeginOptimisticKeepsTheOtherBeginOptions(): void
+    public function testBeginOptimisticKeepsThePriorityOption(): void
     {
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(8000);
@@ -219,13 +296,13 @@ class TxnKvClientTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
 
         $client = new TxnKvClient($pdClient, $grpc);
-        $txn = $client->beginOptimistic(['priority' => 5]);
+        $txn = $client->beginOptimistic(['priority' => CommandPri::High]);
 
         $this->assertFalse($txn->isPessimistic());
-        $this->assertSame(5, $txn->getPriority());
+        $this->assertSame(CommandPri::High, $txn->getPriority());
     }
 
-    public function testBeginPessimisticKeepsTheOtherBeginOptions(): void
+    public function testBeginPessimisticKeepsThePriorityOption(): void
     {
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(9000);
@@ -233,10 +310,10 @@ class TxnKvClientTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
 
         $client = new TxnKvClient($pdClient, $grpc);
-        $txn = $client->beginPessimistic(['priority' => 2]);
+        $txn = $client->beginPessimistic(['priority' => CommandPri::Low]);
 
         $this->assertTrue($txn->isPessimistic());
-        $this->assertSame(2, $txn->getPriority());
+        $this->assertSame(CommandPri::Low, $txn->getPriority());
     }
 
     public function testBeginOptimisticAcceptsARedundantPessimisticOption(): void
@@ -380,13 +457,52 @@ class TxnKvClientTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(1000);
         $pdClient->method('getClusterId')->willReturn(null);
-        $pdClient->expects($this->once())->method('close');
+        $pdCloses = 0;
+        $pdClient->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+            });
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('close');
+        $grpcCloses = 0;
+        $grpc->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+            });
 
         $client = new TxnKvClient($pdClient, $grpc);
         $client->close();
+
+        $this->assertSame(1, $grpcCloses);
+        $this->assertSame(1, $pdCloses);
+    }
+
+    public function testReapIdleChannelsForwardsToTheTransport(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(1000);
+        $pdClient->method('getClusterId')->willReturn(null);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->once())->method('reapIdleChannels');
+
+        (new TxnKvClient($pdClient, $grpc))->reapIdleChannels();
+    }
+
+    public function testReapIdleChannelsIsANoOpAfterClose(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(1000);
+        $pdClient->method('getClusterId')->willReturn(null);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->never())->method('reapIdleChannels');
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        $client->close();
+        $client->reapIdleChannels();
     }
 
     public function testCloseIdempotent(): void
@@ -394,14 +510,27 @@ class TxnKvClientTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(1000);
         $pdClient->method('getClusterId')->willReturn(null);
-        $pdClient->expects($this->once())->method('close');
+        $pdCloses = 0;
+        $pdClient->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+            });
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('close');
+        $grpcCloses = 0;
+        $grpc->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+            });
 
         $client = new TxnKvClient($pdClient, $grpc);
         $client->close();
         $client->close(); // second close must not throw or call close again
+
+        $this->assertSame(1, $grpcCloses, 'the gRPC transport must be closed exactly once');
+        $this->assertSame(1, $pdCloses, 'the PD client must be closed exactly once');
     }
 
     public function testCloseContinuesWhenGrpcCloseThrows(): void
@@ -409,15 +538,27 @@ class TxnKvClientTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(1000);
         $pdClient->method('getClusterId')->willReturn(null);
-        $pdClient->expects($this->once())->method('close');
+        $pdCloses = 0;
+        $pdClient->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+            });
 
         $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpcCloses = 0;
         $grpc->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('grpc boom'));
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+                throw new \RuntimeException('grpc boom');
+            });
 
         $client = new TxnKvClient($pdClient, $grpc);
         $client->close();
+
+        $this->assertSame(1, $grpcCloses);
+        $this->assertSame(1, $pdCloses, 'a throwing gRPC close must not skip the PD close');
     }
 
     public function testCloseContinuesWhenPdCloseThrows(): void
@@ -425,15 +566,27 @@ class TxnKvClientTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(1000);
         $pdClient->method('getClusterId')->willReturn(null);
+        $pdCloses = 0;
         $pdClient->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('pd boom'));
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+                throw new \RuntimeException('pd boom');
+            });
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('close');
+        $grpcCloses = 0;
+        $grpc->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+            });
 
         $client = new TxnKvClient($pdClient, $grpc);
         $client->close();
+
+        $this->assertSame(1, $grpcCloses, 'a throwing PD close must not undo the gRPC close');
+        $this->assertSame(1, $pdCloses);
     }
 
     public function testCloseSwallowsBothSubCloseExceptions(): void
@@ -441,21 +594,32 @@ class TxnKvClientTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(1000);
         $pdClient->method('getClusterId')->willReturn(null);
+        $pdCloses = 0;
         $pdClient->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('pd boom'));
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+                throw new \RuntimeException('pd boom');
+            });
 
         $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpcCloses = 0;
         $grpc->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('grpc boom'));
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+                throw new \RuntimeException('grpc boom');
+            });
 
         $client = new TxnKvClient($pdClient, $grpc);
         $client->close();
+
+        $this->assertSame(1, $grpcCloses);
+        $this->assertSame(1, $pdCloses);
     }
 
     // ========================================================================
-    // begin() — priority propagation
+    // begin() — priority option (stored on the transaction, sent on the wire)
     // ========================================================================
 
     public function testBeginWithPriorityReachesTheRpcContext(): void
@@ -465,11 +629,23 @@ class TxnKvClientTest extends TestCase
         // testBeginWithPriorityPropagatesToTransaction) asserted
         // $txn->getPriority() alone — a constructor round-trip that stayed
         // green while the value never left the client (issue #336).
+        //
+        // The exhaustive per-RPC priority matrix deliberately lives in
+        // TransactionTest (testPriorityIsCarriedOnGetPrewriteAndCommitContexts(),
+        // ::testPriorityIsCarriedOnBatchGetAndScanContexts(),
+        // ::testPriorityIsCarriedOnPessimisticLockContext() and
+        // ::testPriorityIsCarriedOnRollbackContexts()), which build the
+        // transaction directly. The overlap here on KvGet / KvPrewrite /
+        // KvCommit is intentional: this is the only test that drives
+        // TxnKvClient::begin(), so it proves the option survives the client
+        // entry point into the RPC contexts — a break in begin() fails here
+        // and nowhere else (issue #686). The stored value itself is pinned by
+        // testBeginWithPriorityStoresHighOnTransaction() (issue #778).
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(4000);
         $pdClient->method('getClusterId')->willReturn(null);
-        $pdClient->method('getRegion')->willReturn($this->testRegion());
-        $pdClient->method('getStore')->willReturn($this->testStore());
+        $pdClient->method('getRegion')->willReturn(RegionFixtures::region());
+        $pdClient->method('getStore')->willReturn(RegionFixtures::store());
 
         $capturedRequests = [];
         $grpc = $this->createMock(GrpcClientInterface::class);
@@ -495,8 +671,6 @@ class TxnKvClientTest extends TestCase
         $txn->set('k1', 'v1');
         $txn->commit();
 
-        $this->assertSame(CommandPri::High, $txn->getPriority());
-
         $capturedMethods = array_keys($capturedRequests);
         sort($capturedMethods);
         $this->assertSame(['KvCommit', 'KvGet', 'KvPrewrite'], $capturedMethods);
@@ -520,31 +694,64 @@ class TxnKvClientTest extends TestCase
         $this->assertSame(CommandPri::High, $commitContext->getPriority(), 'priority missing on KvCommit');
     }
 
-    private function testRegion(): RegionInfo
+    public function testBeginResourceGroupOverridesTheClientDefault(): void
     {
-        return new RegionInfo(
-            regionId: 1,
-            leaderPeerId: 1,
-            leaderStoreId: 1,
-            epochConfVer: 1,
-            epochVersion: 1,
-            startKey: '',
-            endKey: '',
-            peers: [],
+        // begin() overrides one resource-control field without dropping the
+        // client-wide default for the other (issue #427).
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(4000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $pdClient->method('getRegion')->willReturn(RegionFixtures::region());
+        $pdClient->method('getStore')->willReturn(RegionFixtures::store());
+
+        $capturedRequest = null;
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $this->shimCallAsync($grpc);
+        $grpc->method('call')->willReturnCallback(
+            function (string $addr, string $service, string $method, mixed $request) use (&$capturedRequest): object {
+                if ($method === 'KvGet') {
+                    $capturedRequest = $request;
+                }
+
+                return new GetResponse();
+            },
         );
+
+        $client = new TxnKvClient(
+            $pdClient,
+            $grpc,
+            resourceControl: new ResourceControl('client-group', 'client-tag'),
+        );
+        $txn = $client->begin(['pessimistic' => false, 'resourceGroup' => 'txn-group']);
+        $txn->get('k1');
+
+        $this->assertInstanceOf(GetRequest::class, $capturedRequest);
+        $context = $capturedRequest->getContext();
+        $this->assertNotNull($context);
+        $controlContext = $context->getResourceControlContext();
+        $this->assertNotNull($controlContext);
+        $this->assertSame('txn-group', $controlContext->getResourceGroupName());
+        $this->assertSame('client-tag', $context->getResourceGroupTag());
     }
 
-    private function testStore(): Store
+    public function testBeginRejectsAnInvalidResourceGroup(): void
     {
-        $store = new Store();
-        $store->setId(1);
-        $store->setAddress('127.0.0.1:20160');
+        $client = new TxnKvClient(
+            $this->createMock(PdClientInterface::class),
+            $this->createMock(GrpcClientInterface::class),
+        );
 
-        return $store;
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("begin() options['resourceGroup'] must be a string");
+        $client->begin(['resourceGroup' => 42]); // @phpstan-ignore argument.type
     }
 
-    public function testBeginWithoutPriorityDefaultsToZero(): void
+    public function testBeginWithoutPriorityStoresNormalOnTransaction(): void
     {
+        // A constructor round-trip, not a wire-level guarantee: begin() must
+        // store CommandPri::Normal on the Transaction when no priority option
+        // is given. The Context of a default-priority request is pinned by
+        // TransactionTest::testDefaultPriorityIsNormalOnEveryRequestContext().
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getTimestamp')->willReturn(5000);
         $pdClient->method('getClusterId')->willReturn(null);
@@ -553,7 +760,25 @@ class TxnKvClientTest extends TestCase
         $client = new TxnKvClient($pdClient, $grpc);
         $txn = $client->begin();
 
-        $this->assertSame(0, $txn->getPriority());
+        $this->assertSame(CommandPri::Normal, $txn->getPriority());
+    }
+
+    public function testBeginWithPriorityStoresHighOnTransaction(): void
+    {
+        // The stored-value counterpart of
+        // testBeginWithoutPriorityStoresNormalOnTransaction(): begin() must
+        // keep a valid CommandPri on the Transaction. The wire-level guarantee
+        // lives in testBeginWithPriorityReachesTheRpcContext(); this test only
+        // pins the constructor round-trip.
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(5500);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        $txn = $client->begin(['priority' => CommandPri::High]);
+
+        $this->assertSame(CommandPri::High, $txn->getPriority());
     }
 
     // ========================================================================
@@ -572,6 +797,64 @@ class TxnKvClientTest extends TestCase
         $property = new \ReflectionProperty(Transaction::class, 'lockWaitTimeMs');
 
         $this->assertSame(250, $property->getValue($txn));
+    }
+
+    // ========================================================================
+    // begin() — configurable lock TTLs (issue #429, GAP-15)
+    // ========================================================================
+
+    public function testBeginForwardsTheConfiguredLockTtls(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        $txn = $client->begin(['optimisticLockTtlMs' => 5000, 'pessimisticLockTtlMs' => 20000]);
+
+        $this->assertSame(5000, (new \ReflectionProperty(Transaction::class, 'optimisticLockTtlMs'))->getValue($txn));
+        $this->assertSame(20000, (new \ReflectionProperty(Transaction::class, 'pessimisticLockTtlMs'))->getValue($txn));
+    }
+
+    public function testBeginUsesTheDefaultLockTtls(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        $txn = $client->beginOptimistic();
+
+        $this->assertSame(3000, (new \ReflectionProperty(Transaction::class, 'optimisticLockTtlMs'))->getValue($txn));
+        $this->assertSame(30000, (new \ReflectionProperty(Transaction::class, 'pessimisticLockTtlMs'))->getValue($txn));
+    }
+
+    /**
+     * @return iterable<string, array{string, mixed, string}>
+     */
+    public static function invalidLockTtlProvider(): iterable
+    {
+        foreach (['optimisticLockTtlMs', 'pessimisticLockTtlMs'] as $key) {
+            yield $key . ' zero' => [$key, 0, "options['$key'] must be between 1 and 120000"];
+            yield $key . ' negative' => [$key, -1, "options['$key'] must be between 1 and 120000"];
+            yield $key . ' above cap' => [$key, 120001, "options['$key'] must be between 1 and 120000"];
+            yield $key . ' string' => [$key, '5000', "options['$key'] must be an int (milliseconds), string given"];
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidLockTtlProvider')]
+    public function testBeginRejectsAnInvalidLockTtl(string $key, mixed $value, string $message): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $client = new TxnKvClient($pdClient, $grpc);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+        $client->begin([$key => $value]); // @phpstan-ignore argument.type
     }
 
     public function testBeginWithoutLockWaitTimeUsesTheDefault(): void
@@ -610,5 +893,86 @@ class TxnKvClientTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage("options['lockWaitTimeMs'] must be >= 0");
         $client->begin(['lockWaitTimeMs' => -1]);
+    }
+
+    public function testClientWideLockWaitTimeIsInheritedByBegin(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc, lockWaitTimeMs: 250);
+        $txn = $client->begin();
+        $property = new \ReflectionProperty(Transaction::class, 'lockWaitTimeMs');
+
+        $this->assertSame(250, $property->getValue($txn));
+    }
+
+    public function testBeginLockWaitTimeOverridesTheClientWideDefault(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc, lockWaitTimeMs: 250);
+        $txn = $client->begin(['lockWaitTimeMs' => 750]);
+        $property = new \ReflectionProperty(Transaction::class, 'lockWaitTimeMs');
+
+        $this->assertSame(750, $property->getValue($txn));
+    }
+
+    public function testConstructorRejectsANegativeClientWideLockWaitTime(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('lockWaitTimeMs must be >= 0');
+
+        new TxnKvClient(
+            $this->createMock(PdClientInterface::class),
+            $this->createMock(GrpcClientInterface::class),
+            lockWaitTimeMs: -1,
+        );
+    }
+
+    public function testCreateForwardsTheClientWideLockWaitTime(): void
+    {
+        $client = TxnKvClient::create(['pd:2379'], options: ['lockWaitTimeMs' => 250]);
+        $property = new \ReflectionProperty(TxnKvClient::class, 'lockWaitTimeMs');
+
+        $this->assertSame(250, $property->getValue($client));
+        $client->close();
+    }
+
+    private function countAndReturn(int &$counter, object $response): object
+    {
+        $counter++;
+
+        return $response;
+    }
+
+    public function testBeginTracksTheClockReadingTakenBeforeTheStartTimestamp(): void
+    {
+        $nowMs = 1_000_000;
+        $pdClient = $this->createMock(PdClientInterface::class);
+        // The start timestamp fetch takes 250 ms, as a slow PD round trip would.
+        $pdClient->method('getTimestamp')->willReturnCallback(static function () use (&$nowMs): int {
+            $nowMs += 250;
+
+            return 2000;
+        });
+        $client = new TxnKvClient(
+            $pdClient,
+            $this->createMock(GrpcClientInterface::class),
+            clock: static function () use (&$nowMs): int {
+                return $nowMs;
+            },
+        );
+
+        $transaction = $client->begin();
+
+        $stateProperty = new \ReflectionProperty(Transaction::class, 'state');
+        $state = $stateProperty->getValue($transaction);
+        $this->assertInstanceOf(TransactionState::class, $state);
+        $this->assertSame(1_000_000, $state->getStartedAtMs());
+        $this->assertSame(1_000_250, $nowMs);
     }
 }

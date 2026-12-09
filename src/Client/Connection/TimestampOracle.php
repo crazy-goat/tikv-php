@@ -98,6 +98,9 @@ final class TimestampOracle
     /** PID that fetched the pool; a fork invalidates the pool. */
     private ?int $poolPid = null;
 
+    /** Shared cluster-ID learning/verification rules (issue #250, REG-19). */
+    private readonly ClusterIdGuard $clusterIdGuard;
+
     /**
      * @param \Closure(): ?int $getClusterId
      * @param \Closure(int): void $setClusterId
@@ -132,6 +135,11 @@ final class TimestampOracle
      *        #260). Added last so the #292 positional signature stays
      *        stable; {@see TimeoutConfig} supplies the value, whose default
      *        is {@see self::DEFAULT_TSO_TIMEOUT_MS}
+     * @param int|null $expectedClusterId cluster ID every TSO response must
+     *        report (issue #308, SEC-05). null = learn and adopt the ID PD
+     *        reports (the historical behaviour). A non-null value must be a
+     *        positive int; a response header or a cluster-id mismatch error
+     *        naming another ID throws before a timestamp is served.
      */
     public function __construct(
         private readonly GrpcClientInterface $grpc,
@@ -146,11 +154,22 @@ final class TimestampOracle
         ?\Closure $pid = null,
         private readonly ?\Closure $onTransportFailure = null,
         private readonly int $tsoTimeoutMs = self::DEFAULT_TSO_TIMEOUT_MS,
+        private readonly ?int $expectedClusterId = null,
     ) {
         $this->pdAddress = $pdAddress instanceof \Closure
             ? $pdAddress
             : static fn (): string => $pdAddress;
         $this->clock = $clock ?? static fn (): int => (int) (microtime(true) * 1000);
+
+        if ($tsoTimeoutMs <= 0) {
+            // A non-positive TSO deadline is a configuration error
+            // (issue #276, GRPC-17); rejecting it here reports it where the
+            // mistake was made instead of deep inside the transport.
+            throw new InvalidArgumentException(sprintf(
+                'tsoTimeoutMs must be greater than 0, got %d',
+                $tsoTimeoutMs,
+            ));
+        }
 
         $resolvedPoolSize = $poolSize ?? self::DEFAULT_TIMESTAMP_POOL_SIZE;
         if ($resolvedPoolSize < 1) {
@@ -171,6 +190,13 @@ final class TimestampOracle
         $this->poolMaxAgeMs = $resolvedPoolMaxAgeMs;
 
         $this->pid = $pid ?? static fn (): int => (int) getmypid();
+
+        $this->clusterIdGuard = new ClusterIdGuard(
+            $this->getClusterId,
+            $this->setClusterId,
+            $this->expectedClusterId,
+            $this->logger,
+        );
     }
 
     /**
@@ -195,9 +221,12 @@ final class TimestampOracle
      *                            means the configured TimeoutConfig::$tsoTimeoutMs (#260)
      *
      * @throws TiKvException when the TSO RPC fails or returns an invalid response
+     * @throws InvalidArgumentException when $timeoutMs is not positive
      */
     public function getTimestamp(?int $timeoutMs = null): int
     {
+        $this->assertPositiveTimeout($timeoutMs);
+
         if ($this->poolSize <= 1) {
             return $this->getTimestampBatch(1, $timeoutMs)[0];
         }
@@ -243,9 +272,12 @@ final class TimestampOracle
      * @throws InvalidArgumentException when $count is < 1 or
      *                                  > {@see self::MAX_TIMESTAMP_POOL_SIZE}
      * @throws TiKvException when the TSO RPC fails or returns an invalid response
+     * @throws InvalidArgumentException when $timeoutMs is not positive
      */
     public function getTimestampBatch(int $count, ?int $timeoutMs = null): array
     {
+        $this->assertPositiveTimeout($timeoutMs);
+
         if ($count < 1) {
             throw new InvalidArgumentException('Timestamp batch count must be >= 1');
         }
@@ -259,6 +291,20 @@ final class TimestampOracle
         $this->resetPool();
 
         return $this->requestTimestampRange($count, $timeoutMs);
+    }
+
+    /**
+     * Reject a non-positive timeout at the call site (issue #276, GRPC-17),
+     * where the mistake was made — not deep inside the transport.
+     */
+    private function assertPositiveTimeout(?int $timeoutMs): void
+    {
+        if ($timeoutMs !== null && $timeoutMs <= 0) {
+            throw new InvalidArgumentException(sprintf(
+                'timeoutMs must be greater than 0, got %d',
+                $timeoutMs,
+            ));
+        }
     }
 
     /**
@@ -288,7 +334,7 @@ final class TimestampOracle
 
             return $this->extractTimestampRange($response, $count);
         } catch (GrpcException $e) {
-            if ($this->extractClusterIdFromError($e->getMessage()) === null) {
+            if (ClusterIdGuard::extractFromError($e->getMessage()) === null) {
                 // Transport-level failure: let the owning PdClient fail over
                 // to another endpoint before this failure propagates. The
                 // closure is bound to its owning PdClient already — do NOT
@@ -413,9 +459,12 @@ final class TimestampOracle
      *                            means the configured TimeoutConfig::$tsoTimeoutMs (#260)
      *
      * @throws TiKvException when the TSO RPC fails or returns an invalid response
+     * @throws InvalidArgumentException when $timeoutMs is not positive
      */
     public function getLowResolutionTimestamp(?int $timeoutMs = null): int
     {
+        $this->assertPositiveTimeout($timeoutMs);
+
         if ($this->lowResMaxStalenessMs === null) {
             return $this->requestTimestampRange(1, $timeoutMs)[0];
         }
@@ -476,10 +525,15 @@ final class TimestampOracle
 
             return $response;
         } catch (GrpcException $e) {
-            $extractedId = $this->extractClusterIdFromError($e->getMessage());
+            $extractedId = ClusterIdGuard::extractFromError($e->getMessage());
             if ($extractedId === null) {
                 throw $e;
             }
+
+            // The error text is server-controlled: validate the ID before it
+            // is adopted, so it cannot override an expected or an
+            // already-established cluster ID (issue #308, SEC-05).
+            $this->clusterIdGuard->checkReportedInError($extractedId);
 
             $this->logger->warning(
                 'Cluster ID mismatch on TSO, retrying',
@@ -503,29 +557,19 @@ final class TimestampOracle
         }
     }
 
+    /**
+     * Verify the cluster ID from a TSO response header.
+     *
+     * The rules live in {@see ClusterIdGuard} and are shared with
+     * {@see PdClient} (issue #250, REG-19): every response is checked, not
+     * only the first one, and a reported ID of zero means "not reported".
+     * With an expected cluster ID configured (issue #308, SEC-05) a response
+     * without a cluster-ID header is a protocol violation.
+     */
     private function learnClusterId(TsoResponse $response): void
     {
-        if (($this->getClusterId)() !== null) {
-            return;
-        }
-
         $header = $response->getHeader();
-        if ($header !== null) {
-            ($this->setClusterId)((int) $header->getClusterId());
-            $this->logger->info('Learned cluster ID', ['clusterId' => $header->getClusterId()]);
-        }
-    }
-
-    private function extractClusterIdFromError(string $message): ?int
-    {
-        if (!str_contains($message, 'mismatch cluster id')) {
-            return null;
-        }
-        if (preg_match('/need (\d+) but got/', $message, $matches)) {
-            return (int) $matches[1];
-        }
-
-        return null;
+        $this->clusterIdGuard->check($header === null ? null : (int) $header->getClusterId());
     }
 
     /**
@@ -537,7 +581,16 @@ final class TimestampOracle
      * $n = min(granted, requested). The handout never exceeds the
      * granted count so we never fabricate timestamps outside the grant.
      *
+     * A present but zero-valued timestamp is rejected too (issue #230,
+     * TXN-25): TiKV reads timestamp 0 as "no version", so serving it would
+     * make a transaction read nothing and write locks no resolver can
+     * reason about. Failing closed keeps the documented contract that no
+     * unusable timestamp is ever handed out.
+     *
      * @return list<int>
+     *
+     * @throws TiKvException when the response carries no timestamp or a
+     *                       non-positive physical component
      */
     private function extractTimestampRange(TsoResponse $response, int $requested): array
     {
@@ -547,6 +600,10 @@ final class TimestampOracle
         }
 
         $physical = (int) $ts->getPhysical();
+        if ($physical <= 0) {
+            throw new TiKvException('TSO response contained an invalid physical timestamp');
+        }
+
         $logical = (int) $ts->getLogical();
         $base = ($physical << self::LOGICAL_SHIFT) + $logical;
 

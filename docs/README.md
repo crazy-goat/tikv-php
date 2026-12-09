@@ -22,6 +22,8 @@ Contributing to the project or need deep technical details?
 - **[Development Guide](development.md)** - Technical implementation details, adding features, testing strategies
 - **[Architecture](architecture.md)** - System architecture, design decisions, component details
 - **[Workflow](workflow.md)** - Full issue→branch→implementation→review→PR→CI→merge workflow
+- **[Release Workflow](release-workflow.md)** - Release checklist, changelog finalization and tagging
+- **[Knowledge Base](helpers/README.md)** - FAQ and recorded decisions for contributors
 
 ### Reference
 
@@ -71,8 +73,26 @@ $client->close();
 
 ## Installation
 
+The package is not published on Packagist yet, so Composer has to be told
+where to find it. Add the repository to the `repositories` section of your
+project's `composer.json`:
+
+```json
+{
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/crazy-goat/tikv-php"
+        }
+    ]
+}
+```
+
+Then require the package with the current release constraint (see
+[Which version to require](../README.md#which-version-to-require)):
+
 ```bash
-composer require crazy-goat/tikv-client
+composer require crazy-goat/tikv-client:~0.14.0
 ```
 
 `ext-grpc` is a hard requirement — Composer refuses to install the package on a

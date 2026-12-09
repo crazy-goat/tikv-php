@@ -8,6 +8,7 @@ use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\ConnectionFactory;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException;
 use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
 use CrazyGoat\TiKV\Client\RawKv\CasResult;
@@ -844,12 +845,30 @@ class RawKvE2ETest extends TestCase
             )),
             'the "\x00" suffix makes the upper bound inclusive of $newest',
         );
+    }
 
-        // The same call with the bounds the other way round is the footgun
-        // documented above the snippets: the upper bound sorts BELOW the
-        // lower bound, so every region is clipped away and the call succeeds
-        // with zero rows instead of raising.
-        $this->assertSame([], $this->testClient->reverseScan('log:', 'log;', limit: 10));
+    public function testReverseScanReversedBoundsThrowBeforeAnyRpc(): void
+    {
+        // The bounds the other way round are rejected before any PD or store
+        // RPC: reverseScan() takes the upper bound first.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid range in reverseScan');
+
+        $this->testClient->reverseScan('log:', 'log;', limit: 10);
+    }
+
+    public function testReverseScanWithAnEmptyStartKeyThrowsBeforeAnyRpc(): void
+    {
+        $this->putAndTrack(['rev-empty-a' => 'va', 'rev-empty-b' => 'vb']);
+
+        // Reverse scan has no +infinity upper-bound sentinel. An empty start
+        // key is the keyspace minimum, not "start from the top": TiKV's
+        // reverse_seek('') finds nothing, so accepting the call would return
+        // [] silently. It is rejected before any RPC instead (RAW-09, #194).
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('an empty start key is not a valid upper bound');
+
+        $this->testClient->reverseScan('', 'rev-empty-');
     }
 
     public function testReverseScanWithLimit(): void
@@ -1414,6 +1433,36 @@ class RawKvE2ETest extends TestCase
         }
     }
 
+    public function testScanIteratorYieldsEveryKeyAcrossRegionSplits(): void
+    {
+        // RAW-10: a short page must not end the iteration. Write a prefix large
+        // enough that the cluster may serve it from several regions, then page
+        // it with a batch size far below the key count. Before the fix a single
+        // short page (a skipped region or a region-boundary effect) silently
+        // truncated the result; the yielded count must always equal the written
+        // count.
+        $prefix = 'sit-split-' . uniqid() . '-';
+        $total = 600;
+
+        try {
+            $pairs = [];
+            for ($i = 0; $i < $total; $i++) {
+                $pairs[sprintf('%s%04d', $prefix, $i)] = 'value-' . $i;
+            }
+            $this->testClient->batchPut($pairs);
+
+            $results = iterator_to_array($this->testClient->scanPrefixIterator($prefix, 64));
+
+            $this->assertCount($total, $results);
+            for ($i = 0; $i < $total; $i++) {
+                $key = sprintf('%s%04d', $prefix, $i);
+                $this->assertSame('value-' . $i, $results[$key] ?? null);
+            }
+        } finally {
+            $this->deletePrefixQuietly($prefix);
+        }
+    }
+
     public function testScanIteratorRewind(): void
     {
         $pairs = ['sit-rew-a' => 'va', 'sit-rew-b' => 'vb'];
@@ -1881,6 +1930,51 @@ class RawKvE2ETest extends TestCase
 
         $ttl = $this->testClient->getKeyTTL('ttl-expired');
         $this->assertNull($ttl, 'Expired key should return null from getKeyTTL');
+    }
+
+    public function testGetKeyTtlResultMissingKey(): void
+    {
+        $result = $this->testClient->getKeyTTLResult('ttl-result-nonexistent-' . uniqid());
+
+        $this->assertFalse($result->exists, 'Missing key should report exists: false');
+        $this->assertNull($result->ttlSeconds, 'Missing key should have no TTL');
+    }
+
+    public function testGetKeyTtlResultWithoutTtl(): void
+    {
+        $this->putOneAndTrack('ttl-result-none', 'permanent');
+
+        $result = $this->testClient->getKeyTTLResult('ttl-result-none');
+
+        $this->assertTrue($result->exists, 'A key without TTL should still exist');
+        $this->assertNull($result->ttlSeconds, 'A key without TTL should have no TTL');
+    }
+
+    public function testGetKeyTtlResultWithTtl(): void
+    {
+        $this->testClient->put('ttl-result-remaining', 'value', 60);
+        $this->keysToCleanup[] = 'ttl-result-remaining';
+
+        $result = $this->testClient->getKeyTTLResult('ttl-result-remaining');
+
+        $this->assertTrue($result->exists);
+        $this->assertNotNull($result->ttlSeconds);
+        $this->assertGreaterThan(0, $result->ttlSeconds);
+        $this->assertLessThanOrEqual(60, $result->ttlSeconds);
+    }
+
+    public function testGetKeyTtlResultAfterExpiration(): void
+    {
+        $this->testClient->put('ttl-result-expired', 'temp', 2);
+        $this->keysToCleanup[] = 'ttl-result-expired';
+
+        // Wait for expiration
+        sleep(3);
+
+        $result = $this->testClient->getKeyTTLResult('ttl-result-expired');
+
+        $this->assertFalse($result->exists, 'Expired key should report exists: false');
+        $this->assertNull($result->ttlSeconds, 'Expired key should have no TTL');
     }
 
     public function testPutWithTtlOverwriteRefreshesTtl(): void
@@ -3443,8 +3537,8 @@ class RawKvE2ETest extends TestCase
             try {
                 $client->get('key-' . $i);
                 $this->fail('Expected ClientClosedException on iteration ' . $i);
-            } catch (ClientClosedException) {
-                // Expected
+            } catch (ClientClosedException $e) {
+                $this->assertSame('Client is closed', $e->getMessage());
             }
         }
     }

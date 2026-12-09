@@ -147,7 +147,7 @@ class PickIssueScriptGuardTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string, string}>
+     * @return iterable<string, list<string>>
      */
     public static function stripCommentProvider(): iterable
     {
@@ -227,31 +227,37 @@ class PickIssueScriptGuardTest extends TestCase
         for ($i = 0; $i < $length; $i++) {
             $char = $line[$i];
 
-            // A backslash escapes the next character everywhere except
-            // inside single quotes, so `\"` never closes a double-quoted
-            // string and never opens one.
-            if ($char === '\\' && $quote !== "'") {
+            if ($this->isEscape($char, $quote)) {
                 $i++;
                 continue;
             }
 
-            if ($quote !== null) {
-                if ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-
-            if ($char === '#' && ($i === 0 || $line[$i - 1] === ' ' || $line[$i - 1] === "\t")) {
+            if ($quote === null && $this->startsComment($line, $i)) {
                 return substr($line, 0, $i);
             }
+
+            $quote = $this->quoteAfter($char, $quote);
         }
 
         return $line;
+    }
+
+    private function isEscape(string $char, ?string $quote): bool
+    {
+        return $char === '\\' && $quote !== "'";
+    }
+
+    private function startsComment(string $line, int $index): bool
+    {
+        return $line[$index] === '#' && ($index === 0 || $line[$index - 1] === ' ' || $line[$index - 1] === "\t");
+    }
+
+    private function quoteAfter(string $char, ?string $quote): ?string
+    {
+        if ($quote !== null) {
+            return $char === $quote ? null : $quote;
+        }
+
+        return $char === "'" || $char === '"' ? $char : null;
     }
 }

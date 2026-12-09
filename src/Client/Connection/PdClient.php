@@ -24,11 +24,13 @@ use CrazyGoat\Proto\Pdpb\ScanRegionsRequest;
 use CrazyGoat\Proto\Pdpb\ScanRegionsResponse;
 use CrazyGoat\Proto\Pdpb\UpdateServiceGCSafePointRequest;
 use CrazyGoat\Proto\Pdpb\UpdateServiceGCSafePointResponse;
+use CrazyGoat\TiKV\Client\Cache\StoreCache;
 use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Connection\TimestampOracle;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\PdException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
@@ -42,6 +44,7 @@ use Psr\Log\NullLogger;
 final class PdClient implements PdClientInterface
 {
     private ?int $clusterId = null;
+    private readonly ClusterIdGuard $clusterIdGuard;
     private ?TimestampOracle $tso = null;
 
     /** Whether leader discovery has already run for this client. */
@@ -55,15 +58,23 @@ final class PdClient implements PdClientInterface
     /**
      * @param string|list<string> $pdAddresses one PD address or a list of
      *        PD cluster endpoints (issue #416, GAP-02)
+     * @param StoreCacheInterface $storeCache store address cache; mandatory,
+     *        so a store lookup never costs one PD RPC per operation (issue
+     *        #298). The default is a {@see StoreCache} with its default TTL
      * @param TimeoutConfig $timeoutConfig deadlines for the PD and TSO RPCs
      *        (issue #260). Added last so the #416 positional signature stays
      *        stable; the default is {@see TimeoutConfig}
+     * @param int|null $expectedClusterId cluster ID every PD response must
+     *        report (issue #308, SEC-05). null = learn and adopt the ID PD
+     *        reports (the historical behaviour). A non-null value must be a
+     *        positive int; a response header or a cluster-id mismatch error
+     *        naming another ID throws before any retry or data-path request.
      */
     public function __construct(
         private readonly GrpcClientInterface $grpc,
         string|array $pdAddresses,
         private readonly LoggerInterface $logger = new NullLogger(),
-        private readonly ?StoreCacheInterface $storeCache = null,
+        private readonly StoreCacheInterface $storeCache = new StoreCache(),
         private readonly ?int $lowResMaxStalenessMs = null,
         private readonly ?int $tsoPoolSize = null,
         /**
@@ -75,6 +86,7 @@ final class PdClient implements PdClientInterface
          */
         private readonly CodecInterface $codec = new CodecV1(),
         private readonly TimeoutConfig $timeoutConfig = new TimeoutConfig(),
+        private readonly ?int $expectedClusterId = null,
     ) {
         if (is_string($pdAddresses)) {
             $pdAddresses = [$pdAddresses];
@@ -91,6 +103,12 @@ final class PdClient implements PdClientInterface
         }
         $this->pdAddresses = $addresses;
         $this->currentAddress = $addresses[0];
+        $this->clusterIdGuard = new ClusterIdGuard(
+            $this->getClusterId(...),
+            $this->setClusterId(...),
+            $this->expectedClusterId,
+            $this->logger,
+        );
     }
 
     /**
@@ -131,13 +149,14 @@ final class PdClient implements PdClientInterface
                 poolSize: $this->tsoPoolSize,
                 onTransportFailure: $this->markAddressBad(...),
                 tsoTimeoutMs: $this->timeoutConfig->tsoTimeoutMs,
+                expectedClusterId: $this->expectedClusterId,
             );
         }
 
         return $this->tso;
     }
 
-    public function getRegion(string $key): RegionInfo
+    public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo
     {
         $request = new GetRegionRequest();
         $request->setHeader($this->createHeader());
@@ -148,6 +167,7 @@ final class PdClient implements PdClientInterface
             'GetRegion',
             $request,
             GetRegionResponse::class,
+            timeoutMs: $timeoutMs,
         );
 
         $region = $response->getRegion();
@@ -156,6 +176,30 @@ final class PdClient implements PdClientInterface
             // cached and silently misroute requests. Throw so the failure is
             // visible instead of corrupting the region cache.
             throw new TiKvException('PD GetRegion returned no region for key');
+        }
+
+        return RegionInfoMapper::fromProto($region, $response->getLeader(), $this->codec);
+    }
+
+    public function getPrevRegion(string $key, ?int $timeoutMs = null): ?RegionInfo
+    {
+        $request = new GetRegionRequest();
+        $request->setHeader($this->createHeader());
+        $request->setRegionKey($this->codec->encodeRegionKey($key));
+
+        /** @var GetRegionResponse $response */
+        $response = $this->callWithClusterIdRetry(
+            'GetPrevRegion',
+            $request,
+            GetRegionResponse::class,
+            timeoutMs: $timeoutMs,
+        );
+
+        $region = $response->getRegion();
+        if (!$region instanceof \CrazyGoat\Proto\Metapb\Region) {
+            // No adjacent region below the key: the first region of the
+            // keyspace, or a gap. This is a normal answer, not an error.
+            return null;
         }
 
         return RegionInfoMapper::fromProto($region, $response->getLeader(), $this->codec);
@@ -184,11 +228,9 @@ final class PdClient implements PdClientInterface
 
     public function getStore(int $storeId): ?Store
     {
-        if ($this->storeCache instanceof StoreCacheInterface) {
-            $cached = $this->storeCache->get($storeId);
-            if ($cached instanceof Store) {
-                return $cached;
-            }
+        $cached = $this->storeCache->get($storeId);
+        if ($cached instanceof Store) {
+            return $cached;
         }
 
         $request = new GetStoreRequest();
@@ -203,7 +245,7 @@ final class PdClient implements PdClientInterface
         );
 
         $store = $response->getStore();
-        if ($store instanceof Store && $this->storeCache instanceof StoreCacheInterface) {
+        if ($store instanceof Store) {
             $this->storeCache->put($store);
         }
 
@@ -233,7 +275,7 @@ final class PdClient implements PdClientInterface
     /**
      * @return RegionInfo[]
      */
-    public function scanRegions(string $startKey, string $endKey, int $limit = 0): array
+    public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
     {
         [$encodedStart, $encodedEnd] = $this->codec->encodeRange($startKey, $endKey);
 
@@ -248,6 +290,7 @@ final class PdClient implements PdClientInterface
             'ScanRegions',
             $request,
             ScanRegionsResponse::class,
+            timeoutMs: $timeoutMs,
         );
 
         $regions = [];
@@ -277,7 +320,10 @@ final class PdClient implements PdClientInterface
      * what every subsequent PD and TSO RPC targets, and `GetMembers` is the
      * RPC that reports it, so a health check that discarded it was
      * reporting less than it had learned). Returns the cluster ID on
-     * success; returns null if the response carried no cluster ID header.
+     * success; returns null if the response carried no cluster ID header or
+     * reported `0`. When an expected cluster ID is configured (issue #308,
+     * SEC-05), a response without a cluster ID header is a protocol
+     * violation and throws instead of returning null.
      * Unlike getRegion(), this call does NOT look up any user data and never
      * fails with "no region" — making it suitable as a health check.
      *
@@ -417,6 +463,15 @@ final class PdClient implements PdClientInterface
 
     public function setClusterId(int $clusterId): void
     {
+        if ($clusterId < 1) {
+            throw new InvalidArgumentException(sprintf(
+                'clusterId must be greater than 0, got %d',
+                $clusterId,
+            ));
+        }
+
+        ClusterIdGuard::assertMatches($this->expectedClusterId, $this->clusterId, $clusterId);
+
         $this->clusterId = $clusterId;
     }
 
@@ -425,7 +480,7 @@ final class PdClient implements PdClientInterface
         // PdClient does NOT own the GrpcClient — it is shared and managed
         // by the high-level client (RawKvClient or TxnKvClient). Only
         // close PdClient-specific resources.
-        $this->storeCache?->clear();
+        $this->storeCache->clear();
         $this->tso = null;
         $this->clusterId = null;
         // Reset the failover state too so a closed-then-reused client
@@ -549,6 +604,7 @@ final class PdClient implements PdClientInterface
         Message $request,
         string $responseClass,
         string $service = 'pdpb.PD',
+        ?int $timeoutMs = null,
     ): Message {
         $this->discoverLeaderOnce();
 
@@ -556,7 +612,13 @@ final class PdClient implements PdClientInterface
         while (true) {
             $attempted[] = $this->currentAddress;
             try {
-                return $this->callCurrentAddressWithClusterIdRetry($method, $request, $responseClass, $service);
+                return $this->callCurrentAddressWithClusterIdRetry(
+                    $method,
+                    $request,
+                    $responseClass,
+                    $service,
+                    $timeoutMs,
+                );
             } catch (PdException $e) {
                 if (!$e->isNotLeader()) {
                     throw $e;
@@ -572,7 +634,7 @@ final class PdClient implements PdClientInterface
                 }
                 $this->currentAddress = $next;
             } catch (GrpcException $e) {
-                if ($this->extractClusterIdFromError($e->getMessage()) !== null) {
+                if (ClusterIdGuard::extractFromError($e->getMessage()) !== null) {
                     // The inner layer already retried the mismatch; a mismatch
                     // that survives it is not a transport failure and must not
                     // trigger failover.
@@ -861,7 +923,9 @@ final class PdClient implements PdClientInterface
         Message $request,
         string $responseClass,
         string $service = 'pdpb.PD',
+        ?int $timeoutMs = null,
     ): Message {
+        $deadlineMs = $timeoutMs ?? $this->timeoutConfig->pdTimeoutMs;
         $this->logger->debug('PD gRPC call', ['method' => $method, 'address' => $this->currentAddress]);
         try {
             $response = $this->grpc->call(
@@ -870,7 +934,7 @@ final class PdClient implements PdClientInterface
                 $method,
                 $request,
                 $responseClass,
-                $this->timeoutConfig->pdTimeoutMs,
+                $deadlineMs,
             );
 
             $this->learnClusterId($response);
@@ -878,13 +942,18 @@ final class PdClient implements PdClientInterface
 
             return $response;
         } catch (GrpcException $e) {
-            $extractedId = $this->extractClusterIdFromError($e->getMessage());
+            $extractedId = ClusterIdGuard::extractFromError($e->getMessage());
             if ($extractedId !== null) {
+                // The error string is server-controlled: validate it before
+                // adopting it, so it cannot override an expected or an
+                // already-established cluster ID (issue #308, SEC-05).
+                $this->clusterIdGuard->checkReportedInError($extractedId);
+
                 $this->logger->warning(
                     'Cluster ID mismatch, retrying',
                     ['method' => $method, 'clusterId' => $extractedId],
                 );
-                $this->clusterId = $extractedId;
+                $this->setClusterId($extractedId);
                 if (method_exists($request, 'setHeader')) {
                     $request->setHeader($this->createHeader());
                 }
@@ -895,7 +964,7 @@ final class PdClient implements PdClientInterface
                     $method,
                     $request,
                     $responseClass,
-                    $this->timeoutConfig->pdTimeoutMs,
+                    $deadlineMs,
                 );
 
                 $this->learnClusterId($response);
@@ -909,31 +978,29 @@ final class PdClient implements PdClientInterface
     }
 
     /**
-     * Learn cluster ID from a successful PD response header.
+     * Verify the cluster ID from a successful PD response header.
+     *
+     * The learning and verification rules live in {@see ClusterIdGuard} and
+     * are shared with {@see TimestampOracle} (issue #250, REG-19). Every
+     * response is checked, not only the first one: a later header naming a
+     * different cluster throws before the response reaches the caller. When
+     * an expected cluster ID is configured (issue #308, SEC-05), a response
+     * without a cluster-ID header is a protocol violation: leaving the ID
+     * unset would let a server bypass the check simply by omitting the
+     * header.
      */
     private function learnClusterId(Message $response): void
     {
-        if ($this->clusterId !== null) {
+        $header = method_exists($response, 'getHeader') ? $response->getHeader() : null;
+
+        if (!is_object($header) || !method_exists($header, 'getClusterId')) {
+            $this->clusterIdGuard->check(null);
+
             return;
         }
 
-        if (method_exists($response, 'getHeader')) {
-            $header = $response->getHeader();
-            if (is_object($header) && method_exists($header, 'getClusterId')) {
-                /** @var int $clusterId */
-                $clusterId = $header->getClusterId();
-                $this->clusterId = $clusterId;
-                $this->logger->info('Learned cluster ID', ['clusterId' => $clusterId]);
-            }
-        }
-    }
-
-    private function extractClusterIdFromError(string $message): ?int
-    {
-        if (preg_match('/mismatch cluster id.*?need (\d+) but got/', $message, $matches)) {
-            return (int) $matches[1];
-        }
-
-        return null;
+        /** @var int $clusterId */
+        $clusterId = $header->getClusterId();
+        $this->clusterIdGuard->check($clusterId);
     }
 }

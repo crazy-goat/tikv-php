@@ -11,9 +11,9 @@
         "psr/log": "^3.0"
     },
     "require-dev": {
-        "infection/infection": "^0.31",
+        "infection/infection": "^0.32.6",
         "phpunit/phpunit": "^11.0",
-        "squizlabs/php_codesniffer": "^3.9 || ^4.0",
+        "squizlabs/php_codesniffer": "^3.13.6 || ^4.0.2",
         "slevomat/coding-standard": "^8.15",
         "rector/rector": "^2.3",
         "phpstan/phpstan": "^2.1",
@@ -21,7 +21,11 @@
     },
     "config": {
         "audit": {
-            "block-insecure": true
+            "block-insecure": true,
+            "abandoned": "report"
+        },
+        "platform": {
+            "php": "8.2.0"
         },
         "process-timeout": 3600,
         "allow-plugins": {
@@ -50,7 +54,7 @@
         "test": "phpunit --testsuite Unit,Grpc,Integration --fail-on-empty-test-suite --no-coverage",
         "test:unit": "phpunit --testsuite Unit --fail-on-empty-test-suite --no-coverage",
         "test:grpc": "phpunit --testsuite Grpc --fail-on-skipped --fail-on-empty-test-suite --no-coverage",
-        "test:coverage": "php -d xdebug.mode=coverage vendor/bin/phpunit --testsuite Unit,Grpc --fail-on-skipped --fail-on-empty-test-suite --coverage-clover=coverage.xml && php bin/check-coverage.php coverage.xml",
+        "test:coverage": "php -d xdebug.mode=coverage -d memory_limit=-1 vendor/bin/phpunit --testsuite Unit,Grpc --fail-on-skipped --fail-on-empty-test-suite --coverage-clover=coverage.xml && php bin/check-coverage.php coverage.xml",
         "test:e2e": "bash scripts/test-e2e.sh",
         "test:e2e:raw": "bash scripts/test-e2e-suite.sh E2E-RawKV",
         "test:e2e:txn": "bash scripts/test-e2e-suite.sh E2E-TxnKV",

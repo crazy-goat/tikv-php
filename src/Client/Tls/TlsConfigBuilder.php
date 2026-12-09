@@ -96,12 +96,32 @@ final class TlsConfigBuilder
      * like a path but is missing or unreadable throws instead of being silently
      * reinterpreted as inline content.
      *
+     * @throws InvalidArgumentException if only one of the two values looks like a
+     *                                  file path (a mixed pair has no single
+     *                                  interpretation), or if a file cannot be read
+     *
      * @deprecated Use withClientCertFile() for file paths or withClientCertPem() for inline content.
      *             This method guesses the input type, which is ambiguous and less secure.
      */
     public function withClientCert(string $cert, string $key): self
     {
-        return $this->resolveWithGuess($cert) || $this->resolveWithGuess($key)
+        $certIsPath = $this->looksLikePath($cert);
+        $keyIsPath = $this->looksLikePath($key);
+
+        // A mixed pair used to fall through to readFile() and fail with the
+        // confusing 'disallowed extension ""' (or, when the path was missing,
+        // with the generic missing-path message). Name the actual mistake once,
+        // whichever value is the odd one out (issue #688).
+        if ($certIsPath !== $keyIsPath) {
+            throw new InvalidArgumentException(
+                'TLS client certificate and key must be given in the same form, '
+                . 'both file paths or both inline PEM; got '
+                . ($certIsPath ? 'a file path' : 'inline PEM') . ' for the certificate and '
+                . ($keyIsPath ? 'a file path' : 'inline PEM') . ' for the key'
+            );
+        }
+
+        return $certIsPath
             ? $this->withClientCertFile($cert, $key)
             : $this->withClientCertPem($cert, $key);
     }
@@ -112,13 +132,23 @@ final class TlsConfigBuilder
     }
 
     /**
-     * Check whether a string looks like a file path or inline PEM.
-     * This is used for backward compatibility with the deprecated guessing methods.
+     * Whether a value looks like a file path rather than inline PEM content.
+     */
+    private function looksLikePath(string $value): bool
+    {
+        return !str_contains($value, '-----BEGIN');
+    }
+
+    /**
+     * Check whether a single value looks like a file path or inline PEM.
+     * Used by the deprecated single-value guessing method withCaCert(), where
+     * a value that looks like a path but is missing must fail loudly instead of
+     * being silently reinterpreted as inline content (SEC-02).
      * Extension validation is done later in readFile().
      */
     private function resolveWithGuess(string $value): bool
     {
-        $looksLikePath = !str_contains($value, '-----BEGIN');
+        $looksLikePath = $this->looksLikePath($value);
 
         if ($looksLikePath && (!file_exists($value) || !is_readable($value))) {
             throw new InvalidArgumentException(
@@ -155,7 +185,7 @@ final class TlsConfigBuilder
 
         // Canonicalize the path to resolve symlinks and ../ segments
         $resolved = realpath($path);
-        if ($resolved === false) {
+        if ($resolved === false || !is_readable($resolved)) {
             throw new InvalidArgumentException('Cannot read TLS file: file does not exist or is not readable');
         }
 
@@ -165,13 +195,19 @@ final class TlsConfigBuilder
             if ($resolvedBase === false) {
                 throw new InvalidArgumentException('Invalid TLS base directory: directory does not exist');
             }
-            // Ensure the resolved path starts with the resolved base directory
-            if (!str_starts_with($resolved, $resolvedBase)) {
+            // Compare against the directory boundary, not a string prefix: with
+            // a base of /etc/tikv, the sibling path /etc/tikv-attacker/ca.pem
+            // also starts with the base string and would pass a prefix test.
+            $resolvedBase = rtrim($resolvedBase, DIRECTORY_SEPARATOR);
+            if (
+                $resolved !== $resolvedBase
+                && !str_starts_with($resolved, $resolvedBase . DIRECTORY_SEPARATOR)
+            ) {
                 throw new InvalidArgumentException('TLS file path is outside the allowed base directory');
             }
         }
 
-        $content = file_get_contents($resolved);
+        $content = @file_get_contents($resolved);
         if ($content === false) {
             throw new InvalidArgumentException('Cannot read TLS file: read failed');
         }

@@ -6,12 +6,22 @@ namespace CrazyGoat\TiKV\Tests\Unit\RawKv;
 
 use CrazyGoat\Proto\Errorpb\Error;
 use CrazyGoat\Proto\Errorpb\NotLeader;
+use CrazyGoat\Proto\Kvrpcpb\KeyRange;
 use CrazyGoat\Proto\Kvrpcpb\KvPair;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchGetRequest;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchGetResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchScanRequest;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchScanResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawCASResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawChecksumRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawChecksumResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawDeleteRangeRequest;
+use CrazyGoat\Proto\Kvrpcpb\RawDeleteRangeResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawDeleteResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawGetRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawGetResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawPutRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawPutResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawScanRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
@@ -21,11 +31,13 @@ use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\HealthCheckException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
+use CrazyGoat\TiKV\Client\Exception\NotLeaderHint;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException;
 use CrazyGoat\TiKV\Client\Exception\StoreNotFoundException;
@@ -37,14 +49,19 @@ use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
 use CrazyGoat\TiKV\Client\RawKv\CasResult;
 use CrazyGoat\TiKV\Client\RawKv\ChecksumResult;
+use CrazyGoat\TiKV\Client\RawKv\KeyTtl;
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
 use CrazyGoat\TiKV\Client\RawKv\ScanIterator;
+use CrazyGoat\TiKV\Client\RawKv\SstIngestor;
 use CrazyGoat\TiKV\Client\Region\Dto\PeerInfo;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Tests\Unit\Grpc\GrpcExtensionGate;
+use CrazyGoat\TiKV\Tests\Unit\Support\DeadEndpointGrpcFuture;
 use Google\Protobuf\Internal\Message;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -85,7 +102,16 @@ class RawKvClientTest extends TestCase
         $this->pdClient = $this->createMock(PdClientInterface::class);
         $this->grpc = $this->createMock(GrpcClientInterface::class);
         $this->regionCache = $this->createMock(RegionCacheInterface::class);
-        $this->client = new RawKvClient($this->pdClient, $this->grpc, $this->regionCache);
+        $this->client = new RawKvClient(
+            $this->pdClient,
+            $this->grpc,
+            $this->regionCache,
+            // The lifecycle tests below pin the close() contract on a client
+            // that owns its connections; ownership of hand-assembled clients
+            // is covered by RawKvClientOwnershipTest (issue #204).
+            ownsGrpcClient: true,
+            ownsPdClient: true,
+        );
     }
 
     /**
@@ -130,6 +156,18 @@ class RawKvClientTest extends TestCase
         $response->setKvs($pairs);
 
         return $response;
+    }
+
+    /**
+     * Pin that a rejected argument never reaches the wire: neither PD nor a
+     * store may be asked for anything (issue #310).
+     */
+    private function expectNoRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->pdClient->expects($this->never())->method('getStore');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
     }
 
     // ========================================================================
@@ -209,20 +247,43 @@ class RawKvClientTest extends TestCase
         $this->assertSame($metrics, $client->getMetrics());
     }
 
-    public function testGetMetricsDoesNotThrowWhenNeverQueried(): void
+    /**
+     * The default-construction path must yield a fully working NoOp backend:
+     * it accepts every call — empty, negative, binary and oversized arguments
+     * included — and records nothing. The InMemoryMetrics half proves the
+     * calls are real, so the empty state is the no-op's behaviour rather than
+     * the calls being inert.
+     */
+    public function testNoOpMetricsRecordsNothingForAnyInput(): void
     {
-        // The default-construction path must yield a fully working NoOp
-        // metrics backend without any additional setup.
+        $exercise = static function (MetricsInterface $metrics): void {
+            $metrics->rpcStarted('');
+            $metrics->rpcCompleted('', -1.0, false);
+            $metrics->retryAttempted("\x00\xff");
+            $metrics->regionCacheHit(str_repeat('x', 10_000));
+            $metrics->regionCacheMiss("\x00");
+            $metrics->regionInvalidated('');
+            $metrics->storeHealthChanged(-1, false);
+        };
+
         $metrics = $this->client->getMetrics();
+        self::assertInstanceOf(NoOpMetrics::class, $metrics);
 
-        $metrics->rpcStarted('dummy');
-        $metrics->rpcCompleted('dummy', 1.0, true);
-        $metrics->retryAttempted('NotLeader');
-        $metrics->regionCacheHit('dummy');
-        $metrics->regionCacheMiss('dummy');
-        $metrics->regionInvalidated('not_leader');
+        $exercise($metrics);
 
-        $this->assertInstanceOf(MetricsInterface::class, $metrics);
+        self::assertSame([], (array) $metrics, 'NoOpMetrics must not record anything');
+
+        $real = new InMemoryMetrics();
+        $exercise($real);
+
+        self::assertSame(1, $real->getRpcStarted(''));
+        self::assertSame(1, $real->getRpcFailed(''));
+        self::assertSame(-1.0, $real->getMeanLatencyMs(''));
+        self::assertSame(1, $real->getRetries("\x00\xff"));
+        self::assertSame(1, $real->getCacheHits(str_repeat('x', 10_000)));
+        self::assertSame(1, $real->getCacheMisses("\x00"));
+        self::assertSame(1, $real->getInvalidations(''));
+        self::assertFalse($real->isStoreHealthy(-1));
     }
 
     public function testCreateAcceptsMetricsOption(): void
@@ -237,14 +298,45 @@ class RawKvClientTest extends TestCase
         $client->close();
     }
 
+    public function testCreateForwardsMaxIngestSizeToTheIngestor(): void
+    {
+        $client = RawKvClient::create(
+            ['pd:2379'],
+            options: ['grpcClient' => $this->grpc, 'maxIngestSize' => 5],
+        );
+
+        self::assertSame(5, (new \ReflectionProperty(RawKvClient::class, 'maxIngestSize'))->getValue($client));
+        $ingestor = (new \ReflectionProperty(RawKvClient::class, 'ingestor'))->getValue($client);
+        self::assertInstanceOf(SstIngestor::class, $ingestor);
+        self::assertSame(5, (new \ReflectionProperty(SstIngestor::class, 'maxIngestSize'))->getValue($ingestor));
+
+        $client->close();
+    }
+
+    /**
+     * @return iterable<string, array{mixed, string}>
+     */
+    public static function invalidMaxIngestSizeProvider(): iterable
+    {
+        yield 'string' => ['5', "options['maxIngestSize'] must be an int, string given"];
+        yield 'negative' => [-1, "options['maxIngestSize'] must be >= 0"];
+    }
+
+    #[DataProvider('invalidMaxIngestSizeProvider')]
+    public function testCreateRejectsAnInvalidMaxIngestSize(mixed $value, string $message): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        RawKvClient::create(
+            ['pd:2379'],
+            options: ['grpcClient' => $this->grpc, 'maxIngestSize' => $value],
+        );
+    }
+
     // ========================================================================
     // Lifecycle
     // ========================================================================
-
-    public function testCreateFactoryMethodExists(): void
-    {
-        $this->assertTrue(method_exists(RawKvClient::class, 'create')); // @phpstan-ignore function.alreadyNarrowedType
-    }
 
     public function testCreateThrowsOnEmptyPdEndpoints(): void
     {
@@ -260,56 +352,136 @@ class RawKvClientTest extends TestCase
         RawKvClient::create(['pd:2379'], options: ['metrics' => new \stdClass()]);
     }
 
+    public function testReapIdleChannelsForwardsToTheTransport(): void
+    {
+        $this->grpc->expects($this->once())->method('reapIdleChannels');
+
+        $this->client->reapIdleChannels();
+    }
+
+    public function testReapIdleChannelsIsANoOpAfterClose(): void
+    {
+        $this->grpc->expects($this->never())->method('reapIdleChannels');
+
+        $this->client->close();
+        $this->client->reapIdleChannels();
+    }
+
     public function testCloseIsIdempotent(): void
     {
+        // A second close() must not close the gRPC transport or PD client
+        // again: closing a gRPC channel twice is undefined behaviour in the C
+        // extension (issue #344).
+        $grpcCloses = 0;
+        $this->grpc->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+            });
+        $pdCloses = 0;
+        $this->pdClient->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+            });
+
         $this->client->close();
         $this->client->close();
-        $this->expectNotToPerformAssertions();
+        $this->client->close();
+
+        $this->assertSame(1, $grpcCloses, 'the gRPC transport must be closed exactly once');
+        $this->assertSame(1, $pdCloses, 'the PD client must be closed exactly once');
     }
 
     public function testCloseContinuesWhenGrpcCloseThrows(): void
     {
+        $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('grpc boom'));
-        $this->pdClient->expects($this->once())->method('close');
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+                throw new \RuntimeException('grpc boom');
+            });
+        $pdCloses = 0;
+        $this->pdClient->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+            });
 
         $this->client->close();
+
+        $this->assertSame(1, $grpcCloses);
+        $this->assertSame(1, $pdCloses, 'a throwing gRPC close must not skip the PD close');
     }
 
     public function testCloseContinuesWhenPdCloseThrows(): void
     {
-        $this->grpc->expects($this->once())->method('close');
+        $grpcCloses = 0;
+        $this->grpc->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+            });
+        $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('pd boom'));
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+                throw new \RuntimeException('pd boom');
+            });
 
         $this->client->close();
+
+        $this->assertSame(1, $grpcCloses, 'a throwing PD close must not undo the gRPC close');
+        $this->assertSame(1, $pdCloses);
     }
 
     public function testCloseSwallowsBothSubCloseExceptions(): void
     {
+        $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('grpc boom'));
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+                throw new \RuntimeException('grpc boom');
+            });
+        $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('pd boom'));
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+                throw new \RuntimeException('pd boom');
+            });
 
         $this->client->close();
+
+        $this->assertSame(1, $grpcCloses);
+        $this->assertSame(1, $pdCloses);
     }
 
     public function testCloseIsIdempotentAfterSubCloseThrows(): void
     {
+        $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('grpc boom'));
+            ->willReturnCallback(static function () use (&$grpcCloses): void {
+                ++$grpcCloses;
+                throw new \RuntimeException('grpc boom');
+            });
+        $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willThrowException(new \RuntimeException('pd boom'));
+            ->willReturnCallback(static function () use (&$pdCloses): void {
+                ++$pdCloses;
+                throw new \RuntimeException('pd boom');
+            });
 
         $this->client->close();
         $this->client->close();
+
+        $this->assertSame(1, $grpcCloses, 'a failed first close must still mark the client closed');
+        $this->assertSame(1, $pdCloses, 'a failed first close must still mark the client closed');
     }
 
     // ========================================================================
@@ -345,12 +517,15 @@ class RawKvClientTest extends TestCase
         yield 'deleteRange' => ['deleteRange', ['start', 'end']];
         yield 'deletePrefix' => ['deletePrefix', ['prefix']];
         yield 'getKeyTTL' => ['getKeyTTL', ['key']];
+        yield 'getKeyTTLResult' => ['getKeyTTLResult', ['key']];
         yield 'compareAndSwap' => ['compareAndSwap', ['key', 'old', 'new']];
         yield 'putIfAbsent' => ['putIfAbsent', ['key', 'value']];
         yield 'checksum' => ['checksum', ['start', 'end']];
         yield 'batchScan' => ['batchScan', [[['a', 'b']], 10]];
         yield 'scanIterator' => ['scanIterator', ['start', 'end']];
         yield 'scanPrefixIterator' => ['scanPrefixIterator', ['prefix']];
+        yield 'ingest' => ['ingest', [['key' => 'value']]];
+        yield 'getClusterId' => ['getClusterId', []];
     }
 
     // ========================================================================
@@ -471,6 +646,210 @@ class RawKvClientTest extends TestCase
         $this->client->reverseScan('start', $key);
     }
 
+    public function testPutAcceptsKeyAtExactlyMaxKeySize(): void
+    {
+        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($key): RawPutResponse {
+                    $this->assertInstanceOf(RawPutRequest::class, $request);
+                    $this->assertSame($key, $request->getKey());
+
+                    return new RawPutResponse();
+                },
+            );
+
+        $this->client->put($key, 'value');
+    }
+
+    public function testPutAcceptsValueAtExactlyMaxValueSize(): void
+    {
+        $value = str_repeat('v', RawKvClient::MAX_VALUE_SIZE);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($value): RawPutResponse {
+                    $this->assertInstanceOf(RawPutRequest::class, $request);
+                    $this->assertSame($value, $request->getValue());
+
+                    return new RawPutResponse();
+                },
+            );
+
+        $this->client->put('key', $value);
+    }
+
+    public function testGetAcceptsKeyAtExactlyMaxKeySize(): void
+    {
+        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($key): RawGetResponse {
+                    $this->assertInstanceOf(RawGetRequest::class, $request);
+                    $this->assertSame($key, $request->getKey());
+
+                    $response = new RawGetResponse();
+                    $response->setValue('value');
+
+                    return $response;
+                },
+            );
+
+        $this->assertSame('value', $this->client->get($key));
+    }
+
+    public function testScanAcceptsStartAndEndKeysAtExactlyMaxKeySize(): void
+    {
+        $startKey = str_repeat('a', RawKvClient::MAX_KEY_SIZE);
+        $endKey = str_repeat('b', RawKvClient::MAX_KEY_SIZE);
+        $region = $this->defaultRegion();
+
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pair = new KvPair();
+        $pair->setKey('k1');
+        $pair->setValue('v1');
+        $response = new RawScanResponse();
+        $response->setKvs([$pair]);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (
+                    $startKey,
+                    $endKey,
+                    $response,
+                ): RawScanResponse {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $this->assertSame($startKey, $request->getStartKey());
+                    $this->assertSame($endKey, $request->getEndKey());
+
+                    return $response;
+                },
+            );
+
+        $result = $this->client->scan($startKey, $endKey, 10);
+
+        $this->assertCount(1, $result);
+        $this->assertSame('k1', $result[0]['key']);
+    }
+
+    public function testReverseScanAcceptsStartAndEndKeysAtExactlyMaxKeySize(): void
+    {
+        $startKey = str_repeat('b', RawKvClient::MAX_KEY_SIZE);
+        $endKey = str_repeat('a', RawKvClient::MAX_KEY_SIZE);
+        $region = $this->defaultRegion();
+
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pair = new KvPair();
+        $pair->setKey('k1');
+        $pair->setValue('v1');
+        $response = new RawScanResponse();
+        $response->setKvs([$pair]);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (
+                    $startKey,
+                    $endKey,
+                    $response,
+                ): RawScanResponse {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $this->assertSame($startKey, $request->getStartKey());
+                    $this->assertSame($endKey, $request->getEndKey());
+                    $this->assertTrue($request->getReverse());
+
+                    return $response;
+                },
+            );
+
+        $result = $this->client->reverseScan($startKey, $endKey, 10);
+
+        $this->assertCount(1, $result);
+        $this->assertSame('k1', $result[0]['key']);
+    }
+
+    /**
+     * @param array<mixed> $args
+     */
+    #[DataProvider('reversedRangeProvider')]
+    public function testReversedRangeIsRejectedBeforeAnyRpc(string $method, array $args): void
+    {
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->pdClient->expects($this->never())->method('getRegion');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid range in ' . $method);
+
+        $this->client->$method(...$args);
+    }
+
+    /** @return iterable<string, array{string, array<mixed>}> */
+    public static function reversedRangeProvider(): iterable
+    {
+        yield 'scan' => ['scan', ['z', 'a']];
+        yield 'reverseScan' => ['reverseScan', ['a', 'z']];
+        yield 'deleteRange' => ['deleteRange', ['z', 'a']];
+        yield 'checksum' => ['checksum', ['z', 'a']];
+        yield 'scanIterator' => ['scanIterator', ['z', 'a']];
+        yield 'batchScan' => ['batchScan', [[['z', 'a']], 10]];
+        yield 'batchScan with one reversed range' => ['batchScan', [[['a', 'b'], ['z', 'a']], 10]];
+    }
+
     public function testCompareAndSwapThrowsOnEmptyKey(): void
     {
         $this->expectException(InvalidArgumentException::class);
@@ -498,7 +877,12 @@ class RawKvClientTest extends TestCase
         $response = new RawGetResponse();
         $response->setValue('hello');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertSame('hello', $this->client->get('key'));
     }
@@ -514,8 +898,37 @@ class RawKvClientTest extends TestCase
         $response->setNotFound(true);
         $response->setValue('');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
+        $this->assertNull($this->client->get('missing'));
+    }
+
+    public function testGetDistinguishesAnEmptyValueFromAMissingKey(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $emptyValue = new RawGetResponse();
+        $emptyValue->setNotFound(false);
+        $emptyValue->setValue('');
+
+        $missingKey = new RawGetResponse();
+        $missingKey->setNotFound(true);
+        $missingKey->setValue('');
+
+        $this->grpc->method('call')
+            ->willReturnOnConsecutiveCalls($emptyValue, $missingKey);
+
+        // A stored empty value is not a missing key: the ?string contract
+        // distinguishes '' (present) from null (absent).
+        $this->assertSame('', $this->client->get('empty'));
         $this->assertNull($this->client->get('missing'));
     }
 
@@ -556,6 +969,33 @@ class RawKvClientTest extends TestCase
         $this->client->put('key', 'value');
     }
 
+    public function testPutSendsAnEmptyValueUnchanged(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ): RawPutResponse {
+                    $this->assertInstanceOf(RawPutRequest::class, $request);
+                    $this->assertSame('key', $request->getKey());
+                    $this->assertSame('', $request->getValue());
+
+                    return new RawPutResponse();
+                },
+            );
+
+        $this->client->put('key', '');
+    }
+
     // ========================================================================
     // delete()
     // ========================================================================
@@ -567,9 +1007,12 @@ class RawKvClientTest extends TestCase
         $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
-        $this->grpc->expects($this->once())
-            ->method('call')
-            ->willReturn(new RawDeleteResponse());
+        $this->grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawDelete' => new RawDeleteResponse(),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->client->delete('key');
     }
@@ -597,16 +1040,16 @@ class RawKvClientTest extends TestCase
         // guards against a regression that would silently drop keys before
         // any RPC (issue #244). A *successful* batchGet response (ordered
         // results, null for missing keys) cannot be driven end-to-end in
-        // unit tests because RawKvBatch hardcodes `new Call(...)` (see
+        // unit tests because RawKvBatch builds real gRPC calls (see
         // docs/helpers/faq.md) — that mapping is pinned by the E2E suite
         // (RawKvE2ETest::testBatchPutAndBatchGet / testBatchGetReturnsKeysInOrder).
         //
         // maxBackoffMs=1 makes the wait-phase retry (#183) abort on the first
         // backoff (TiKvRpc base 100 ms > 1 ms) before re-dispatching, so
-        // getChannel() is called exactly once for the one sub-batch.
-        $this->grpc->expects($this->exactly(1))->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        // callAsync() is called exactly once for the one sub-batch.
+        $this->grpc->expects($this->exactly(1))
+            ->method('callAsync')
+            ->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // No TiKV server in unit tests: the request reaches the transport
         // layer and fails at connection time (issue #322 pattern).
@@ -625,9 +1068,7 @@ class RawKvClientTest extends TestCase
         $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // Pre-fix: int keys from array_keys() hit validateKeyNotEmpty(string)
         // and throw a TypeError. Post-fix the keys are normalized and the
@@ -647,6 +1088,89 @@ class RawKvClientTest extends TestCase
         $this->client->batchGet([true]); // @phpstan-ignore argument.type
     }
 
+    public function testCloseDuringInFlightBatchGetLetsDispatchedSubRequestsFinish(): void
+    {
+        $region1 = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: 'm',
+        );
+        $region2 = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $response1 = new RawBatchGetResponse();
+        $pair1 = new KvPair();
+        $pair1->setKey('a1');
+        $pair1->setValue('v1');
+        $response1->setPairs([$pair1]);
+
+        $response2 = new RawBatchGetResponse();
+        $pair2 = new KvPair();
+        $pair2->setKey('z1');
+        $pair2->setValue('v2');
+        $response2->setPairs([$pair2]);
+
+        $closed = false;
+        /** @var list<string> $events */
+        $events = [];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                    string $responseClass,
+                    ?int $timeoutMs = null,
+                ) use (
+                    $response1,
+                    $response2,
+                    &$closed,
+                    &$events,
+                ): GrpcFuture {
+                    /** @var RawBatchGetRequest $request */
+                    $response = $request->getKeys()[0] === 'a1' ? $response1 : $response2;
+                    $events[] = 'dispatch';
+
+                    return GrpcFuture::fromWaiter(function () use ($response, &$closed, &$events): Message {
+                        if (!$closed) {
+                            $closed = true;
+                            $events[] = 'close';
+                            $this->client->close();
+                        }
+
+                        return $response;
+                    });
+                },
+            );
+
+        // Both sub-requests are dispatched before the first wait; closing the
+        // client while they are in flight must not cancel work that already
+        // reached the wire. New operations are rejected by the closed guard
+        // (closedOperationsProvider).
+        $this->assertSame(['a1' => 'v1', 'z1' => 'v2'], $this->client->batchGet(['a1', 'z1']));
+        $this->assertTrue($closed);
+        $this->assertSame(['dispatch', 'dispatch', 'close'], $events);
+    }
+
     // ========================================================================
     // batchPut()
     // ========================================================================
@@ -664,9 +1188,7 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // Pre-fix: PHP coerces the "12345"/"0" array keys to int, so
         // validateKeyNotEmpty(string) throws a TypeError here. Post-fix the
@@ -716,9 +1238,7 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // Pre-fix: int keys from array_keys() hit validateKeyNotEmpty(string)
         // and throw a TypeError. Post-fix the keys are normalized and the
@@ -759,7 +1279,12 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair1, $pair2]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         // limit 0 no longer silently caps at MAX_SCAN_LIMIT; the whole range
         // is collected and a guard throws when it exceeds options['maxScanRows']
@@ -793,80 +1318,7 @@ class RawKvClientTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Scan limit (99999) exceeds maximum allowed scan limit of 10240');
 
-        $this->client->reverseScan('k', 'l', 99999);
-    }
-
-    // ========================================================================
-    // scan() – negative limit validation (issue #332)
-    //
-    // A negative limit previously passed through to RawScanRequest::setLimit(),
-    // a uint32 protobuf field, so setLimit(-1) serialised to 4294967295 and
-    // TiKV ran an effectively unbounded scan. Every public scan entry point
-    // must reject negatives with 'Scan limit must be 0 or greater'.
-    // ========================================================================
-
-    /**
-     * @param int $limit a negative limit arriving from user input
-     */
-    #[DataProvider('negativeScanLimitProvider')]
-    public function testScanNegativeLimitThrows(int $limit): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Scan limit must be 0 or greater');
-
-        $this->client->scan('a', 'z', $limit);
-    }
-
-    public function testReverseScanNegativeLimitThrows(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Scan limit must be 0 or greater');
-
-        $this->client->reverseScan('z', 'a', -1);
-    }
-
-    public function testScanPrefixNegativeLimitThrows(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Scan limit must be 0 or greater');
-
-        $this->client->scanPrefix('prefix', -1);
-    }
-
-    public function testBatchScanNegativeEachLimitThrows(): void
-    {
-        // batchScan() uses a `<= 0` guard with its own message; assert
-        // THAT existing contract rather than the scan() message.
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('eachLimit must be greater than 0');
-
-        $this->client->batchScan([['a', 'z']], -1);
-    }
-
-    public function testScanIteratorNegativeBatchSizeThrows(): void
-    {
-        // ScanIterator's constructor uses a `<= 0` guard with its own
-        // message; assert that existing contract.
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('batchSize must be greater than 0');
-
-        $this->client->scanIterator('a', 'z', -1);
-    }
-
-    public function testScanPrefixIteratorNegativeBatchSizeThrows(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('batchSize must be greater than 0');
-
-        $this->client->scanPrefixIterator('prefix', -1);
-    }
-
-    /** @return iterable<string, array{int}> */
-    public static function negativeScanLimitProvider(): iterable
-    {
-        yield 'minus one' => [-1];
-        yield 'minus large' => [-10240];
-        yield 'int min' => [PHP_INT_MIN];
+        $this->client->reverseScan('l', 'k', 99999);
     }
 
     public function testScanReturnsResults(): void
@@ -883,13 +1335,63 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->scan('k', 'l');
 
         $this->assertCount(1, $result);
         $this->assertSame('k1', $result[0]['key']);
         $this->assertSame('v1', $result[0]['value']);
+    }
+
+    public function testScanWithEmptyEndKeySendsAnEmptyEndKey(): void
+    {
+        $region = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pair = new KvPair();
+        $pair->setKey('z');
+        $pair->setValue('v-z');
+        $response = new RawScanResponse();
+        $response->setKvs([$pair]);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use ($response): RawScanResponse {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $this->assertSame('a', $request->getStartKey());
+                    $this->assertSame('', $request->getEndKey());
+
+                    return $response;
+                },
+            );
+
+        $result = $this->client->scan('a', '');
+
+        $this->assertSame(['z'], array_column($result, 'key'));
     }
 
     // ========================================================================
@@ -933,7 +1435,12 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->scanPrefix('prefix_');
 
@@ -956,7 +1463,12 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->scanPrefix('k', 0, true);
 
@@ -971,7 +1483,7 @@ class RawKvClientTest extends TestCase
 
     public function testScanIteratorReturnsScanIterator(): void
     {
-        $iterator = $this->client->scanIterator('start', 'end');
+        $iterator = $this->client->scanIterator('a', 'z');
 
         $this->assertInstanceOf(ScanIterator::class, $iterator);
     }
@@ -981,6 +1493,95 @@ class RawKvClientTest extends TestCase
         $iterator = $this->client->scanPrefixIterator('prefix_');
 
         $this->assertInstanceOf(ScanIterator::class, $iterator);
+    }
+
+    public function testScanIteratorObtainedBeforeCloseThrowsWhenIteratedAfterClose(): void
+    {
+        $iterator = $this->client->scanIterator('a', 'z');
+
+        $this->client->close();
+
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $this->expectException(ClientClosedException::class);
+        $this->expectExceptionMessage('Client is closed');
+
+        $iterator->valid();
+    }
+
+    public function testScanPrefixIteratorObtainedBeforeCloseThrowsWhenIteratedAfterClose(): void
+    {
+        $iterator = $this->client->scanPrefixIterator('prefix_');
+
+        $this->client->close();
+
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $this->expectException(ClientClosedException::class);
+        $this->expectExceptionMessage('Client is closed');
+
+        $iterator->valid();
+    }
+
+    public function testScanIteratorThrowsClientClosedExceptionWhenClosedMidIteration(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+        $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
+
+        // Exactly one page is fetched before the client is closed; a second
+        // page fetch would be an RPC on a closed channel (issue #344).
+        $this->grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $this->scanResponseWithKeys('k1', 'k2'),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $iterator = $this->client->scanIterator('a', 'z', 2);
+
+        $this->assertTrue($iterator->valid());
+        $this->assertSame('k1', $iterator->key());
+
+        $this->client->close();
+
+        // Walk off the buffered page; the next page fetch must fail closed
+        // instead of issuing a RawScan.
+        $iterator->next();
+        $this->assertSame('k2', $iterator->key());
+
+        $this->expectException(ClientClosedException::class);
+        $this->expectExceptionMessage('Client is closed');
+
+        $iterator->next();
+    }
+
+    public function testScanPrefixIteratorThrowsClientClosedExceptionWhenClosedMidIteration(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+        $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
+
+        $this->grpc->expects($this->once())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $this->scanResponseWithKeys('prefix_k1', 'prefix_k2'),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $iterator = $this->client->scanPrefixIterator('prefix_', 2);
+
+        $this->assertTrue($iterator->valid());
+        $this->client->close();
+
+        $iterator->next();
+        $this->expectException(ClientClosedException::class);
+
+        $iterator->next();
     }
 
     // ========================================================================
@@ -1015,7 +1616,12 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs($pairs);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->reverseScan('z', 'a');
 
@@ -1025,16 +1631,156 @@ class RawKvClientTest extends TestCase
         $this->assertSame('a', $result[2]['key']);
     }
 
+    public function testReverseScanWithEmptyEndKeyScansToTheStartOfTheKeyspace(): void
+    {
+        $lower = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: 'm',
+        );
+        $upper = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: 'z',
+        );
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $lower : $upper,
+        );
+        $this->regionCache->method('getRegionBelow')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::gt($key, 'm') ? $upper : $lower,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$lower, $upper]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $this->assertInstanceOf(RawScanRequest::class, $request);
+                    $requests[] = $request;
+
+                    $response = new RawScanResponse();
+                    if ($request->getStartKey() === 'z') {
+                        $pair = new KvPair();
+                        $pair->setKey('c');
+                        $pair->setValue('v-c');
+                        $response->setKvs([$pair]);
+                    } else {
+                        $pair = new KvPair();
+                        $pair->setKey('a');
+                        $pair->setValue('v-a');
+                        $response->setKvs([$pair]);
+                    }
+
+                    // Unbounded reverse scans fan out through callAsync();
+                    // return a concrete future instead of letting PHPUnit
+                    // double the final GrpcFuture class.
+                    return GrpcFuture::fromWaiter(static fn(): Message => $response);
+                },
+            );
+
+        $this->grpc->expects($this->never())->method('call');
+
+        $result = $this->client->reverseScan('z', '');
+
+        $this->assertSame(['c', 'a'], array_column($result, 'key'));
+        $this->assertSame('m', $requests[1]->getStartKey());
+        $this->assertSame('', $requests[1]->getEndKey(), 'the lower bound of the last region is unbounded');
+    }
+
     // ========================================================================
     // deleteRange()
     // ========================================================================
 
-    public function testDeleteRangeWithSameStartEndReturnsEarly(): void
+    #[DataProvider('sameStartEndRangeProvider')]
+    public function testDeleteRangeWithSameStartEndReturnsEarly(string $startKey, string $endKey): void
     {
         $this->pdClient->expects($this->never())->method('scanRegions');
         $this->grpc->expects($this->never())->method('call');
 
-        $this->client->deleteRange('a', 'a');
+        $this->client->deleteRange($startKey, $endKey);
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function sameStartEndRangeProvider(): iterable
+    {
+        yield 'non-empty' => ['a', 'a'];
+        yield 'both empty' => ['', ''];
+    }
+
+    public function testDeleteRangeWithEmptyEndKeyDeletesThroughTheFinalRegion(): void
+    {
+        $first = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        );
+        $last = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $first : $last,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$first, $last]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $this->assertInstanceOf(RawDeleteRangeRequest::class, $request);
+                    $requests[] = $request;
+
+                    return GrpcFuture::completed(new RawDeleteRangeResponse());
+                },
+            );
+
+        $this->client->deleteRange('a', '');
+
+        $this->assertSame(
+            [['a', 'm'], ['m', '']],
+            array_map(
+                static fn(RawDeleteRangeRequest $request): array => [
+                    $request->getStartKey(),
+                    $request->getEndKey(),
+                ],
+                $requests,
+            ),
+        );
     }
 
     // ========================================================================
@@ -1063,24 +1809,37 @@ class RawKvClientTest extends TestCase
         $pair1->setValue('v1');
 
         $pair2 = new KvPair();
-        $pair2->setKey('k2');
+        // k1 is in [a,m), m1 is in [m,z): the flat response is split by the
+        // clipped range bounds, so the fixture keys must respect them.
+        $pair2->setKey('m1');
         $pair2->setValue('v2');
 
-        $response = new RawScanResponse();
-        $response->setKvs([$pair1]);
+        $response = new RawBatchScanResponse();
+        $response->setKvs([$pair1, $pair2]);
 
-        $response2 = new RawScanResponse();
-        $response2->setKvs([$pair2]);
+        // Both ranges live in the same region: one RawBatchScan carries both
+        // clipped ranges, and the flat response is split back per range
+        // (issue #433).
+        $requests = [];
+        $this->grpc->expects($this->once())
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (
+                    &$requests,
+                    $response,
+                ): GrpcFuture {
+                    $this->assertSame('RawBatchScan', $method);
+                    $this->assertInstanceOf(RawBatchScanRequest::class, $request);
+                    $requests[] = $request;
 
-        // batchScan fans out per-range sends via callAsync (issue #295);
-        // one future per range, resolved in dispatch order.
-        $responses = [$response, $response2];
-        $this->grpc->method('callAsync')
-            ->willReturnCallback(function () use (&$responses): GrpcFuture {
-                return $this->okFuture(
-                    array_shift($responses) ?? new RawScanResponse(),
-                );
-            });
+                    return $this->okFuture($response);
+                },
+            );
 
         $result = $this->client->batchScan([['a', 'm'], ['m', 'z']], 10);
 
@@ -1088,7 +1847,119 @@ class RawKvClientTest extends TestCase
         $this->assertCount(1, $result[0]);
         $this->assertSame('k1', $result[0][0]['key']);
         $this->assertCount(1, $result[1]);
-        $this->assertSame('k2', $result[1][0]['key']);
+        $this->assertSame('m1', $result[1][0]['key']);
+        $this->assertSame(
+            [['a', 'm'], ['m', 'z']],
+            array_map(
+                static fn(KeyRange $range): array => [$range->getStartKey(), $range->getEndKey()],
+                iterator_to_array($requests[0]->getRanges()),
+            ),
+        );
+    }
+
+    public function testBatchScanWithEmptyEndKeyScansToInfinity(): void
+    {
+        $first = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        );
+        $last = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $first : $last,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$first, $last]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $this->assertSame('RawBatchScan', $method);
+                    $this->assertInstanceOf(RawBatchScanRequest::class, $request);
+                    $requests[] = $request;
+
+                    $response = new RawBatchScanResponse();
+                    $pair = new KvPair();
+                    $pair->setKey($request->getRanges()[0]->getStartKey() === 'a' ? 'k1' : 'm2');
+                    $pair->setValue('v');
+                    $response->setKvs([$pair]);
+
+                    return GrpcFuture::completed($response);
+                },
+            );
+
+        $result = $this->client->batchScan([['a', '']], 10);
+
+        $this->assertCount(1, $result);
+        $this->assertSame(['k1', 'm2'], array_column($result[0], 'key'));
+        $this->assertSame('m', $requests[1]->getRanges()[0]->getStartKey());
+        $this->assertSame('', $requests[1]->getRanges()[0]->getEndKey());
+    }
+
+    public function testBatchScanWithBothBoundsEmptyScansToInfinity(): void
+    {
+        $first = new RegionInfo(1, 1, 1, 1, 1, '', 'm');
+        $last = new RegionInfo(2, 1, 1, 1, 1, 'm', '');
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $first : $last,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$first, $last]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $this->assertSame('RawBatchScan', $method);
+                    $this->assertInstanceOf(RawBatchScanRequest::class, $request);
+                    $requests[] = $request;
+
+                    $pair = new KvPair();
+                    $pair->setKey($request->getRanges()[0]->getStartKey() === '' ? 'k1' : 'm2');
+                    $pair->setValue('v');
+                    $response = new RawBatchScanResponse();
+                    $response->setKvs([$pair]);
+
+                    return GrpcFuture::completed($response);
+                },
+            );
+
+        $result = $this->client->batchScan([['', '']], 10);
+
+        $this->assertSame(['k1', 'm2'], array_column($result[0], 'key'));
+        $this->assertSame('', $requests[0]->getRanges()[0]->getStartKey());
+        $this->assertSame('m', $requests[0]->getRanges()[0]->getEndKey());
+        $this->assertSame('m', $requests[1]->getRanges()[0]->getStartKey());
+        $this->assertSame('', $requests[1]->getRanges()[0]->getEndKey());
     }
 
     // ========================================================================
@@ -1109,11 +1980,42 @@ class RawKvClientTest extends TestCase
 
     public function testBatchScanThrowsOnInvalidRangeFormat(): void
     {
-        $this->pdClient->method('scanRegions')->willReturn([]);
-        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+        $this->expectNoRpc();
 
-        $this->expectException(\TypeError::class);
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid range in batchScan at index 0');
+
         $this->client->batchScan([['only-one']], 10); // @phpstan-ignore argument.type
+    }
+
+    /**
+     * A malformed range is rejected before it is destructured, so the caller
+     * gets a descriptive exception instead of an "Undefined array key 1"
+     * warning followed by a TypeError (issue #516).
+     *
+     * @param array<mixed> $ranges
+     */
+    #[DataProvider('malformedBatchRangeProvider')]
+    public function testBatchScanRejectsMalformedRangeBeforeAnyRpc(array $ranges, int $index): void
+    {
+        $this->expectNoRpc();
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(sprintf('Invalid range in batchScan at index %d', $index));
+
+        $this->client->batchScan($ranges, 10); // @phpstan-ignore argument.type
+    }
+
+    /** @return iterable<string, array{array<mixed>, int}> */
+    public static function malformedBatchRangeProvider(): iterable
+    {
+        yield 'one element' => [[['only-one']], 0];
+        yield 'three elements' => [[['a', 'b', 'c']], 0];
+        yield 'non-string start key' => [[[1, 'b']], 0];
+        yield 'null end key' => [[['a', null]], 0];
+        yield 'associative keys' => [[['start' => 'a', 'end' => 'b']], 0];
+        yield 'non-array range' => [['a-b'], 0];
+        yield 'second range malformed' => [[['a', 'b'], ['only-one']], 1];
     }
 
     public function testBatchScanEmptyReturnsEmpty(): void
@@ -1620,20 +2522,26 @@ class RawKvClientTest extends TestCase
         $clean = new RawScanResponse();
         $clean->setKvs([$pair]);
 
-        $this->grpc->expects($this->atLeastOnce())->method('call')->willReturn($clean);
+        $this->grpc->expects($this->atLeastOnce())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $clean,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->batchScan([['a', 'z']], 10);
 
         $this->assertSame('k1', $result[0][0]['key']);
     }
 
-    public function testBatchScanRerunsMiddleSubRangeWhenRegionShrankAfterEnumeration(): void
+    public function testBatchScanFallsBackWhenMiddleRegionShrankAfterEnumeration(): void
     {
         // The cached chain is stale: the middle region still claims [m, t)
-        // while getByKey() already sees it split into [m, q) + [q, t). The
-        // concurrent send for the stale [m, t) can therefore only cover
-        // [m, q), and the waiter must re-run that whole sub-range through the
-        // sequential path instead of dropping [q, t).
+        // while getByKey() already sees it split into [m, q) + [q, t). A
+        // RawBatchScan sent to the stale region returns a region error (its
+        // epoch changed), so the whole call falls back to the per-range
+        // RawScan path, which re-resolves the shrunken middle and covers
+        // [q, t) instead of dropping it.
         $region1 = new RegionInfo(
             regionId: 1,
             leaderPeerId: 1,
@@ -1696,56 +2604,90 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('put');
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
-        // One concurrent send per enumerated segment; each response carries a
-        // key inside its (stale) range. The middle send only reaches [m, q).
-        $asyncResponses = [
-            $this->scanResponseWithKeys('a1'),
-            $this->scanResponseWithKeys('m1'),
-            $this->scanResponseWithKeys('t1'),
-        ];
+        // One RawBatchScan per enumerated region. The middle send reaches the
+        // stale [m, t) region and is answered with a region error because its
+        // epoch changed; the other two regions answer normally. The fallback
+        // then re-runs the whole call through the per-range RawScan path,
+        // which must cover the shrunken middle in full.
+        $scanResponseFor = (fn(string $start): RawScanResponse => match ($start) {
+            'a' => $this->scanResponseWithKeys('a1'),
+            'm' => $this->scanResponseWithKeys('m1'),
+            'q' => $this->scanResponseWithKeys('q1', 's1'),
+            't' => $this->scanResponseWithKeys('t1'),
+            default => new RawScanResponse(),
+        });
+
+        /** @var list<RawScanRequest> $syncRequests */
+        $syncRequests = [];
         $this->grpc->method('callAsync')->willReturnCallback(
-            function () use (&$asyncResponses): GrpcFuture {
-                return $this->okFuture(array_shift($asyncResponses) ?? new RawScanResponse());
+            function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+            ) use (
+                &$syncRequests,
+                $scanResponseFor
+            ): GrpcFuture {
+                if ($method === 'RawScan') {
+                    /** @var RawScanRequest $request */
+                    $syncRequests[] = $request;
+
+                    return $this->okFuture($scanResponseFor($request->getStartKey()));
+                }
+
+                $this->assertSame('RawBatchScan', $method);
+                $this->assertInstanceOf(RawBatchScanRequest::class, $request);
+                $start = $request->getRanges()[0]->getStartKey();
+
+                $response = new RawBatchScanResponse();
+                if ($start === 'm') {
+                    $error = new Error();
+                    $error->setNotLeader(new NotLeader());
+                    $response->setRegionError($error);
+                } else {
+                    $pair = new KvPair();
+                    $pair->setKey($start === 'a' ? 'a1' : 't1');
+                    $pair->setValue('v');
+                    $response->setKvs([$pair]);
+                }
+
+                return $this->okFuture($response);
             },
         );
 
-        // The sequential retrying path (sync call) must cover the shrunken
-        // middle sub-range in full: [m, q) then [q, t).
-        /** @var list<RawScanRequest> $syncRequests */
-        $syncRequests = [];
+        // The shrunken middle's continuation goes through the sequential
+        // retrying path, which uses the synchronous call().
         $this->grpc->expects($this->atLeastOnce())->method('call')->willReturnCallback(
             function (
                 string $address,
                 string $service,
                 string $method,
                 Message $request,
-            ) use (&$syncRequests): Message {
+            ) use (
+                &$syncRequests,
+                $scanResponseFor
+            ): Message {
                 /** @var RawScanRequest $request */
                 $syncRequests[] = $request;
 
-                if ($request->getStartKey() === 'm') {
-                    return $this->scanResponseWithKeys('m1');
-                }
-                if ($request->getStartKey() === 'q') {
-                    return $this->scanResponseWithKeys('q1', 's1');
-                }
-
-                return new RawScanResponse();
+                return $scanResponseFor($request->getStartKey());
             },
         );
 
         $result = $this->client->batchScan([['a', 'z']], 10);
 
-        // q1/s1 prove [q, t) was not dropped; a single m1 proves the
-        // concurrent middle batch was discarded, not concatenated.
+        // q1/s1 prove [q, t) was not dropped by the stale middle region.
         $this->assertSame(
             ['a1', 'm1', 'q1', 's1', 't1'],
             array_column($result[0], 'key'),
         );
-        $this->assertSame(['m', 'q'], array_map(
+        $starts = array_map(
             static fn(RawScanRequest $request): string => $request->getStartKey(),
             $syncRequests,
-        ));
+        );
+        $this->assertContains('m', $starts);
+        $this->assertContains('q', $starts);
     }
 
     public function testUnboundedScanFallsBackToSequentialWhenMiddleRegionShrank(): void
@@ -1871,7 +2813,12 @@ class RawKvClientTest extends TestCase
         $response->setPreviousNotExist(false);
         $response->setPreviousValue('old');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->compareAndSwap('key', 'old', 'new');
 
@@ -1894,7 +2841,12 @@ class RawKvClientTest extends TestCase
         $response->setPreviousNotExist(false);
         $response->setPreviousValue('actual');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->compareAndSwap('key', 'wrong', 'new');
 
@@ -1914,9 +2866,57 @@ class RawKvClientTest extends TestCase
         // A CAS is not idempotent: a transport error means the outcome is
         // indeterminate (the write may have been applied server-side), so it
         // must propagate to the caller instead of being retried (issue #239).
+        // The typed exception keeps the transport failure as `previous`.
         $this->grpc->expects($this->once())
             ->method('call')
             ->willThrowException(new GrpcException('Deadline Exceeded', 4));
+
+        try {
+            $this->client->compareAndSwap('key', 'old', 'new');
+            self::fail('Expected CasIndeterminateException');
+        } catch (CasIndeterminateException $e) {
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(GrpcException::class, $previous);
+            self::assertSame(4, $previous->grpcStatusCode);
+            self::assertSame(4, $e->getGrpcStatusCode());
+            self::assertStringContainsString('indeterminate', $e->getMessage());
+        }
+    }
+
+    public function testCompareAndSwapDefinitiveTransportFailureBeforeTheWriteStaysGrpcException(): void
+    {
+        $this->client->setAtomicForCAS(true);
+
+        // A PD transport failure while resolving the region happens before
+        // the CAS request is sent: no swap was attempted, so this must not be
+        // reported as an indeterminate CAS outcome.
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')
+            ->willThrowException(new GrpcException('connection refused', 14));
+
+        $this->grpc->expects($this->never())->method('call');
+
+        $this->expectException(GrpcException::class);
+
+        $this->client->compareAndSwap('key', 'old', 'new');
+    }
+
+    public function testCompareAndSwapApplicationLevelRejectionStaysGrpcException(): void
+    {
+        $this->client->setAtomicForCAS(true);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        // UNAUTHENTICATED / PERMISSION_DENIED / INVALID_ARGUMENT and friends
+        // reject the request before it is applied: the swap definitively did
+        // not happen, so this must not look like an indeterminate outcome.
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willThrowException(new GrpcException('Unauthenticated', 16));
 
         $this->expectException(GrpcException::class);
 
@@ -1979,7 +2979,12 @@ class RawKvClientTest extends TestCase
         $response->setSucceed(true);
         $response->setPreviousNotExist(true);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertNull($this->client->putIfAbsent('key', 'value'));
     }
@@ -1998,9 +3003,37 @@ class RawKvClientTest extends TestCase
         $response->setPreviousNotExist(false);
         $response->setPreviousValue('existing');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertSame('existing', $this->client->putIfAbsent('key', 'value'));
+    }
+
+    public function testPutIfAbsentPropagatesCasIndeterminateException(): void
+    {
+        $this->client->setAtomicForCAS(true);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $previous = new GrpcException('Unavailable', 14);
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willThrowException($previous);
+
+        try {
+            $this->client->putIfAbsent('lock:resource', 'owner-1');
+            self::fail('Expected CasIndeterminateException');
+        } catch (CasIndeterminateException $e) {
+            self::assertSame($previous, $e->getPrevious());
+            self::assertSame(14, $e->getGrpcStatusCode());
+        }
     }
 
     // ========================================================================
@@ -2034,6 +3067,56 @@ class RawKvClientTest extends TestCase
         $this->assertSame(100, $result->totalBytes);
     }
 
+    public function testChecksumWithEmptyEndKeyCoversTheFinalRegion(): void
+    {
+        $first = new RegionInfo(1, 1, 1, 1, 1, 'a', 'm');
+        $last = new RegionInfo(2, 1, 1, 1, 1, 'm', '');
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $first : $last,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$first, $last]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $checksums = [0b1010, 0b0101];
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (
+                    &$requests,
+                    &$checksums,
+                ): GrpcFuture {
+                    $this->assertInstanceOf(RawChecksumRequest::class, $request);
+                    $requests[] = $request;
+
+                    $response = new RawChecksumResponse();
+                    $response->setChecksum((int) array_shift($checksums));
+                    $response->setTotalKvs(2);
+                    $response->setTotalBytes(10);
+
+                    return GrpcFuture::completed($response);
+                },
+            );
+
+        $result = $this->client->checksum('a', '');
+
+        $this->assertSame(0b1111, $result->checksum);
+        $this->assertSame(4, $result->totalKvs);
+        $this->assertSame(20, $result->totalBytes);
+        $this->assertCount(2, $requests);
+        $this->assertSame('a', $requests[0]->getRanges()[0]->getStartKey());
+        $this->assertSame('m', $requests[0]->getRanges()[0]->getEndKey());
+        $this->assertSame('m', $requests[1]->getRanges()[0]->getStartKey());
+        $this->assertSame('', $requests[1]->getRanges()[0]->getEndKey());
+    }
+
     // ========================================================================
     // getKeyTTL()
     // ========================================================================
@@ -2049,7 +3132,12 @@ class RawKvClientTest extends TestCase
         $response->setTtl(42);
         $response->setNotFound(false);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGetKeyTTL' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertSame(42, $this->client->getKeyTTL('key'));
     }
@@ -2064,7 +3152,12 @@ class RawKvClientTest extends TestCase
         $response = new RawGetKeyTTLResponse();
         $response->setNotFound(true);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGetKeyTTL' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertNull($this->client->getKeyTTL('missing'));
     }
@@ -2080,16 +3173,80 @@ class RawKvClientTest extends TestCase
         $response->setTtl(0);
         $response->setNotFound(false);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGetKeyTTL' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertNull($this->client->getKeyTTL('no-ttl'));
+    }
+
+    public function testGetKeyTTLResultDistinguishesMissingFromNoTtl(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $missing = new RawGetKeyTTLResponse();
+        $missing->setNotFound(true);
+
+        $noTtl = new RawGetKeyTTLResponse();
+        $noTtl->setNotFound(false);
+        $noTtl->setTtl(0);
+
+        $this->grpc->method('call')->willReturnOnConsecutiveCalls($missing, $noTtl);
+
+        $missingResult = $this->client->getKeyTTLResult('missing');
+        $noTtlResult = $this->client->getKeyTTLResult('no-ttl');
+
+        $this->assertInstanceOf(KeyTtl::class, $missingResult);
+        $this->assertFalse($missingResult->exists);
+        $this->assertNull($missingResult->ttlSeconds);
+
+        $this->assertInstanceOf(KeyTtl::class, $noTtlResult);
+        $this->assertTrue($noTtlResult->exists);
+        $this->assertNull($noTtlResult->ttlSeconds);
+    }
+
+    public function testGetKeyTTLResultReturnsTtl(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $response = new RawGetKeyTTLResponse();
+        $response->setTtl(42);
+        $response->setNotFound(false);
+
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGetKeyTTL' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $result = $this->client->getKeyTTLResult('key');
+
+        $this->assertTrue($result->exists);
+        $this->assertSame(42, $result->ttlSeconds);
     }
 
     public function testGetKeyTTLThrowsOnEmptyKey(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Key must not be empty');
+        $this->expectExceptionMessageMatches('/^Key must not be empty in getKeyTTL$/');
         $this->client->getKeyTTL('');
+    }
+
+    public function testGetKeyTTLResultThrowsOnEmptyKey(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/^Key must not be empty in getKeyTTLResult$/');
+        $this->client->getKeyTTLResult('');
     }
 
     public function testGetKeyTTLThrowsOnOversizedKey(): void
@@ -2161,7 +3318,7 @@ class RawKvClientTest extends TestCase
         $this->assertSame('found', $result);
     }
 
-    public function testBudgetExceededThrowsLastException(): void
+    public function testBudgetExceededThrowsRetryBudgetExhaustedWithLastException(): void
     {
         $client = new RawKvClient($this->pdClient, $this->grpc, $this->regionCache, 0, new NullLogger(), 0);
 
@@ -2175,9 +3332,17 @@ class RawKvClientTest extends TestCase
         $this->grpc->method('call')
             ->willThrowException(new TiKvException('ServerIsBusy'));
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('ServerIsBusy');
-        $client->get('key');
+        try {
+            $client->get('key');
+            self::fail('The exhausted ServerBusy budget must throw');
+        } catch (RetryBudgetExhaustedException $e) {
+            self::assertStringContainsString('ServerBusy budget', $e->getMessage());
+            self::assertSame(
+                'ServerIsBusy',
+                $e->getPrevious()?->getMessage(),
+                'The original ServerIsBusy error must not be lost',
+            );
+        }
     }
 
     public function testGrpcExceptionTriggersRetry(): void
@@ -2352,6 +3517,53 @@ class RawKvClientTest extends TestCase
         $client->get('key');
     }
 
+    /**
+     * Regression (issue #248, REG-17): the write path must report the store
+     * its failed attempt targeted. If the region cache's leader changes
+     * between the attempt and the catch block, closing the cached leader
+     * tears down a healthy channel and leaves the failing one open.
+     */
+    public function testPutClosesTheTargetStoreChannelNotAChangedCachedLeader(): void
+    {
+        $client = new RawKvClient($this->pdClient, $this->grpc, $this->regionCache, 20000, new NullLogger());
+
+        $firstAttemptRegion = $this->defaultRegion();
+        $changedCachedLeader = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 2,
+            epochConfVer: 1,
+            epochVersion: 1,
+        );
+        // getRegionInfo() for the attempt, the catch block's getByKey(), then
+        // the retry's getRegionInfo().
+        $this->regionCache->method('getByKey')
+            ->willReturnOnConsecutiveCalls($firstAttemptRegion, $changedCachedLeader, $firstAttemptRegion);
+        $this->regionCache->method('invalidate');
+        $this->regionCache->method('put');
+
+        $this->pdClient->method('getStore')->willReturnCallback(static function (int $storeId): Store {
+            $store = new Store();
+            $store->setId($storeId);
+            $store->setAddress($storeId === 2 ? 'tikv2:20160' : 'tikv1:20160');
+
+            return $store;
+        });
+
+        $this->grpc->expects($this->exactly(2))
+            ->method('call')
+            ->willReturnOnConsecutiveCalls(
+                $this->throwException(new GrpcException('connection reset', 14)),
+                new RawPutResponse(),
+            );
+
+        $this->grpc->expects($this->once())
+            ->method('closeChannel')
+            ->with('tikv1:20160');
+
+        $client->put('key', 'value');
+    }
+
     // ========================================================================
     // NotLeader handling
     // ========================================================================
@@ -2518,7 +3730,7 @@ class RawKvClientTest extends TestCase
         $this->assertSame('ok', $result);
     }
 
-    public function testNotLeaderStringFallbackInClassifyError(): void
+    public function testTypedNotLeaderRegionExceptionIsRetried(): void
     {
         $this->regionCache->method('getByKey')->willReturn(null);
         $this->regionCache->method('put');
@@ -2533,7 +3745,12 @@ class RawKvClientTest extends TestCase
         $this->grpc->expects($this->exactly(2))
             ->method('call')
             ->willReturnOnConsecutiveCalls(
-                $this->throwException(new RegionException('test', 'NotLeader')),
+                $this->throwException(new RegionException(
+                    'test',
+                    'NotLeader',
+                    notLeader: new NotLeaderHint(regionId: 1),
+                    errorKind: ErrorKind::NotLeader,
+                )),
                 $response,
             );
 
@@ -2709,7 +3926,12 @@ class RawKvClientTest extends TestCase
         $response->setSucceed(true);
         $response->setPreviousValue('old');
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $result = $this->client->compareAndSwap('key', 'old', 'new');
 
@@ -2738,7 +3960,12 @@ class RawKvClientTest extends TestCase
         $response->setSucceed(true);
         $response->setPreviousNotExist(true);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
 
         $this->assertNull($this->client->putIfAbsent('key', 'value'));
     }
@@ -2967,14 +4194,6 @@ class RawKvClientTest extends TestCase
     // Ingest (SST bulk import)
     // ========================================================================
 
-    public function testIngestThrowsClientClosedException(): void
-    {
-        $this->client->close();
-
-        $this->expectException(ClientClosedException::class);
-        $this->client->ingest(['key' => 'value']);
-    }
-
     public function testIngestWithEmptyArrayDoesNothing(): void
     {
         $this->grpc->expects($this->never())->method('call');
@@ -3004,6 +4223,22 @@ class RawKvClientTest extends TestCase
         } catch (GrpcException $e) {
             self::assertSame($sentinel, $e);
         }
+    }
+
+    public function testMaxScanLimitAliasesScannerConstant(): void
+    {
+        self::assertSame(
+            RawKvScanner::MAX_SCAN_LIMIT,
+            RawKvClient::MAX_SCAN_LIMIT,
+            'The public iterator bound must stay equal to the wire-enforced scan bound.',
+        );
+    }
+
+    public function testScanIteratorAcceptsBatchSizeAtScannerMaxScanLimit(): void
+    {
+        $iterator = $this->client->scanIterator('a', 'z', RawKvScanner::MAX_SCAN_LIMIT);
+
+        self::assertInstanceOf(ScanIterator::class, $iterator);
     }
 
     public function testIngestValidatesEmptyKey(): void

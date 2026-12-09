@@ -5,15 +5,26 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Client\Region;
 
 use Closure;
+use CrazyGoat\Proto\Errorpb\EpochNotMatch;
+use CrazyGoat\Proto\Metapb\Peer;
+use CrazyGoat\Proto\Metapb\Region;
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
+use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
+use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
+use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStoreAddressException;
+use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\StoreNotFoundException;
+use CrazyGoat\TiKV\Client\Exception\StoreUnavailableException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
+use CrazyGoat\TiKV\Client\RawKv\Dto\RegionInfoMapper;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use Psr\Log\LoggerInterface;
@@ -21,6 +32,18 @@ use Psr\Log\NullLogger;
 
 final readonly class RegionResolver
 {
+    /**
+     * Per-store circuit-breaker state shared by every retry executor that
+     * routes through this resolver (issue #424, GAP-10).
+     */
+    private StoreHealthTracker $storeHealth;
+
+    /**
+     * Address-to-store index used to attribute a transport failure to the
+     * store the failing RPC actually targeted (issue #424).
+     */
+    private StoreAddressIndex $storeAddresses;
+
     /**
      * Host names that grpc-core interprets as URI schemes when they appear
      * as the host part of a channel target (unix:20160 is a socket target,
@@ -73,6 +96,13 @@ final readonly class RegionResolver
     private const MAX_SCAN_PAGES = 1024;
 
     /**
+     * How many invalidated region IDs a store-unhealthy transition logs.
+     * The count is always logged; the ID list is only a bounded sample so a
+     * store leading thousands of regions does not emit a huge log record.
+     */
+    private const LOG_REGION_SAMPLE_SIZE = 5;
+
+    /**
      * @param string[] $allowedStoreHosts Exact hostnames, DNS suffixes
      *     (leading dot: matches the domain itself and any subdomain) or
      *     CIDR ranges the store host must match.
@@ -88,6 +118,19 @@ final readonly class RegionResolver
      *     allowlist path and applies the privilege-port guard (>= 1024) on
      *     the default PD-derived policy path; when set, the port must be
      *     listed in both paths. Ignored when $storeHostPolicy is set.
+     * @param CodecInterface|null $codec Codec for the region boundaries
+     *     carried by TiKV's EpochNotMatch payload (issue #246). PD answers
+     *     are decoded by the PdClient; this one is needed for regions that
+     *     never pass through PD. V1 TxnKV passes the memory-comparable
+     *     codec; V1 RawKV passes the passthrough `CodecV1(Mode::Raw)`. null
+     *     means the boundaries are already in user-key space: API V2's
+     *     ApiV2GrpcClient decodes every response region boundary before the
+     *     error reaches this class.
+     * @param StoreCacheInterface|null $storeCache Store-address cache to
+     *     drop on evidence that a cached address is wrong (issue #247).
+     *     Optional so hand-built resolvers and tests stay valid; when null
+     *     the address is re-resolved only when PdClient itself invalidates
+     *     its cache.
      */
     public function __construct(
         private PdClientInterface $pdClient,
@@ -98,10 +141,32 @@ final readonly class RegionResolver
         private LoggerInterface $logger = new NullLogger(),
         private array $pdEndpoints = [],
         private ?array $allowedStorePorts = null,
+        private ?CodecInterface $codec = null,
+        private ?StoreCacheInterface $storeCache = null,
+        /**
+         * Per-store health state. Null builds a tracker that reports to this
+         * resolver's metrics backend; callers that share a resolver across a
+         * client's components get one tracker per resolver, which is exactly
+         * the scope of one client's routing decisions (issue #424, GAP-10).
+         */
+        ?StoreHealthTracker $storeHealth = null,
+        ?StoreAddressIndex $storeAddresses = null,
     ) {
+        $this->storeHealth = $storeHealth ?? new StoreHealthTracker(metrics: $this->metrics);
+        $this->storeAddresses = $storeAddresses ?? new StoreAddressIndex();
     }
 
-    public function getRegionInfo(string $key): RegionInfo
+    /**
+     * Resolve the region that contains the given key.
+     *
+     * @param int|null $timeoutMs Deadline in milliseconds for the PD
+     *        `GetRegion` miss path; null uses the configured
+     *        TimeoutConfig::$pdTimeoutMs (issue #257)
+     *
+     * @throws GrpcException On transport error
+     * @throws TiKvException On PD error
+     */
+    public function getRegionInfo(string $key, ?int $timeoutMs = null): RegionInfo
     {
         $region = $this->regionCache->getByKey($key);
         if ($region instanceof RegionInfo) {
@@ -111,10 +176,159 @@ final readonly class RegionResolver
         }
 
         $this->metrics->regionCacheMiss('region_resolution');
-        $region = $this->pdClient->getRegion($key);
+        $region = $this->pdClient->getRegion($key, $timeoutMs);
+
+        // Issue #253 (REG-22): PD serves GetRegion from a possibly stale
+        // region tree, so during a split it can answer with a region that no
+        // longer covers the key. Caching it would poison the cache: the
+        // request then fails with a fatal KeyNotInRegion for the whole TTL.
+        // The answer is rejected as a retryable region miss instead, and
+        // nothing is cached.
+        if (!KeyOrder::inRange($key, $region->startKey, $region->endKey)) {
+            throw new RegionException(
+                'RegionResolver',
+                sprintf(
+                    'PD returned region %d that does not contain key %s',
+                    $region->regionId,
+                    KeyRedactor::redact($key),
+                ),
+                errorKind: ErrorKind::RegionNotFound,
+            );
+        }
+
         $this->regionCache->put($region);
 
         return $region;
+    }
+
+    /**
+     * Resolve the region that holds the greatest key strictly less than
+     * $key (issue #198).
+     *
+     * The descending counterpart of {@see self::getRegionInfo()}, used by a
+     * reverse scan to walk a range from its upper bound downwards. The cache
+     * answers the common case. On a miss, `GetRegion` returns the region
+     * containing $key; when $key sits on a region boundary that region starts
+     * at $key and lies *above* the reverse range, so `GetPrevRegion` steps to
+     * the adjacent region below it instead.
+     *
+     * Returns null only when there is no region below $key: the key is in the
+     * first region of the keyspace, or PD reports no adjacent region.
+     *
+     * @param int|null $timeoutMs Deadline in milliseconds for the PD lookups;
+     *        null uses the configured TimeoutConfig::$pdTimeoutMs (issue #257)
+     *
+     * @throws GrpcException On transport error
+     * @throws TiKvException On PD error
+     */
+    public function getRegionBelow(string $key, ?int $timeoutMs = null): ?RegionInfo
+    {
+        $cached = $this->regionCache->getRegionBelow($key);
+        if ($cached instanceof RegionInfo) {
+            $this->metrics->regionCacheHit('region_resolution');
+
+            return $cached;
+        }
+
+        $region = $this->getRegionInfo($key, $timeoutMs);
+        if (KeyOrder::lt($region->startKey, $key)) {
+            // $key is inside the region, so this region holds keys below it.
+            return $region;
+        }
+
+        $previous = $this->pdClient->getPrevRegion($key, $timeoutMs);
+        if ($previous instanceof RegionInfo) {
+            $this->regionCache->put($previous);
+        }
+
+        return $previous;
+    }
+
+    /**
+     * Map the regions carried by an EpochNotMatch error onto RegionInfo DTOs
+     * so a retry can refresh the cache without a PD round trip (issue #246).
+     *
+     * `metapb.Region` has no leader field, so each new region inherits the
+     * stale cached entry's leader store when that store is still one of its
+     * peers. The cached entry's leader is the store the request was routed
+     * to for a leader read (a replica read may have gone to a follower, but
+     * the cached leader is still the right seed), which is the same
+     * assumption client-go makes in `onRegionEpochNotMatch`; if the leader
+     * moved to a store that is not among the new region's peers, the payload
+     * is not usable and the caller falls back to PD. A same-ID region whose
+     * epoch is not strictly newer than the cached one is also rejected:
+     * `RegionCache::put()` would ignore it, and retrying with the same stale
+     * routing information can only loop.
+     *
+     * An empty array means "the payload cannot be used safely"; the caller
+     * keeps the existing invalidate-and-resolve-through-PD fallback. The
+     * mapping is all-or-nothing: a single undecodable or leaderless region
+     * rejects the payload rather than caching a partial layout.
+     *
+     * @return list<RegionInfo>
+     */
+    public function regionsFromEpochNotMatch(EpochNotMatch $payload, ?RegionInfo $staleRegion): array
+    {
+        if (!$staleRegion instanceof RegionInfo || $staleRegion->leaderStoreId === 0) {
+            return [];
+        }
+
+        $currentRegions = $payload->getCurrentRegions();
+        if (count($currentRegions) === 0) {
+            return [];
+        }
+
+        $regions = [];
+        try {
+            foreach ($currentRegions as $protoRegion) {
+                $leader = $this->leaderPeerOnStore($protoRegion, $staleRegion->leaderStoreId);
+                if (!$leader instanceof Peer) {
+                    return [];
+                }
+
+                $region = RegionInfoMapper::fromProto($protoRegion, $leader, $this->codec);
+                if ($region->leaderStoreId === 0) {
+                    return [];
+                }
+
+                if ($region->regionId === $staleRegion->regionId && !$this->isNewerEpoch($region, $staleRegion)) {
+                    return [];
+                }
+
+                $regions[] = $region;
+            }
+        } catch (\Throwable $e) {
+            // An undecodable boundary (malformed MCE group, key from another
+            // keyspace, …) must not replace the original region error. The
+            // caller invalidates and asks PD, which is the safe fallback.
+            $this->logger->warning('Ignoring EpochNotMatch current_regions: cannot map region payload', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+
+        return $regions;
+    }
+
+    private function leaderPeerOnStore(Region $region, int $storeId): ?Peer
+    {
+        foreach ($region->getPeers() as $peer) {
+            if ((int) $peer->getStoreId() === $storeId) {
+                return $peer;
+            }
+        }
+
+        return null;
+    }
+
+    private function isNewerEpoch(RegionInfo $region, RegionInfo $staleRegion): bool
+    {
+        if ($region->epochVersion !== $staleRegion->epochVersion) {
+            return $region->epochVersion > $staleRegion->epochVersion;
+        }
+
+        return $region->epochConfVer > $staleRegion->epochConfVer;
     }
 
     /**
@@ -183,10 +397,13 @@ final readonly class RegionResolver
      * rule).
      *
      * @param string[] $keys
+     * @param int|null $timeoutMs Deadline in milliseconds for the PD
+     *        `ScanRegions` lookups; null uses the configured
+     *        TimeoutConfig::$pdTimeoutMs (issue #257)
      * @return array<array-key, RegionInfo> key => region mapping
      * @throws TiKvException when any key cannot be mapped to a region
      */
-    public function batchResolveRegions(array $keys): array
+    public function batchResolveRegions(array $keys, ?int $timeoutMs = null): array
     {
         if ($keys === []) {
             return [];
@@ -225,7 +442,7 @@ final readonly class RegionResolver
 
         foreach ($runs as $run) {
             $maxKey = $run[count($run) - 1];
-            $regions = $this->scanRun($run[0], KeyOrder::successor($maxKey));
+            $regions = $this->scanRun($run[0], KeyOrder::successor($maxKey), $timeoutMs);
 
             foreach ($regions as $region) {
                 $this->cacheScannedRegion($region);
@@ -269,13 +486,13 @@ final readonly class RegionResolver
      *
      * @return list<RegionInfo> regions in ascending startKey order
      */
-    private function scanRun(string $startKey, string $endKey): array
+    private function scanRun(string $startKey, string $endKey, ?int $timeoutMs = null): array
     {
         $regions = [];
         $cursor = $startKey;
 
         for ($page = 0; $page < self::MAX_SCAN_PAGES; $page++) {
-            $batch = $this->pdClient->scanRegions($cursor, $endKey, self::SCAN_PAGE_SIZE);
+            $batch = $this->pdClient->scanRegions($cursor, $endKey, self::SCAN_PAGE_SIZE, $timeoutMs);
             if ($batch === []) {
                 break;
             }
@@ -420,6 +637,15 @@ final readonly class RegionResolver
 
     public function resolveStoreAddress(int $storeId): string
     {
+        if (!$this->storeHealth->isAvailable($storeId)) {
+            $this->logger->warning('Store is unhealthy, refusing to route', [
+                'storeId' => $storeId,
+                'unhealthyUntilMs' => $this->storeHealth->getUnhealthyUntilMs($storeId),
+            ]);
+
+            throw new StoreUnavailableException($storeId);
+        }
+
         $store = $this->pdClient->getStore($storeId);
         if (!$store instanceof Store) {
             throw new StoreNotFoundException($storeId);
@@ -433,6 +659,144 @@ final readonly class RegionResolver
         $this->validateStoreAddress($address, $storeId);
 
         return $address;
+    }
+
+    /**
+     * Record a successful RPC against a store (issue #424, GAP-10).
+     *
+     * A success clears the store's consecutive-failure counter. When the
+     * store was unhealthy — the normal half-open probe after its cooldown —
+     * it also emits the recovery transition and makes the store routable
+     * again.
+     */
+    public function recordStoreSuccess(int $storeId): void
+    {
+        if ($storeId <= 0) {
+            return;
+        }
+
+        $this->storeHealth->recordSuccess($storeId);
+    }
+
+    /**
+     * Record a failed RPC against a store (issue #424, GAP-10).
+     *
+     * The first failure that crosses the threshold marks the store unhealthy
+     * and drops every cached region whose leader is on that store, so the
+     * next resolution asks PD for a region with a different leader instead of
+     * retrying the dead one. Later failures during the cooldown only extend
+     * it; the invalidation runs once per healthy-to-unhealthy transition.
+     */
+    public function recordStoreFailure(int $storeId): void
+    {
+        if ($storeId <= 0) {
+            return;
+        }
+
+        if (!$this->storeHealth->recordFailure($storeId)) {
+            return;
+        }
+
+        $invalidatedRegionCount = 0;
+        $invalidatedRegionIdSample = [];
+        foreach ($this->regionCache->getCachedRegions() as $region) {
+            if ($region->leaderStoreId !== $storeId) {
+                continue;
+            }
+
+            $this->regionCache->invalidate($region->regionId, 'store_unhealthy');
+            $invalidatedRegionCount++;
+            if (count($invalidatedRegionIdSample) < self::LOG_REGION_SAMPLE_SIZE) {
+                $invalidatedRegionIdSample[] = $region->regionId;
+            }
+        }
+
+        $this->logger->warning('Store marked unhealthy, invalidated its leader regions', [
+            'storeId' => $storeId,
+            'invalidatedRegionCount' => $invalidatedRegionCount,
+            'invalidatedRegionIdSample' => $invalidatedRegionIdSample,
+        ]);
+    }
+
+    /**
+     * Whether a request may be routed to the store now (issue #424, GAP-10).
+     */
+    public function isStoreAvailable(int $storeId): bool
+    {
+        return $storeId <= 0 || $this->storeHealth->isAvailable($storeId);
+    }
+
+    /**
+     * The store a previously validated address belongs to, or null when the
+     * address was never resolved through this resolver (issue #424).
+     *
+     * The retry executor uses this to attribute a transport failure to the
+     * store the failing RPC actually targeted instead of the outer
+     * operation's target. An unknown address is not guessed: a PD endpoint,
+     * a synthetic test address, or a direct `GrpcClient` call must not demote
+     * a store.
+     */
+    public function storeIdForAddress(string $address): ?int
+    {
+        return $this->storeAddresses->storeIdForAddress($address);
+    }
+
+    /**
+     * Whether an address is one of the configured PD endpoints.
+     *
+     * A PD transport failure must never be recorded as a TiKV store failure
+     * (issue #424), even in the unlikely case where a store address collides
+     * with a PD endpoint.
+     */
+    public function isPdEndpointAddress(string $address): bool
+    {
+        return in_array($address, $this->pdEndpoints, true);
+    }
+
+    /**
+     * Whether any store has a failure recorded since its last success.
+     *
+     * The retry executor uses this to avoid resolving a store ID on the
+     * common success path when there is no failure state to reset.
+     */
+    public function hasTrackedStoreFailures(): bool
+    {
+        return $this->storeHealth->hasTrackedFailures();
+    }
+
+    /**
+     * Drop a store from the address cache so the next
+     * {@see resolveStoreAddress()} asks PD for a fresh `GetStore` instead of
+     * reusing a stale address (issue #247, REG-16).
+     *
+     * A `StoreNotMatch` region error or a transport failure against a store
+     * proves the cached address may be wrong: a rescheduled TiKV pod keeps
+     * the same store ID but can come back at a different address. Without
+     * this drop the entry survives for its whole TTL (660 s with the
+     * defaults) and every retry closes the channel to the dead endpoint and
+     * immediately reopens one to the same endpoint.
+     *
+     * A store ID <= 0 is ignored: an unset protobuf field must not evict an
+     * unrelated entry. `$reason` is logged only after a real drop, so a
+     * hand-built resolver without a store cache (or an ID that is not cached)
+     * does not log an invalidation that did not happen. `$reason` matches the
+     * cause next to the region invalidation reason.
+     */
+    public function invalidateStore(int $storeId, string $reason): void
+    {
+        if ($storeId <= 0 || !$this->storeCache instanceof StoreCacheInterface) {
+            return;
+        }
+        if (!$this->storeCache->get($storeId) instanceof Store) {
+            return;
+        }
+
+        $this->storeCache->invalidate($storeId);
+
+        $this->logger->info('Invalidated store address cache', [
+            'storeId' => $storeId,
+            'reason' => $reason,
+        ]);
     }
 
     /**
@@ -488,6 +852,11 @@ final readonly class RegionResolver
                 $storeId,
             ));
         }
+
+        // Remember the address for failure attribution (issue #424): a
+        // GrpcException carries the address, not the store ID, and the retry
+        // executor must not guess the store from the outer operation.
+        $this->storeAddresses->record($address, $storeId);
     }
 
     /**

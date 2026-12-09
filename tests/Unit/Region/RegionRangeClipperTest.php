@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\Region;
 
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionRangeClipper;
 use CrazyGoat\TiKV\Tests\Unit\Support\BinaryKeyVectors;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 #[CoversClass(RegionRangeClipper::class)]
@@ -18,6 +20,92 @@ final class RegionRangeClipperTest extends TestCase
     protected function setUp(): void
     {
         $this->clipper = new RegionRangeClipper();
+    }
+
+    // ========================================================================
+    // Range-order validation (issue #343)
+    // ========================================================================
+
+    #[DataProvider('validForwardRanges')]
+    public function testAssertForwardRangeOrderAcceptsNonReversedRanges(string $start, string $end): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        RegionRangeClipper::assertForwardRangeOrder($start, $end, 'scan');
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function validForwardRanges(): iterable
+    {
+        yield 'ordinary' => ['a', 'z'];
+        yield 'empty range' => ['a', 'a'];
+        yield 'unbounded end' => ['a', ''];
+        yield 'keyspace start' => ['', 'z'];
+        yield 'byte order, not numeric order' => ['100', '20'];
+    }
+
+    #[DataProvider('reversedForwardRanges')]
+    public function testAssertForwardRangeOrderRejectsReversedRanges(string $start, string $end): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid range in scan: start key must not sort after end key');
+
+        RegionRangeClipper::assertForwardRangeOrder($start, $end, 'scan');
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function reversedForwardRanges(): iterable
+    {
+        yield 'ordinary' => ['z', 'a'];
+        yield 'byte order, not numeric order' => ['20', '100'];
+    }
+
+    #[DataProvider('validReverseRanges')]
+    public function testAssertReverseRangeOrderAcceptsNonReversedRanges(string $start, string $end): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        RegionRangeClipper::assertReverseRangeOrder($start, $end, 'reverseScan');
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function validReverseRanges(): iterable
+    {
+        yield 'ordinary' => ['z', 'a'];
+        yield 'empty range' => ['a', 'a'];
+        yield 'both bounds empty' => ['', ''];
+        yield 'unbounded lower bound' => ['a', ''];
+        yield 'byte order, not numeric order' => ['20', '100'];
+    }
+
+    #[DataProvider('reversedReverseRanges')]
+    public function testAssertReverseRangeOrderRejectsReversedRanges(string $start, string $end): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid range in reverseScan: start key must not sort before end key');
+
+        RegionRangeClipper::assertReverseRangeOrder($start, $end, 'reverseScan');
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function reversedReverseRanges(): iterable
+    {
+        yield 'ordinary' => ['a', 'z'];
+        yield 'byte order, not numeric order' => ['100', '20'];
+    }
+
+    public function testAssertReverseRangeOrderRejectsAnEmptyUpperBoundWithASpecificMessage(): void
+    {
+        // Reverse scan has no +infinity upper-bound sentinel: '' sorts before
+        // every non-empty lower bound, so the range is reversed. The error
+        // names the empty upper bound instead of the generic ordering text
+        // (RAW-09, issue #194).
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            'Invalid range in reverseScan: an empty start key is not a valid upper bound',
+        );
+
+        RegionRangeClipper::assertReverseRangeOrder('', 'a', 'reverseScan');
     }
 
     // ========================================================================
@@ -248,6 +336,76 @@ final class RegionRangeClipperTest extends TestCase
         $results = iterator_to_array($this->clipper->clipReverse($regions, 'b', 'a'));
 
         $this->assertCount(0, $results);
+    }
+
+    // ========================================================================
+    // clipReverse – empty bounds (REG-23, issue #254)
+    // ========================================================================
+
+    public function testClipReverseRejectsAnEmptyStartKeyWithANonEmptyEndKey(): void
+    {
+        // An empty reverse upper bound is not +infinity: TiKV reads an empty
+        // start_key as the keyspace minimum and returns nothing. The public
+        // reverseScan() rejects it (RAW-09, #194); the clipper enforces the
+        // same contract so a direct caller cannot silently drop every region.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            'Invalid range in clipReverse: an empty start key is not a valid upper bound',
+        );
+
+        iterator_to_array($this->clipper->clipReverse(
+            [
+                $this->region('a', 'm', regionId: 1),
+                $this->region('m', 'z', regionId: 2),
+            ],
+            '',
+            'a',
+        ));
+    }
+
+    public function testClipReverseRejectsAnEmptyStartKeyBeforeExaminingAnyRegion(): void
+    {
+        // Validation is not conditional on the region list: an empty list must
+        // not turn an invalid request into a silent empty result either.
+        $this->expectException(InvalidArgumentException::class);
+
+        iterator_to_array($this->clipper->clipReverse([], '', 'a'));
+    }
+
+    public function testClipReverseEmptyEndKeyIsTheStartOfTheKeyspace(): void
+    {
+        // endKey '' is the keyspace start for reverse scan (not +infinity).
+        // Region 1 starts at '', so its clipped lower bound stays '' and the
+        // sub-range is yielded even though that bound is empty: the skip test
+        // compares it with the non-empty upper bound 'a', not with ''.
+        $regions = [
+            $this->region('m', 'z', regionId: 3),
+            $this->region('a', 'm', regionId: 2),
+            $this->region('', 'a', regionId: 1),
+        ];
+
+        $results = iterator_to_array($this->clipper->clipReverse($regions, 'm', ''));
+
+        $this->assertSame(
+            [
+                [2, 'm', 'a'],
+                [1, 'a', ''],
+            ],
+            $this->shape($results),
+        );
+    }
+
+    public function testClipReverseEmptyBoundsKeepTheDegenerateKeyspaceStartSubRange(): void
+    {
+        // The `$scanEnd !== ''` skip guard is only reachable for a direct
+        // clipReverse('', ''): the region that starts at the keyspace start
+        // yields the degenerate ('', ''] sub-range. Without the guard the
+        // range would look empty and the region would be dropped. The public
+        // reverseScan('', '') short-circuits before the clipper (#343), so
+        // this is the seam that owns the guard for direct callers.
+        $results = iterator_to_array($this->clipper->clipReverse([$this->region('', 'a')], '', ''));
+
+        $this->assertSame([[1, '', '']], $this->shape($results));
     }
 
     // ========================================================================

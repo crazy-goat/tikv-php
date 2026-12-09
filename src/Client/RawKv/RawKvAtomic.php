@@ -6,18 +6,24 @@ namespace CrazyGoat\TiKV\Client\RawKv;
 
 use CrazyGoat\Proto\Kvrpcpb\RawCASRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawCASResponse;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
+use CrazyGoat\TiKV\Client\Grpc\GrpcStatusCode;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
-use CrazyGoat\TiKV\Client\Retry\BackoffType;
-use CrazyGoat\TiKV\Client\Retry\ErrorClassifier;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -29,6 +35,10 @@ final readonly class RawKvAtomic
         private TimeoutConfig $timeoutConfig,
         private LoggerInterface $logger = new NullLogger(),
         private ?SlowLogConfig $slowLogConfig = null,
+        /** Optional Context control fields applied to every request (issue #426). */
+        private ?RequestContextOptions $requestContext = null,
+        /** Resource-control metadata carried on every request (issue #427). */
+        private ResourceControl $resourceControl = new ResourceControl(),
     ) {
     }
 
@@ -45,16 +55,30 @@ final readonly class RawKvAtomic
         // transport error would re-send the CAS against the new state and
         // report a false failure (issue #239). Region errors (NotLeader,
         // EpochNotMatch, …) are rejected *before* the write is proposed and
-        // remain safe to retry; every GrpcException (DEADLINE_EXCEEDED,
-        // UNAVAILABLE, …) leaves the outcome indeterminate and is rethrown
-        // from the classifier so it propagates to the caller un-retried.
-        $classifier = static function (TiKvException $e): ?BackoffType {
+        // remain safe to retry. A transport error on the RawCompareAndSwap
+        // RPC itself leaves the outcome indeterminate; it is wrapped in
+        // CasIndeterminateException at the call site, with the GrpcException
+        // preserved as `previous`.
+        //
+        // A GrpcException from region or store resolution (PD unreachable)
+        // is definitive — the request was never sent — so it is rethrown
+        // unchanged instead of being reported as an indeterminate swap.
+        // The fatal verdict runs the executor's own fatal path, which also
+        // closes a broken channel (issue #534).
+        $classifier = static function (TiKvException $e): RetryVerdict {
             if ($e instanceof GrpcException) {
-                throw $e;
+                return RetryVerdict::fatal();
             }
 
-            return ErrorClassifier::classify($e);
+            // No opinion on everything else: fall through to the executor's
+            // client-level classifier (issue #719) and then the built-in
+            // classification. Returning ErrorClassifier::classify() here
+            // would be a per-call verdict and would shadow
+            // options['retryClassifier'] for CAS/putIfAbsent.
+            return RetryVerdict::pass();
         };
+
+        $targetStoreId = null;
 
         return $retryExecutor->execute($key, function () use (
             $key,
@@ -62,12 +86,21 @@ final readonly class RawKvAtomic
             $newValue,
             $ttl,
             $columnFamily,
+            &$targetStoreId,
         ): CasResult {
+            // Reset per attempt: a failure inside getRegionInfo() must not
+            // report the previous attempt's store (issue #197, #434).
+            $targetStoreId = null;
             $region = $this->regionResolver->getRegionInfo($key);
+            $targetStoreId = $region->leaderStoreId;
             $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
             $request = new RawCASRequest();
-            $request->setContext(RegionContextFactory::fromRegionInfo($region));
+            $request->setContext(RegionContextFactory::fromRegionInfo(
+                $region,
+                requestContext: $this->requestContext,
+                resourceControl: $this->resourceControl,
+            ));
             $request->setKey($key);
             $request->setValue($newValue);
 
@@ -85,14 +118,36 @@ final readonly class RawKvAtomic
                 $request->setCf($columnFamily);
             }
 
-            $response = $this->measure('write', $key, fn(): RawCASResponse => $this->grpc->call(
-                $address,
-                'tikvpb.Tikv',
-                'RawCompareAndSwap',
-                $request,
-                RawCASResponse::class,
-                $this->timeoutConfig->writeTimeoutMs,
-            ));
+            try {
+                $response = $this->measure(SlowLogOperation::Write, $key, fn(): RawCASResponse => $this->grpc->call(
+                    $address,
+                    'tikvpb.Tikv',
+                    'RawCompareAndSwap',
+                    $request,
+                    RawCASResponse::class,
+                    $this->timeoutConfig->writeTimeoutMs,
+                ));
+            } catch (GrpcException $e) {
+                if (!$this->isIndeterminateTransportFailure($e)) {
+                    // The server rejected the request before applying it (bad
+                    // credentials, invalid argument, resource exhaustion, …):
+                    // the swap definitively did not happen.
+                    throw $e;
+                }
+
+                // The request may have been applied and its response lost, so
+                // the outcome is indeterminate. Do not retry, and do not let
+                // a bare transport exception look like a definitive failure.
+                throw new CasIndeterminateException(
+                    sprintf(
+                        'RawCompareAndSwap failed at the transport level for key %s;'
+                        . ' the swap outcome is indeterminate. Re-read the key to'
+                        . ' determine whether the write was applied',
+                        KeyRedactor::redact($key),
+                    ),
+                    $e,
+                );
+            }
             /** @var RawCASResponse $response */
             RegionErrorHandler::check($response);
 
@@ -105,7 +160,41 @@ final readonly class RawKvAtomic
                 swapped: $response->getSucceed(),
                 previousValue: $response->getPreviousNotExist() ? null : $response->getPreviousValue(),
             );
-        }, $classifier);
+        }, $classifier, targetStoreId: static function () use (&$targetStoreId): ?int {
+            return $targetStoreId;
+        });
+    }
+
+    /**
+     * Whether a gRPC failure on the CAS request leaves the outcome unknown.
+     *
+     * A status that rejects the request before it is applied is definitive:
+     * the swap did not happen, and reporting it as indeterminate would push
+     * the caller into an unnecessary re-read (or, worse, a lock owner to
+     * believe it may hold a lock it never acquired). The remaining statuses —
+     * a lost response, a deadline, a reset connection, an internal or unknown
+     * error, an unrecognised code — can arrive after the server applied the
+     * write, so they are indeterminate.
+     */
+    private function isIndeterminateTransportFailure(GrpcException $e): bool
+    {
+        $status = GrpcStatusCode::tryFrom($e->grpcStatusCode);
+
+        return !in_array(
+            $status,
+            [
+                GrpcStatusCode::InvalidArgument,
+                GrpcStatusCode::NotFound,
+                GrpcStatusCode::AlreadyExists,
+                GrpcStatusCode::PermissionDenied,
+                GrpcStatusCode::ResourceExhausted,
+                GrpcStatusCode::FailedPrecondition,
+                GrpcStatusCode::OutOfRange,
+                GrpcStatusCode::Unimplemented,
+                GrpcStatusCode::Unauthenticated,
+            ],
+            true,
+        );
     }
 
     /**
@@ -116,30 +205,8 @@ final readonly class RawKvAtomic
      * @param callable(): T $fn
      * @return T
      */
-    private function measure(string $operation, string $key, callable $fn): mixed
+    private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $fn();
-        }
-
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
-            return $fn();
-        }
-
-        $start = hrtime(true);
-        try {
-            return $fn();
-        } finally {
-            $durationMs = (hrtime(true) - $start) / 1_000_000;
-            if ($durationMs > $threshold) {
-                $this->logger->warning('Slow TiKV operation', [
-                    'operation' => $operation,
-                    'key' => \CrazyGoat\TiKV\Client\Util\KeyRedactor::redact($key),
-                    'duration_ms' => round($durationMs, 2),
-                    'threshold_ms' => $threshold,
-                ]);
-            }
-        }
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
     }
 }

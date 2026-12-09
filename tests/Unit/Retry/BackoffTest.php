@@ -6,6 +6,7 @@ namespace CrazyGoat\TiKV\Tests\Unit\Retry;
 
 use CrazyGoat\TiKV\Client\Retry\Backoff;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class BackoffTest extends TestCase
@@ -103,6 +104,32 @@ class BackoffTest extends TestCase
         }
     }
 
+    /**
+     * Issue #296 (PERF-09): NotLeader is fleet-correlated — every worker
+     * holding the region sees the same leader transfer — so its backoff must
+     * be jittered, not the deterministic 2, 4, 8, ... ms schedule. The fix
+     * shipped with #242 (equal jitter on every backoff type); this pins the
+     * audit's acceptance criterion explicitly for NotLeader.
+     */
+    public function testNotLeaderSleepIsJitteredWithinEqualJitterRange(): void
+    {
+        $this->assertTrue(BackoffType::NotLeader->equalJitter());
+
+        for ($attempt = 0; $attempt < 12; $attempt++) {
+            $expo = min(BackoffType::NotLeader->capMs(), BackoffType::NotLeader->baseMs() * (1 << $attempt));
+            $values = [];
+
+            for ($i = 0; $i < 50; $i++) {
+                $sleep = BackoffType::NotLeader->sleepMs($attempt);
+                $this->assertGreaterThanOrEqual(intdiv($expo, 2), $sleep, "attempt {$attempt}");
+                $this->assertLessThanOrEqual($expo, $sleep, "attempt {$attempt}");
+                $values[$sleep] = true;
+            }
+
+            $this->assertGreaterThan(1, count($values), "attempt {$attempt} must not be deterministic");
+        }
+    }
+
     // Issue #241 (REG-10): EpochNotMatch must sleep a non-zero, jittered
     // interval — the same values as client-go's BoEpochNotMatch.
 
@@ -138,5 +165,36 @@ class BackoffTest extends TestCase
         // equal jitter: [cap/2, cap]
         $this->assertGreaterThanOrEqual(250, $sleep);
         $this->assertLessThanOrEqual(500, $sleep);
+    }
+
+    // Issue #444 (DIV-08): the missing client-go backoffer types are now
+    // part of the public taxonomy, with the same base/cap values as
+    // client-go's runtime curves. BoTxnLockFast's base comes from
+    // vars.BackoffLockFast (DefBackoffLockFast = 10 ms), not from the
+    // NewBackoffFnCfg argument, and its cap is 3000 ms.
+    //
+    // Jitter is intentionally not asserted here: client-go uses NoJitter for
+    // BoTxnNotFound and BoCommitTSLag, while PHP currently applies equal
+    // jitter to every BackoffType. The parity below is base/cap only rather
+    // than silently advertised as full parity.
+
+    /**
+     * @return array<string, array{BackoffType, int, int}>
+     */
+    public static function provideClientGoParityBackoffTypes(): array
+    {
+        return [
+            'BoTxnLockFast' => [BackoffType::TxnLockFast, 10, 3000],
+            'BoTxnNotFound' => [BackoffType::TxnNotFound, 2, 500],
+            'BoCommitTSLag' => [BackoffType::CommitTSLag, 2, 500],
+            'BoPDRPC' => [BackoffType::PDRpc, 500, 3000],
+        ];
+    }
+
+    #[DataProvider('provideClientGoParityBackoffTypes')]
+    public function testClientGoParityBackoffType(BackoffType $type, int $baseMs, int $capMs): void
+    {
+        $this->assertSame($baseMs, $type->baseMs());
+        $this->assertSame($capMs, $type->capMs());
     }
 }

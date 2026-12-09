@@ -14,6 +14,7 @@ use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -79,28 +80,41 @@ class RetryExecutorTest extends TestCase
     // Total backoff budget exhaustion (non-ServerBusy errors)
     // ========================================================================
 
-    public function testTotalBackoffBudgetExhaustedThrowsOriginalException(): void
+    public function testTotalBackoffBudgetExhaustedThrowsRetryBudgetExhausted(): void
     {
         $executor = $this->createExecutor(
             maxBackoffMs: 10, // very small budget
             serverBusyBudgetMs: 10000,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::RegionMiss;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss);
 
         // RegionMiss: baseMs=2, capMs=500, equal jitter (issue #242), so each
         // sleep is drawn from [expo/2, expo]: 1-2, 2-4, 4-8 ms.
         // Worst-case spend 2+4+8=14 > 10 exhausts the budget; even in the
         // best case (1+2+4=7) the next attempt adds 8-16 ms and crosses 10,
-        // so the budget is always exhausted and the original error rethrown.
-        $operation = function (): void {
-            throw new TiKvException('test error');
+        // so the budget is always exhausted.
+        $lastError = null;
+        $operation = function () use (&$lastError): void {
+            $lastError = new TiKvException('test error');
+            throw $lastError;
         };
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('test error');
+        $caught = null;
+        try {
+            $executor->execute('test_key', $operation, $classifier);
+        } catch (RetryBudgetExhaustedException $e) {
+            $caught = $e;
+        }
 
-        $executor->execute('test_key', $operation, $classifier);
+        $this->assertInstanceOf(RetryBudgetExhaustedException::class, $caught);
+        $this->assertSame($lastError, $caught->getPrevious());
+        $this->assertSame('test error', $caught->getPrevious()?->getMessage());
+        $this->assertGreaterThan(10, $caught->elapsedOrBackoffMs());
+        $this->assertGreaterThanOrEqual(1, $caught->attempts());
+        $this->assertStringContainsString('Retry backoff budget (10 ms) exhausted', $caught->getMessage());
+        $this->assertStringNotContainsString('test_key', $caught->getMessage());
+        $this->assertSame('test_key', $caught->getRawKey());
     }
 
     public function testTotalBackoffBudgetExhaustionLogsError(): void
@@ -116,7 +130,7 @@ class RetryExecutorTest extends TestCase
             logger: $logger,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::RegionMiss;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss);
 
         $operation = function (): void {
             throw new TiKvException('test error');
@@ -142,7 +156,7 @@ class RetryExecutorTest extends TestCase
             maxBackoffMs: 6, // RegionMiss backoff 2, 4: two retries fit (2+4=6), three do not
             serverBusyBudgetMs: 10000,
         );
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::RegionMiss;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss);
 
         $calls = 0;
         // A fresh operation per execute() call: fails its first two attempts
@@ -161,12 +175,12 @@ class RetryExecutorTest extends TestCase
             };
         };
 
-        // First call: exhausts its budget (2+4+8=14 > 6) and rethrows.
+        // First call: exhausts its budget (2+4+8=14 > 6) and throws.
         try {
             $executor->execute('test_key', $operationFactory(true), $classifier);
             $this->fail('Expected first execute() to exhaust the budget');
-        } catch (TiKvException $e) {
-            $this->assertSame('test error', $e->getMessage());
+        } catch (RetryBudgetExhaustedException $e) {
+            $this->assertSame('test error', $e->getPrevious()?->getMessage());
         }
         $this->assertSame(3, $calls);
 
@@ -207,7 +221,7 @@ class RetryExecutorTest extends TestCase
             serverBusyBudgetMs: 100, // below the minimum ServerBusy sleep (~1000ms)
             logger: $logger,
         );
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::ServerBusy;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
         $operation = function (): never {
             throw new TiKvException('server busy');
@@ -216,10 +230,10 @@ class RetryExecutorTest extends TestCase
         for ($i = 0; $i < 3; $i++) {
             try {
                 // The never-returning operation always throws; the budget
-                // check then rethrows it after one ServerBusy sleep.
+                // check then wraps it after one ServerBusy sleep.
                 $executor->execute('test_key', $operation, $classifier);
-            } catch (TiKvException $e) {
-                $this->assertSame('server busy', $e->getMessage());
+            } catch (RetryBudgetExhaustedException $e) {
+                $this->assertSame('server busy', $e->getPrevious()?->getMessage());
             }
         }
 
@@ -239,7 +253,7 @@ class RetryExecutorTest extends TestCase
     // ServerBusy budget exhaustion
     // ========================================================================
 
-    public function testServerBusyBudgetExhaustedThrowsOriginalException(): void
+    public function testServerBusyBudgetExhaustedThrowsRetryBudgetExhausted(): void
     {
         $executor = $this->createExecutor(
             maxBackoffMs: 10000,
@@ -249,16 +263,28 @@ class RetryExecutorTest extends TestCase
         // ServerBusy: baseMs=2000, equalJitter=true
         // attempt 0: sleepMs = 1000 + random_int(0, 1000), so >= 1000
         // serverBusyBackoffMs = 0 + >=1000 > 100 → throw on first retry
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::ServerBusy;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
-        $operation = function (): void {
-            throw new TiKvException('server busy');
+        $lastError = null;
+        $operation = function () use (&$lastError): void {
+            $lastError = new TiKvException('server busy');
+            throw $lastError;
         };
 
-        $this->expectException(TiKvException::class);
-        $this->expectExceptionMessage('server busy');
+        $caught = null;
+        try {
+            $executor->execute('test_key', $operation, $classifier);
+        } catch (RetryBudgetExhaustedException $e) {
+            $caught = $e;
+        }
 
-        $executor->execute('test_key', $operation, $classifier);
+        $this->assertInstanceOf(RetryBudgetExhaustedException::class, $caught);
+        $this->assertSame($lastError, $caught->getPrevious());
+        $this->assertSame(0, $caught->attempts());
+        $this->assertGreaterThan(100, $caught->elapsedOrBackoffMs());
+        $this->assertStringContainsString('ServerBusy budget (100 ms) exhausted', $caught->getMessage());
+        $this->assertStringNotContainsString('test_key', $caught->getMessage());
+        $this->assertSame('test_key', $caught->getRawKey());
     }
 
     public function testServerBusyBudgetExhaustionLogsError(): void
@@ -274,7 +300,7 @@ class RetryExecutorTest extends TestCase
             logger: $logger,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::ServerBusy;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
         $operation = function (): void {
             throw new TiKvException('server busy');
@@ -299,7 +325,7 @@ class RetryExecutorTest extends TestCase
             maxAttempts: 2,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::None;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         $operation = function (): void {
             throw new TiKvException('test error');
@@ -319,7 +345,7 @@ class RetryExecutorTest extends TestCase
             maxAttempts: 3,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::None;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         $lastError = new TiKvException('last error message');
         $operation = function () use ($lastError): void {
@@ -360,7 +386,7 @@ class RetryExecutorTest extends TestCase
             maxAttempts: 2,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::None;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
         $rawKey = 'user_email:alice@example.com';
 
         $operation = function (): void {
@@ -397,7 +423,7 @@ class RetryExecutorTest extends TestCase
         );
 
         // Use None backoff (sleepMs=0) so the loop iterates without delay
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::None;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         $operation = function (): void {
             throw new TiKvException('test error');
@@ -424,7 +450,7 @@ class RetryExecutorTest extends TestCase
             deadlineMs: 1,
         );
 
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::None;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
         $rawKey = 'user_email:alice@example.com';
 
         $operation = function (): void {
@@ -472,9 +498,9 @@ class RetryExecutorTest extends TestCase
             throw new TiKvException('CustomError');
         };
 
-        $classifier = function (TiKvException $e): \CrazyGoat\TiKV\Client\Retry\BackoffType {
+        $classifier = function (TiKvException $e): \CrazyGoat\TiKV\Client\Retry\RetryVerdict {
             $this->assertStringContainsString('CustomError', $e->getMessage());
-            return BackoffType::ServerBusy;
+            return RetryVerdict::retry(BackoffType::ServerBusy);
         };
 
         $this->expectException(RetryBudgetExhaustedException::class);
@@ -612,7 +638,7 @@ class RetryExecutorTest extends TestCase
         // calls (worst case 62+2=64 > 63), so this detects carry-over
         // probabilistically while the "second call succeeds" invariant below
         // holds deterministically.
-        $classifier = fn(TiKvException $e): BackoffType => BackoffType::RegionMiss;
+        $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss);
 
         $firstCalls = 0;
         $firstResult = $executor->execute('first_key', function () use (&$firstCalls): string {
@@ -665,9 +691,8 @@ class RetryExecutorTest extends TestCase
                 $attempts++;
                 throw new TiKvException('EpochNotMatch something');
             });
-        } catch (TiKvException) {
-            // Budget exhaustion rethrows the ORIGINAL error (not
-            // RetryBudgetExhaustedException) for sleep-budget classes.
+        } catch (RetryBudgetExhaustedException) {
+            // Budget exhaustion throws the same type as the other paths.
         }
 
         $elapsedMs = (int) (microtime(true) * 1000) - $startMs;

@@ -20,10 +20,35 @@ interface PdClientInterface
      * requests. Throws a {@see TiKvException} so the failure is visible
      * rather than corrupting the region cache.
      *
+     * @param int|null $timeoutMs Deadline in milliseconds for the `GetRegion`
+     *                            RPC; null means the configured
+     *                            TimeoutConfig::$pdTimeoutMs (issue #257)
+     *
      * @throws GrpcException On transport error
      * @throws TiKvException On PD error, or when PD returns no region
      */
-    public function getRegion(string $key): RegionInfo;
+    public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo;
+
+    /**
+     * Get the region immediately before the region that contains the given
+     * key.
+     *
+     * PD's `GetPrevRegion` is the backwards counterpart of
+     * {@see self::getRegion()}: it resolves the adjacent region whose end key
+     * is the start key of the region containing `$key`. A reverse scan uses
+     * it to walk a range from its upper bound downwards without enumerating
+     * the whole range up front (issue #198). Returns null when there is no
+     * adjacent region below — the key is in the first region of the keyspace,
+     * or PD reports a gap.
+     *
+     * @param int|null $timeoutMs Deadline in milliseconds for the
+     *                            `GetPrevRegion` RPC; null means the configured
+     *                            TimeoutConfig::$pdTimeoutMs (issue #257)
+     *
+     * @throws GrpcException On transport error
+     * @throws TiKvException On PD error
+     */
+    public function getPrevRegion(string $key, ?int $timeoutMs = null): ?RegionInfo;
 
     /**
      * Resolve a keyspace name to its numeric ID through PD.
@@ -44,12 +69,15 @@ interface PdClientInterface
     /**
      * Scan all regions covering the key range [startKey, endKey).
      *
+     * @param int|null $timeoutMs Deadline in milliseconds for the
+     *                            `ScanRegions` RPC; null means the configured
+     *                            TimeoutConfig::$pdTimeoutMs (issue #257)
      * @return RegionInfo[]
      *
      * @throws GrpcException On transport error
      * @throws TiKvException On PD error
      */
-    public function scanRegions(string $startKey, string $endKey, int $limit = 0): array;
+    public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array;
 
     /**
      * Get all stores from PD.
@@ -161,8 +189,10 @@ interface PdClientInterface
      * Probe PD connectivity and learn the cluster ID.
      *
      * Issues a `GetMembers` RPC and returns the learned cluster ID, or null
-     * if the response carried no cluster ID header. Suitable as a health
-     * check: no user data is looked up and no "no region" failure can occur.
+     * if the response carried no cluster ID header or reported `0`. When an
+     * expected cluster ID is configured, a response without a cluster ID
+     * header throws instead of returning null. Suitable as a health check: no
+     * user data is looked up and no "no region" failure can occur.
      *
      * @throws GrpcException On transport error
      * @throws TiKvException On PD-level error
@@ -174,7 +204,16 @@ interface PdClientInterface
      *
      * Called by TimestampOracle and PdClient itself when the cluster ID
      * is discovered during a cluster-id mismatch retry or from a response
-     * header. Idempotent.
+     * header. Idempotent for the same value. When the client was built with
+     * an expected cluster ID (issue #308, SEC-05), a different value throws a
+     * {@see TiKvException} instead of replacing the configured identity; a
+     * value that differs from an already-established ID throws too, and a
+     * non-positive value (including the proto3 default `0`) is rejected
+     * (issue #250, REG-19).
+     *
+     * @throws InvalidArgumentException when $clusterId is not positive
+     * @throws TiKvException when $clusterId differs from the expected or the
+     *         already-established cluster ID
      */
     public function setClusterId(int $clusterId): void;
 

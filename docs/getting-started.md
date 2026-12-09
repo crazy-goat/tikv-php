@@ -101,10 +101,26 @@ and restart PHP-FPM (or your web server).
 
 ## Installation
 
-Install the TiKV PHP Client via Composer:
+The package is not published on Packagist yet, so Composer has to be told
+where to find it. Add the repository to the `repositories` section of your
+project's `composer.json`:
+
+```json
+{
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/crazy-goat/tikv-php"
+        }
+    ]
+}
+```
+
+Then require the package with the current release constraint (see
+[Which version to require](../README.md#which-version-to-require)):
 
 ```bash
-composer require crazy-goat/tikv-client
+composer require crazy-goat/tikv-client:~0.14.0
 ```
 
 This will install the client and its dependencies:
@@ -130,7 +146,11 @@ make up
 make logs
 ```
 
-This starts a 3-node TiKV cluster with PD (Placement Driver).
+This starts a 3-node TiKV cluster with PD (Placement Driver). The published PD and TiKV
+ports are bound to `127.0.0.1` only: the development cluster has no authentication or
+transport security, so it is deliberately unreachable from other hosts. Use
+`127.0.0.1:2379` (or `localhost:2379`) as the PD endpoint; connecting from another
+machine requires an SSH tunnel (issue #318, SEC-15).
 
 ### Option 2: Using Existing TiKV Cluster
 
@@ -257,11 +277,11 @@ $client->batchDelete(['k1', 'k2']);
 
 ```php
 // Range scan [startKey, endKey). limit: 0 (the default) returns the whole
-// range: the client pages internally and buffers every row, guarded by
-// options['maxScanRows'] (default 100000).
+// range: the client pages internally at MAX_SCAN_LIMIT (10240) rows per RPC
+// and buffers every row, guarded by options['maxScanRows'] (default 100000).
 $results = $client->scan('user:a', 'user:z');
 
-// Prefix scan (convenience method)
+// Prefix scan (convenience method, same pagination and cap as scan())
 $results = $client->scanPrefix('user:');
 
 // Results format:
@@ -292,7 +312,9 @@ Always close the client when done:
 $client->close();
 ```
 
-This closes gRPC connections and releases resources.
+This releases the client's channel handles, region cache and PD client; the
+underlying connection may stay warm in the process (see
+[Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model)).
 
 ## Transactional Operations (TxnKV)
 
@@ -344,7 +366,8 @@ try {
 > mode with `beginPessimistic()` / `beginOptimistic()` in new code. Both are
 > thin wrappers over `begin()` and accept the same options (`priority`,
 > `enable1Pc`, `enableAsyncCommit`, `eagerPessimisticLocks`,
-> `lockWaitTimeMs`).
+> `lockWaitTimeMs`). The lock-wait timeout can also be set client-wide on
+> `TxnKvClient::create()`, with `begin()` overriding it.
 
 ### Basic Transaction Operations
 
@@ -367,6 +390,14 @@ $values = $txn->batchGet(['account:1', 'account:2']);
 // Scan within transaction (limit: 0 = the whole range, up to 10240 rows;
 // a larger range throws ScanLimitExceededException instead of truncating)
 $results = $txn->scan('account:', 'account;');
+
+// Reverse scan reads [lower, upper) descending; the first argument is the
+// exclusive upper bound, exactly like RawKvClient::reverseScan()
+$latest = $txn->reverseScan('account;', 'account:', limit: 10);
+
+// Buffer an atomic delete for every key in [start, end); bounded by the same
+// 10240-row cap and the transaction's write-set limits
+$deleted = $txn->deleteRange('account:100', 'account:200');
 
 // Commit (2-phase: prewrite + commit)
 $txn->commit();
@@ -420,9 +451,9 @@ try {
 > pessimistic mode acquires each key's physical lock before `set()` or
 > `delete()` returns. A conflict, deadlock, or wait timeout therefore surfaces
 > at the write call. A failed eager lock statement triggers best-effort
-> cleanup before the exception is rethrown; if cleanup itself fails, the
-> transaction remains active but unwritable so the caller can retry
-> `rollback()`. A preceding pessimistic read's per-key `for_update_ts`
+> cleanup before the exception is rethrown; whether that cleanup succeeds or
+> fails, the transaction ends terminal (`RolledBack`, closed, issue #231), so
+> a retry needs a new transaction. A preceding pessimistic read's per-key `for_update_ts`
 > is reused by the corresponding write, and prewrite keeps
 > `DO_CONSTRAINT_CHECK` as a safety net for an intervening commit. For legacy
 > applications that require the old behavior, pass

@@ -14,12 +14,16 @@ use CrazyGoat\Proto\Kvrpcpb\RawPutRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawPutResponse;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use Psr\Log\LoggerInterface;
@@ -35,24 +39,33 @@ final readonly class RawKvCrud
         private ?SlowLogConfig $slowLogConfig = null,
         /** Read preference for reads (issue #421); writes always target the leader. */
         private ReplicaReadPolicy $replicaReadPolicy = new ReplicaReadPolicy(),
+        /** Optional Context control fields applied to every request (issue #426). */
+        private ?RequestContextOptions $requestContext = null,
+        /** Resource-control metadata carried on every request (issue #427). */
+        private ResourceControl $resourceControl = new ResourceControl(),
     ) {
     }
 
     public function get(string $key, RetryExecutor $retryExecutor, string $columnFamily = ''): ?string
     {
         $excludedStore = null;
+        $targetStoreId = null;
 
         return $retryExecutor->execute(
             $key,
-            function () use ($key, $columnFamily, &$excludedStore): ?string {
+            function () use ($key, $columnFamily, &$excludedStore, &$targetStoreId): ?string {
                 $region = $this->regionResolver->getRegionInfo($key);
                 $target = RegionContextFactory::resolveTarget(
                     $region,
                     $this->replicaReadPolicy,
                     $this->regionResolver->getStore(...),
                     excludedStoreId: $excludedStore,
+                    requestContext: $this->requestContext,
+                    resourceControl: $this->resourceControl,
+                    storeAvailable: $this->regionResolver->isStoreAvailable(...),
                 );
                 $excludedStore = null;
+                $targetStoreId = $target->storeId;
                 $address = $this->regionResolver->resolveStoreAddress($target->storeId);
 
                 $request = new RawGetRequest();
@@ -63,7 +76,7 @@ final readonly class RawKvCrud
                 }
 
                 try {
-                    $response = $this->measure('read', $key, fn(): RawGetResponse => $this->grpc->call(
+                    $response = $this->measure(SlowLogOperation::Read, $key, fn(): RawGetResponse => $this->grpc->call(
                         $address,
                         'tikvpb.Tikv',
                         'RawGet',
@@ -88,7 +101,10 @@ final readonly class RawKvCrud
                 }
 
                 return $response->getValue();
-            }
+            },
+            targetStoreId: static function () use (&$targetStoreId): ?int {
+                return $targetStoreId;
+            },
         );
     }
 
@@ -100,37 +116,57 @@ final readonly class RawKvCrud
         bool $forCas = false,
         string $columnFamily = '',
     ): void {
-        $retryExecutor->execute($key, function () use ($key, $value, $ttl, $forCas, $columnFamily): null {
-            $region = $this->regionResolver->getRegionInfo($key);
-            $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
+        $targetStoreId = null;
 
-            $request = new RawPutRequest();
-            $request->setContext(RegionContextFactory::fromRegionInfo($region));
-            $request->setKey($key);
-            $request->setValue($value);
-            if ($ttl > 0) {
-                $request->setTtl($ttl);
-            }
-            if ($forCas) {
-                $request->setForCas(true);
-            }
-            if ($columnFamily !== '') {
-                $request->setCf($columnFamily);
-            }
+        $retryExecutor->execute(
+            $key,
+            function () use (
+                $key,
+                $value,
+                $ttl,
+                $forCas,
+                $columnFamily,
+                &$targetStoreId,
+            ): null {
+                $region = $this->regionResolver->getRegionInfo($key);
+                $targetStoreId = $region->leaderStoreId;
+                $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
-            $response = $this->measure('write', $key, fn(): RawPutResponse => $this->grpc->call(
-                $address,
-                'tikvpb.Tikv',
-                'RawPut',
-                $request,
-                RawPutResponse::class,
-                $this->timeoutMs('write'),
-            ));
-            /** @var RawPutResponse $response */
-            RegionErrorHandler::check($response);
+                $request = new RawPutRequest();
+                $request->setContext(RegionContextFactory::fromRegionInfo(
+                    $region,
+                    requestContext: $this->requestContext,
+                    resourceControl: $this->resourceControl,
+                ));
+                $request->setKey($key);
+                $request->setValue($value);
+                if ($ttl > 0) {
+                    $request->setTtl($ttl);
+                }
+                if ($forCas) {
+                    $request->setForCas(true);
+                }
+                if ($columnFamily !== '') {
+                    $request->setCf($columnFamily);
+                }
 
-            return null;
-        });
+                $response = $this->measure(SlowLogOperation::Write, $key, fn(): RawPutResponse => $this->grpc->call(
+                    $address,
+                    'tikvpb.Tikv',
+                    'RawPut',
+                    $request,
+                    RawPutResponse::class,
+                    $this->timeoutMs('write'),
+                ));
+                /** @var RawPutResponse $response */
+                RegionErrorHandler::check($response);
+
+                return null;
+            },
+            targetStoreId: static function () use (&$targetStoreId): ?int {
+                return $targetStoreId;
+            },
+        );
     }
 
     public function delete(
@@ -139,12 +175,19 @@ final readonly class RawKvCrud
         bool $forCas = false,
         string $columnFamily = '',
     ): void {
-        $retryExecutor->execute($key, function () use ($key, $forCas, $columnFamily): null {
+        $targetStoreId = null;
+
+        $retryExecutor->execute($key, function () use ($key, $forCas, $columnFamily, &$targetStoreId): null {
             $region = $this->regionResolver->getRegionInfo($key);
+            $targetStoreId = $region->leaderStoreId;
             $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
             $request = new RawDeleteRequest();
-            $request->setContext(RegionContextFactory::fromRegionInfo($region));
+            $request->setContext(RegionContextFactory::fromRegionInfo(
+                $region,
+                requestContext: $this->requestContext,
+                resourceControl: $this->resourceControl,
+            ));
             $request->setKey($key);
             if ($forCas) {
                 $request->setForCas(true);
@@ -153,7 +196,7 @@ final readonly class RawKvCrud
                 $request->setCf($columnFamily);
             }
 
-            $response = $this->measure('write', $key, fn(): RawDeleteResponse => $this->grpc->call(
+            $response = $this->measure(SlowLogOperation::Write, $key, fn(): RawDeleteResponse => $this->grpc->call(
                 $address,
                 'tikvpb.Tikv',
                 'RawDelete',
@@ -165,24 +208,31 @@ final readonly class RawKvCrud
             RegionErrorHandler::check($response);
 
             return null;
+        }, targetStoreId: static function () use (&$targetStoreId): ?int {
+            return $targetStoreId;
         });
     }
 
-    public function getKeyTTL(string $key, RetryExecutor $retryExecutor, string $columnFamily = ''): ?int
+    public function getKeyTTLResult(string $key, RetryExecutor $retryExecutor, string $columnFamily = ''): KeyTtl
     {
         $excludedStore = null;
+        $targetStoreId = null;
 
         return $retryExecutor->execute(
             $key,
-            function () use ($key, $columnFamily, &$excludedStore): ?int {
+            function () use ($key, $columnFamily, &$excludedStore, &$targetStoreId): KeyTtl {
                 $region = $this->regionResolver->getRegionInfo($key);
                 $target = RegionContextFactory::resolveTarget(
                     $region,
                     $this->replicaReadPolicy,
                     $this->regionResolver->getStore(...),
                     excludedStoreId: $excludedStore,
+                    requestContext: $this->requestContext,
+                    resourceControl: $this->resourceControl,
+                    storeAvailable: $this->regionResolver->isStoreAvailable(...),
                 );
                 $excludedStore = null;
+                $targetStoreId = $target->storeId;
                 $address = $this->regionResolver->resolveStoreAddress($target->storeId);
 
                 $request = new RawGetKeyTTLRequest();
@@ -193,14 +243,18 @@ final readonly class RawKvCrud
                 }
 
                 try {
-                    $response = $this->measure('read', $key, fn(): RawGetKeyTTLResponse => $this->grpc->call(
-                        $address,
-                        'tikvpb.Tikv',
-                        'RawGetKeyTTL',
-                        $request,
-                        RawGetKeyTTLResponse::class,
-                        $this->timeoutMs('read'),
-                    ));
+                    $response = $this->measure(
+                        SlowLogOperation::Read,
+                        $key,
+                        fn(): RawGetKeyTTLResponse => $this->grpc->call(
+                            $address,
+                            'tikvpb.Tikv',
+                            'RawGetKeyTTL',
+                            $request,
+                            RawGetKeyTTLResponse::class,
+                            $this->timeoutMs('read'),
+                        ),
+                    );
                     /** @var RawGetKeyTTLResponse $response */
                     RegionErrorHandler::check($response);
                 } catch (RegionException $e) {
@@ -216,12 +270,15 @@ final readonly class RawKvCrud
                 }
 
                 if ($response->getNotFound()) {
-                    return null;
+                    return new KeyTtl(exists: false, ttlSeconds: null);
                 }
 
                 $ttl = (int) $response->getTtl();
-                return $ttl > 0 ? $ttl : null;
-            }
+                return new KeyTtl(exists: true, ttlSeconds: $ttl > 0 ? $ttl : null);
+            },
+            targetStoreId: static function () use (&$targetStoreId): ?int {
+                return $targetStoreId;
+            },
         );
     }
 
@@ -242,30 +299,8 @@ final readonly class RawKvCrud
      * @param callable(): T $fn
      * @return T
      */
-    private function measure(string $operation, string $key, callable $fn): mixed
+    private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $fn();
-        }
-
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
-            return $fn();
-        }
-
-        $start = hrtime(true);
-        try {
-            return $fn();
-        } finally {
-            $durationMs = (hrtime(true) - $start) / 1_000_000;
-            if ($durationMs > $threshold) {
-                $this->logger->warning('Slow TiKV operation', [
-                    'operation' => $operation,
-                    'key' => \CrazyGoat\TiKV\Client\Util\KeyRedactor::redact($key),
-                    'duration_ms' => round($durationMs, 2),
-                    'threshold_ms' => $threshold,
-                ]);
-            }
-        }
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
     }
 }

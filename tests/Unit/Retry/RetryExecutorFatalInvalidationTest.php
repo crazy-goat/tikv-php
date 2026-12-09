@@ -180,7 +180,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $executor = $this->createExecutor();
 
         $error = new StoreNotFoundException(1);
-        $this->assertNull(ErrorClassifier::classify($error), 'fixture must be a fatal classification');
+        $this->assertTrue(ErrorClassifier::classify($error)->isFatal(), 'fixture must be a fatal classification');
 
         $calls = 0;
         $caught = null;
@@ -286,7 +286,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $executor = $this->createExecutor();
 
         $error = $this->regionError($setVariant);
-        $this->assertNull(ErrorClassifier::classify($error), 'fixture must be a fatal kind');
+        $this->assertTrue(ErrorClassifier::classify($error)->isFatal(), 'fixture must be a fatal kind');
 
         $calls = 0;
         $caught = null;
@@ -336,7 +336,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
             ],
             // A GC verdict, and the only fatal that is NOT a TxnKvException
             // subclass of TiKvException checked explicitly by the classifier
-            // (ErrorClassifier::classify() returns null for it by type, before
+            // (ErrorClassifier::classify() returns a fatal verdict for it by type, before
             // the message fallback, issue #422).
             'TxnAbortedByGcException' => [
                 new TxnAbortedByGcException('GC life time is shorter than transaction duration'),
@@ -353,7 +353,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $this->cache->put($this->cachedRegion());
         $executor = $this->createExecutor();
 
-        $this->assertNull(ErrorClassifier::classify($error), 'fixture must be a fatal classification');
+        $this->assertTrue(ErrorClassifier::classify($error)->isFatal(), 'fixture must be a fatal classification');
 
         $calls = 0;
         $caught = null;
@@ -383,10 +383,10 @@ class RetryExecutorFatalInvalidationTest extends TestCase
     /**
      * The composed call-site shape: TxnReader / LockResolver / TwoPhaseCommitter
      * pass the cache to RegionErrorHandler::check(), which drops the region and
-     * emits regionInvalidated('region_error') itself before throwing. The
-     * executor's fatal path must then find nothing to do, so the single drop
-     * is counted exactly once (issue #474's single-emission rule) and under
-     * check()'s reason, not the executor's.
+     * emits regionInvalidated('region_error:<kind>') itself before throwing.
+     * The executor's fatal path must then find nothing to do, so the single
+     * drop is counted exactly once (issue #474's single-emission rule) and
+     * under check()'s reason, not the executor's.
      *
      * Pinned because the guarantee is indirect: the new code looks the region
      * up BY KEY, not by the $regionId that served the request, so it finds
@@ -432,7 +432,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         );
         $this->assertSame(
             1,
-            $this->metrics->getInvalidations('region_error'),
+            $this->metrics->getInvalidations('region_error:key_not_in_region'),
             'check() owns this drop and counts it once',
         );
         $this->assertSame(
@@ -443,8 +443,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
     }
 
     // ========================================================================
-    // The retryable path is unchanged (issue #245 is the one that will narrow
-    // it, and it must land on this same predicate)
+    // The retryable path (issue #245 narrows it through the same kind table)
     // ========================================================================
 
     /**
@@ -461,10 +460,10 @@ class RetryExecutorFatalInvalidationTest extends TestCase
             }, 'not_leader'],
             'EpochNotMatch' => [static function (Error $error): void {
                 $error->setEpochNotMatch(new EpochNotMatch());
-            }, 'retry_region_error'],
+            }, 'retry_region_error:epoch_not_match'],
             'RegionNotFound' => [static function (Error $error): void {
                 $error->setRegionNotFound(new RegionNotFound());
-            }, 'retry_region_error'],
+            }, 'retry_region_error:region_not_found'],
         ];
     }
 
@@ -578,6 +577,35 @@ class RetryExecutorFatalInvalidationTest extends TestCase
     }
 
     /**
+     * The retryable path reads the same routing/non-routing table (issue
+     * #245). The only difference from the fatal path is the default: an
+     * unclassified retryable error invalidates conservatively, because it may
+     * be a routing error.
+     */
+    #[DataProvider('provideRoutingDecisionByKind')]
+    public function testInvalidatesRoutingOnRetryPerErrorKind(ErrorKind $kind, bool $expected): void
+    {
+        $exception = new RegionException(
+            operation: 'KvGet',
+            message: 'region error from TiKV',
+            errorKind: $kind,
+        );
+
+        $this->assertSame($expected, RetryExecutor::invalidatesRoutingOnRetry($exception));
+    }
+
+    public function testInvalidatesRoutingOnRetryTreatsUnclassifiedErrorsConservatively(): void
+    {
+        $this->assertTrue(
+            RetryExecutor::invalidatesRoutingOnRetry(
+                new RegionException(operation: 'KvGet', message: 'region error from TiKV'),
+            ),
+        );
+        $this->assertTrue(RetryExecutor::invalidatesRoutingOnRetry(new TiKvException('EpochNotMatch')));
+        $this->assertTrue(RetryExecutor::invalidatesRoutingOnRetry(new GrpcException('connection reset', 14)));
+    }
+
+    /**
      * A fatal error that is not a RegionException never invalidates, however
      * its message reads.
      */
@@ -589,9 +617,9 @@ class RetryExecutorFatalInvalidationTest extends TestCase
 
     /**
      * A RegionException without a typed kind carries no routing verdict
-     * either. Note such an exception is classified retryable (RegionMiss), so
-     * it never reaches the fatal path in the first place — the assertion
-     * pins the boundary of the predicate rather than a reachable case.
+     * either. Note such an exception is now classified fatal, so it never
+     * reaches the retry path in the first place — the assertion pins the
+     * boundary of the predicate rather than a reachable case.
      */
     public function testInvalidatesRoutingOnFatalRejectsRegionExceptionWithoutTypedKind(): void
     {

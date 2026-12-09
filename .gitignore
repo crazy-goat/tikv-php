@@ -1,5 +1,4 @@
 /vendor/
-/composer.lock
 /.idea/
 /.phpunit.result.cache
 /phpunit.result.cache
@@ -16,6 +15,7 @@ repomix-output.xml
 
 /.tyci/
 /coverage-html/
+/coverage/
 /coverage.xml
 /coverage-clover.xml
 /.infection-tmp/

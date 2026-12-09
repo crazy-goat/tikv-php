@@ -80,7 +80,7 @@ final class ClosingPeerGrpcClient implements GrpcClientInterface
         string $address,
         string $service,
         string $method,
-        array $requests,
+        iterable $requests,
         string $responseClass,
         ?int $timeoutMs = null,
     ): Message {
@@ -97,6 +97,11 @@ final class ClosingPeerGrpcClient implements GrpcClientInterface
     public function close(): void
     {
         $this->inner->close();
+    }
+
+    public function reapIdleChannels(): void
+    {
+        $this->inner->reapIdleChannels();
     }
 
     public function closeChannel(string $address): void

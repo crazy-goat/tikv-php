@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\RawKv;
 
+use Closure;
 use CrazyGoat\Proto\ImportSstpb\IngestRequest;
 use CrazyGoat\Proto\ImportSstpb\IngestResponse;
 use CrazyGoat\Proto\ImportSstpb\Pair;
@@ -17,16 +18,26 @@ use CrazyGoat\Proto\ImportSstpb\SwitchModeRequest;
 use CrazyGoat\Proto\ImportSstpb\SwitchModeResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
+use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\IngestPartialFailureException;
+use CrazyGoat\TiKV\Client\Exception\IngestTooLargeException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStoreAddressException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
+use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
+use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionGrouper;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
+use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -40,14 +51,56 @@ final readonly class SstIngestor
     private const IMPORT_SST_SERVICE = 'import_sstpb.ImportSST';
     private const INGEST_CHUNK_SIZE = 1024;
 
+    /**
+     * Maximum key-plus-value bytes of one data chunk. The pair-count cap
+     * alone is not a memory bound: 1024 large values could otherwise copy a
+     * whole 100 MB payload into one chunk. A single pair larger than this
+     * still forms its own chunk (issue #297).
+     */
+    private const INGEST_CHUNK_BYTES = 4 * 1024 * 1024;
+
     public function __construct(
         private GrpcClientInterface $grpc,
         private PdClientInterface $pdClient,
         private RegionResolver $regionResolver,
         private TimeoutConfig $timeoutConfig,
         private LoggerInterface $logger,
+        /**
+         * Region cache the retry executor invalidates when a retryable region
+         * error proves the cached entry stale (issue #197). Required so the
+         * executor cannot invalidate a cache the resolver never reads.
+         */
+        private RegionCacheInterface $regionCache,
         private int $maxConcurrency = BatchAsyncExecutor::DEFAULT_MAX_CONCURRENCY,
+        /**
+         * Maximum payload bytes (keys plus values) of one ingest() call;
+         * 0 = unlimited (issue #297). The guard runs before any RPC, so an
+         * oversized import is rejected instead of buffered into protobuf
+         * messages and run out of memory mid-stream.
+         */
+        private int $maxIngestSize = 0,
+        /** Optional Context control fields applied to every request (issue #426). */
+        private ?RequestContextOptions $requestContext = null,
+        /** Resource-control metadata carried on every request (issue #427). */
+        private ResourceControl $resourceControl = new ResourceControl(),
+        /** Cumulative backoff budget (ms) for one region group's retry loop. */
+        private int $maxBackoffMs = 20000,
+        /** ServerBusy backoff budget (ms) for one region group's retry loop. */
+        private int $serverBusyBudgetMs = 60000,
+        /** Wall-clock deadline (ms) for one region group's retry loop. */
+        private int $retryDeadlineMs = RetryExecutor::DEFAULT_RETRY_DEADLINE_MS,
+        private MetricsInterface $metrics = new NoOpMetrics(),
+        /**
+         * Client-level retry classifier (issue #719); null keeps the
+         * built-in classification.
+         *
+         * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
+         */
+        private ?Closure $retryClassifier = null,
     ) {
+        if ($maxIngestSize < 0) {
+            throw new InvalidArgumentException('maxIngestSize must be >= 0');
+        }
     }
 
     /**
@@ -60,10 +113,18 @@ final readonly class SstIngestor
      * @throws RegionException On region error
      * @throws InvalidStoreAddressException When PD returns a store address
      *     that fails validation (malformed or outside the allowed set)
+     * @throws IngestTooLargeException when the payload exceeds
+     *     `maxIngestSize`, before any RPC is issued (issue #297)
      * @throws \CrazyGoat\TiKV\Client\Exception\TiKvException when a key's
      *     region cannot be resolved. Fail-closed: `ingest()` returns void, so
      *     it transmits nothing rather than importing a subset of the pairs
      *     and reporting success (issue #187).
+     * @throws IngestPartialFailureException when at least one region group was
+     *     already ingested and a later one failed permanently or exhausted its
+     *     retry budget (issue #197)
+     * @throws \CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException when a
+     *     region's retry loop exhausted its attempt cap or deadline before any
+     *     region group was applied (issue #197)
      */
     public function ingest(array $keyValuePairs, ?int $ttl = null): void
     {
@@ -71,11 +132,24 @@ final readonly class SstIngestor
             return;
         }
 
+        // 0. Reject an oversized payload before buffering anything. The
+        //    guard is opt-in (0 = unlimited), like the transaction limits of
+        //    issue #430.
+        $this->assertPayloadWithinLimit($keyValuePairs);
+
         // 1. Sort input key-value pairs by key (SST requires sorted input).
         ksort($keyValuePairs, SORT_STRING);
 
         // 2. Get all TiKV stores from PD.
         $stores = $this->pdClient->getAllStores();
+
+        // Each region group gets a fresh retry budget (issue #197). A bulk
+        // ingest legitimately runs for minutes, so a budget shared across the
+        // sequential groups would make retryDeadlineMs a wall-clock cap on the
+        // whole import and fail a group that has not retried once.
+        $executor = $this->createRetryExecutor();
+        /** @var list<int> $appliedRegionIds */
+        $appliedRegionIds = [];
 
         // 3. Switch all stores to import mode, then do the work.
         //    The try/finally ensures stores are always switched back to normal
@@ -83,22 +157,68 @@ final readonly class SstIngestor
         try {
             $this->switchStoresMode($stores, SwitchMode::Import);
 
-            // 4. Group sorted KV pairs by region.
-            $pairs = $this->buildPairs($keyValuePairs);
-            $grouped = $this->groupPairsByRegion($pairs);
+            // 4. Group sorted keys by region. Only keys are materialised
+            //    here; the values stay in the caller's array and the Pair
+            //    messages are built one chunk at a time while streaming
+            //    (issue #297).
+            $grouped = $this->groupKeysByRegion($keyValuePairs);
 
-            // 5. For each region: build SST, write, and ingest.
+            // 5. For each region: build SST, stream the write, and ingest.
+            //    A retryable region error is retried against a freshly
+            //    resolved region; the group order is preserved so a permanent
+            //    failure reports exactly the groups already applied.
             foreach ($grouped as $group) {
                 /** @var \CrazyGoat\TiKV\Client\Region\Dto\RegionInfo $region */
                 $region = $group['region'];
-                /** @var Pair[] $regionPairs */
-                $regionPairs = $group['pairs'];
+                /** @var string[] $regionKeys */
+                $regionKeys = $group['keys'];
 
-                $this->ingestRegionPairs($region, $regionPairs, $ttl);
+                // Best available ID until the retried closure resolves the
+                // region; a retry may move the group to a different region
+                // (split/merge), so the last resolved ID is reported.
+                $failedRegionId = $region->regionId;
+                try {
+                    $appliedRegionIds[] = $this->ingestRegionKeysWithRetry(
+                        $executor,
+                        $regionKeys,
+                        $keyValuePairs,
+                        $ttl,
+                        $failedRegionId,
+                    );
+                } catch (TiKvException $e) {
+                    if ($appliedRegionIds === []) {
+                        throw $e;
+                    }
+
+                    throw new IngestPartialFailureException($appliedRegionIds, $failedRegionId, $e);
+                }
             }
         } finally {
             // 6. Always switch stores back to normal mode, even on failure.
             $this->switchStoresMode($stores, SwitchMode::Normal);
+        }
+    }
+
+    /**
+     * @param array<string, string> $keyValuePairs
+     *
+     * @throws IngestTooLargeException
+     */
+    private function assertPayloadWithinLimit(array $keyValuePairs): void
+    {
+        if ($this->maxIngestSize <= 0) {
+            return;
+        }
+
+        $bytes = 0;
+        foreach ($keyValuePairs as $key => $value) {
+            // PHP coerces integer-like string keys ("12345", "0") to int
+            // array keys (issue #322).
+            $bytes += strlen((string) $key) + strlen($value);
+        }
+
+        if ($bytes > $this->maxIngestSize) {
+            throw IngestTooLargeException::payloadSize($bytes, $this->maxIngestSize);
         }
     }
 
@@ -219,72 +339,121 @@ final readonly class SstIngestor
         return new BatchAsyncExecutor($this->logger);
     }
 
-    /**
-     * Convert key-value pairs to proto Pair messages.
-     *
-     * @param array<string, string> $keyValuePairs
-     * @return Pair[]
-     */
-    private function buildPairs(array $keyValuePairs): array
+    private function createRetryExecutor(): RetryExecutor
     {
-        $pairs = [];
-        foreach ($keyValuePairs as $key => $value) {
-            $pair = new Pair();
-            // PHP coerces integer-like string keys ("12345", "0") to int
-            // array keys; string-cast before passing to the proto setter
-            // (issue #322).
-            $pair->setKey((string) $key);
-            $pair->setValue($value);
-            $pair->setOp(Pair\OP::Put);
-            $pairs[] = $pair;
-        }
-
-        return $pairs;
+        return new RetryExecutor(
+            $this->maxBackoffMs,
+            $this->serverBusyBudgetMs,
+            $this->regionCache,
+            $this->grpc,
+            $this->regionResolver,
+            $this->logger,
+            deadlineMs: $this->retryDeadlineMs,
+            metrics: $this->metrics,
+            classifier: $this->retryClassifier,
+        );
     }
 
     /**
-     * Group pairs by region using batch resolution.
+     * Group sorted keys by region using batch resolution. Only the keys are
+     * copied; the values stay in the caller's map and are read lazily while
+     * streaming (issue #297).
      *
-     * @param Pair[] $pairs
-     * @return array<int, array{region: \CrazyGoat\TiKV\Client\Region\Dto\RegionInfo, pairs: Pair[]}>
+     * @param array<string, string> $keyValuePairs
+     * @return array<int, array{region: \CrazyGoat\TiKV\Client\Region\Dto\RegionInfo, keys: string[]}>
      */
-    private function groupPairsByRegion(array $pairs): array
+    private function groupKeysByRegion(array $keyValuePairs): array
     {
-        // Extract keys from pairs for region resolution.
         $keys = [];
-        foreach ($pairs as $pair) {
-            $keys[] = $pair->getKey();
+        foreach ($keyValuePairs as $key => $_) {
+            // PHP coerces integer-like string keys ("12345", "0") to int
+            // array keys; string-cast before passing to the resolver and the
+            // proto setter (issue #322).
+            $keys[] = (string) $key;
         }
 
         $resolvedRegions = $this->regionResolver->batchResolveRegions($keys);
 
         $grouped = [];
-        foreach ($pairs as $pair) {
-            $key = $pair->getKey();
+        foreach ($keys as $key) {
             // Fails closed rather than skipping: ingest() returns void, so
-            // dropping a pair would report a successful bulk import that
-            // never wrote the key (issue #187).
+            // dropping a key would report a successful bulk import that
+            // never wrote it (issue #187).
             $region = RegionGrouper::resolvedRegion($resolvedRegions, $key);
 
             $regionId = $region->regionId;
-            $grouped[$regionId] ??= ['region' => $region, 'pairs' => []];
-            $grouped[$regionId]['pairs'][] = $pair;
+            $grouped[$regionId] ??= ['region' => $region, 'keys' => []];
+            $grouped[$regionId]['keys'][] = $key;
         }
 
         return $grouped;
     }
 
     /**
-     * Write pairs for a single region via SST Write RPC and ingest.
+     * Ingest one region group, retrying retryable region errors.
      *
-     * @param Pair[] $pairs
+     * The region is resolved inside the retried closure, so a `NotLeader`
+     * switches to the hinted leader and an `EpochNotMatch` picks up the
+     * refreshed region (and its new epoch) before the SST is rebuilt
+     * (issue #197).
+     *
+     * @param string[] $keys
+     * @param array<string, string> $keyValuePairs
+     * @param int $lastResolvedRegionId Set to the region ID of the last
+     *     resolution attempt, so a failure reports the region that actually
+     *     rejected the SST rather than the grouping-time one
+     * @return int The region ID the successful attempt ingested into
+     *
+     * @throws TiKvException
+     */
+    private function ingestRegionKeysWithRetry(
+        RetryExecutor $executor,
+        array $keys,
+        array $keyValuePairs,
+        ?int $ttl,
+        int &$lastResolvedRegionId,
+    ): int {
+        $targetStoreId = null;
+
+        return $executor->execute(
+            $keys[0],
+            function () use ($keys, $keyValuePairs, $ttl, &$targetStoreId, &$lastResolvedRegionId): int {
+                // Reset per attempt: a failure inside getRegionInfo() must
+                // not report the previous attempt's store (issue #197).
+                $targetStoreId = null;
+
+                // Re-resolve on every attempt: a retry must use the region
+                // that owns the key now, not the one that failed.
+                $region = $this->regionResolver->getRegionInfo($keys[0]);
+                $targetStoreId = $region->leaderStoreId;
+                $lastResolvedRegionId = $region->regionId;
+                $this->ingestRegionKeys($region, $keys, $keyValuePairs, $ttl);
+
+                return $region->regionId;
+            },
+            targetStoreId: static function () use (&$targetStoreId): ?int {
+                return $targetStoreId;
+            },
+        );
+    }
+
+    /**
+     * Write the keys of a single region via SST Write RPC and ingest.
+     *
+     * The data chunks are yielded on demand from a generator, so at most one
+     * chunk's `Pair` messages exist at a time instead of a full copy of the
+     * payload (issue #297).
+     *
+     * @param string[] $keys
+     * @param array<string, string> $keyValuePairs
      *
      * @throws GrpcException
      * @throws RegionException
      */
-    private function ingestRegionPairs(
+    private function ingestRegionKeys(
         \CrazyGoat\TiKV\Client\Region\Dto\RegionInfo $region,
-        array $pairs,
+        array $keys,
+        array $keyValuePairs,
         ?int $ttl,
     ): void {
         $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
@@ -292,20 +461,16 @@ final readonly class SstIngestor
         // Build the SST metadata.
         $uuid = $this->generateUuid();
         $range = new Range();
-        $firstKey = $pairs[0]->getKey();
-        $lastPair = end($pairs);
-        /** @var Pair $lastPair */
-        $lastKey = $lastPair->getKey();
-        $range->setStart($firstKey);
-        $range->setEnd($lastKey);
+        $range->setStart($keys[0]);
+        $range->setEnd($keys[count($keys) - 1]);
 
         $regionEpoch = new \CrazyGoat\Proto\Metapb\RegionEpoch();
         $regionEpoch->setConfVer($region->epochConfVer);
         $regionEpoch->setVersion($region->epochVersion);
 
         $totalBytes = 0;
-        foreach ($pairs as $pair) {
-            $totalBytes += strlen($pair->getKey()) + strlen($pair->getValue());
+        foreach ($keys as $key) {
+            $totalBytes += strlen($key) + strlen($keyValuePairs[$key]);
         }
 
         $sstMeta = new SSTMeta();
@@ -315,31 +480,13 @@ final readonly class SstIngestor
         $sstMeta->setRegionId($region->regionId);
         $sstMeta->setRegionEpoch($regionEpoch);
         $sstMeta->setEndKeyExclusive(false);
-        $sstMeta->setTotalKvs(count($pairs));
+        $sstMeta->setTotalKvs(count($keys));
         $sstMeta->setTotalBytes($totalBytes);
-        $sstMeta->setCrc32($this->computePairsCrc32($pairs));
+        $sstMeta->setCrc32($this->computeCrc32($keys, $keyValuePairs));
 
-        // Build the streaming requests: first a meta request, then batched data.
-        $requests = [];
-
-        // First chunk: SST metadata.
-        $metaRequest = new RawWriteRequest();
-        $metaRequest->setMeta($sstMeta);
-        $requests[] = $metaRequest;
-
-        // Subsequent chunks: data batches.
-        $chunkPairs = array_chunk($pairs, self::INGEST_CHUNK_SIZE);
-        foreach ($chunkPairs as $chunk) {
-            $batch = new RawWriteBatch();
-            $batch->setPairs($chunk);
-            if ($ttl !== null && $ttl > 0) {
-                $batch->setTtl($ttl);
-            }
-
-            $batchRequest = new RawWriteRequest();
-            $batchRequest->setBatch($batch);
-            $requests[] = $batchRequest;
-        }
+        // First request: SST metadata. Subsequent requests are built as the
+        // stream consumes the generator, one chunk at a time.
+        $requests = $this->buildStreamingRequests($sstMeta, $keys, $keyValuePairs, $ttl);
 
         // Send via client-streaming RPC.
         /** @var RawWriteResponse $writeResponse */
@@ -358,7 +505,11 @@ final readonly class SstIngestor
             $msg = $writeError->getMessage();
             $storeError = $writeError->getStoreError();
             if ($storeError !== null) {
-                $msg .= ': ' . json_encode($storeError, JSON_THROW_ON_ERROR);
+                // Only the human-readable message: an errorpb.Error carries
+                // raw key fields (KeyNotInRegion::key, ...), and a protobuf
+                // object must never be dumped into a message that reaches the
+                // log sink (issue #307, SEC-04).
+                $msg .= ': ' . $storeError->getMessage();
             }
             throw new RegionException('SST Write', $msg);
         }
@@ -387,7 +538,11 @@ final readonly class SstIngestor
         SSTMeta $sstMeta,
     ): void {
         $ingestRequest = new IngestRequest();
-        $ingestRequest->setContext(RegionContextFactory::fromRegionInfo($region));
+        $ingestRequest->setContext(RegionContextFactory::fromRegionInfo(
+            $region,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+        ));
         $ingestRequest->setSst($sstMeta);
 
         /** @var IngestResponse $ingestResponse */
@@ -418,18 +573,100 @@ final readonly class SstIngestor
     }
 
     /**
-     * Compute CRC32 checksum of the pairs.
+     * Build the RawWrite request stream lazily.
      *
-     * @param Pair[] $pairs
+     * The generator yields the metadata request first, then one data batch
+     * per {@see self::INGEST_CHUNK_SIZE} keys or {@see self::INGEST_CHUNK_BYTES}
+     * payload bytes, whichever comes first. Each chunk's `Pair` messages are
+     * released as soon as the stream asks for the next request, so the payload
+     * is not held as a full `Pair[]` array and a full request array at the
+     * same time (issue #297).
+     *
+     * @param string[] $keys
+     * @param array<string, string> $keyValuePairs
+     * @return \Generator<int, RawWriteRequest>
      */
-    private function computePairsCrc32(array $pairs): int
-    {
-        $ctx = hash_init('crc32b');
-        foreach ($pairs as $pair) {
-            hash_update($ctx, $pair->getKey());
-            hash_update($ctx, $pair->getValue());
+    private function buildStreamingRequests(
+        SSTMeta $sstMeta,
+        array $keys,
+        array $keyValuePairs,
+        ?int $ttl,
+    ): \Generator {
+        $metaRequest = new RawWriteRequest();
+        $metaRequest->setMeta($sstMeta);
+        yield $metaRequest;
+
+        /** @var list<Pair> $pairs */
+        $pairs = [];
+        $chunkBytes = 0;
+        foreach ($keys as $key) {
+            $value = $keyValuePairs[$key];
+            $entryBytes = strlen($key) + strlen($value);
+
+            $chunkIsFull = count($pairs) >= self::INGEST_CHUNK_SIZE
+                || $chunkBytes + $entryBytes > self::INGEST_CHUNK_BYTES;
+            if ($pairs !== [] && $chunkIsFull) {
+                yield $this->buildBatchRequest($pairs, $ttl);
+                $pairs = [];
+                $chunkBytes = 0;
+            }
+
+            $pair = new Pair();
+            $pair->setKey($key);
+            $pair->setValue($value);
+            $pair->setOp(Pair\OP::Put);
+            $pairs[] = $pair;
+            $chunkBytes += $entryBytes;
         }
 
-        return (int) hash_final($ctx);
+        if ($pairs !== []) {
+            yield $this->buildBatchRequest($pairs, $ttl);
+        }
+    }
+
+    /**
+     * @param list<Pair> $pairs
+     */
+    private function buildBatchRequest(array $pairs, ?int $ttl): RawWriteRequest
+    {
+        $batch = new RawWriteBatch();
+        $batch->setPairs($pairs);
+        if ($ttl !== null && $ttl > 0) {
+            $batch->setTtl($ttl);
+        }
+
+        $request = new RawWriteRequest();
+        $request->setBatch($batch);
+
+        return $request;
+    }
+
+    /**
+     * Compute CRC32 checksum over the region's keys and values in order.
+     *
+     * `hash_final()` returns the digest as a hexadecimal string, so it must be
+     * decoded with `hexdec()` before the cast: casting the hex string directly
+     * truncates it at the first non-digit (or yields `0` when it starts with a
+     * letter), which is not the CRC32 of anything (issue #196).
+     *
+     * The target TiKV version does not validate this field on the `RawWrite`
+     * path: it builds the SST server-side, echoes the client-supplied
+     * `SSTMeta` back (only `cf_name` is overridden) and `Ingest` checks only
+     * the API version, not `crc32`, `total_kvs` or `total_bytes`. The true
+     * checksum is still sent so that a TiKV version that starts validating it
+     * receives a correct value instead of a truncated prefix.
+     *
+     * @param string[] $keys
+     * @param array<string, string> $keyValuePairs
+     */
+    private function computeCrc32(array $keys, array $keyValuePairs): int
+    {
+        $ctx = hash_init('crc32b');
+        foreach ($keys as $key) {
+            hash_update($ctx, $key);
+            hash_update($ctx, $keyValuePairs[$key]);
+        }
+
+        return (int) hexdec(hash_final($ctx));
     }
 }

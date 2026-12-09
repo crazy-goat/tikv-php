@@ -12,6 +12,8 @@ use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
+use CrazyGoat\TiKV\Client\Observability\NoOpTracer;
+use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
 use CrazyGoat\TiKV\Client\Tls\TlsConfig;
 use Psr\Log\LoggerInterface;
 
@@ -30,10 +32,13 @@ final readonly class ConnectionBundle
      * @param (Closure(string): bool)|null $storeHostPolicy
      * @param list<string> $pdEndpoints
      * @param list<int>|null $allowedStorePorts null = unrestricted
-     * @param TlsConfig|null $tlsConfig null when the transport was injected
-     *        through `options['grpcClient']` — the TLS configuration of an
-     *        injected transport is its own, and the factory builds none
-     *        (issue #283).
+     * @param TlsConfig|null $tlsConfig the TLS configuration the factory
+     *        built; `null` when no TLS was configured **or** when the
+     *        transport was injected through `options['grpcClient']` — the
+     *        TLS configuration of an injected transport is its own, and the
+     *        factory builds none (issue #283). Use {@see self::$tlsState} to
+     *        tell those two cases apart: a supplied transport is
+     *        {@see TlsState::Unknown}, not plaintext (issue #695).
      * @param MetricsInterface $metrics the client-side metrics backend
      *        (region cache, retries). With an injected transport the
      *        transport's own RPC counters follow that transport — the factory
@@ -57,6 +62,19 @@ final readonly class ConnectionBundle
         public ?array $allowedStorePorts = null,
         public CodecInterface $codec = new CodecV1(),
         public bool $ownsGrpcClient = true,
+        /**
+         * Optional structured tracing callback (issue #434, GAP-20). The
+         * client-side 2PC and lock-resolution paths emit events through it;
+         * with an injected transport its own RPC events follow that
+         * transport.
+         */
+        public TraceEventInterface $tracer = new NoOpTracer(),
+        /**
+         * TLS state of {@see self::$grpc} (issue #695). {@see TlsState::Unknown}
+         * when the application supplied the transport, because the factory
+         * does not inspect it; otherwise derived from {@see self::$tlsConfig}.
+         */
+        public TlsState $tlsState = TlsState::Unknown,
     ) {
     }
 }

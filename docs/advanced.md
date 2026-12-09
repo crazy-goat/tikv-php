@@ -17,46 +17,38 @@ Production-ready patterns and advanced usage of the TiKV PHP Client.
 
 #### Long-Running Processes
 
-For daemons, workers, and long-running scripts:
+For daemons, workers, and long-running scripts, create one client at startup
+and reuse it for the life of the process. Closing and recreating it throws
+away the region cache and the channel handles — and it does not necessarily
+give you fresh connections: ext-grpc keeps the underlying channel in its
+process-global persistent table (one per target), so only a channel created
+beyond that per-target bound is private to its handle and released with it.
+See
+[Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model).
 
 ```php
 class TiKvWorker
 {
     private RawKvClient $client;
-    private int $operationsCount = 0;
-    private const RECONNECT_AFTER = 10000;
-    
+
     public function __construct(array $pdEndpoints)
     {
-        $this->connect($pdEndpoints);
-    }
-    
-    private function connect(array $pdEndpoints): void
-    {
         $this->client = RawKvClient::create($pdEndpoints);
-        $this->operationsCount = 0;
     }
-    
+
     public function processJob($job): void
     {
-        // Periodic reconnection to prevent stale connections
-        if ($this->operationsCount >= self::RECONNECT_AFTER) {
-            $this->client->close();
-            $this->connect(['127.0.0.1:2379']);
-        }
-        
-        try {
-            // Process job
-            $this->client->put($job['key'], $job['value']);
-            $this->operationsCount++;
-        } catch (TiKvException $e) {
-            // Reconnect on error
-            $this->client->close();
-            $this->connect(['127.0.0.1:2379']);
-            throw $e;
-        }
+        // The client retries retryable errors internally and reopens a
+        // channel by itself; do not close it on every TiKvException.
+        $this->client->put($job['key'], $job['value']);
     }
-    
+
+    public function tick(): void
+    {
+        // Drop channel handles that have been idle longer than idleTtlMs.
+        $this->client->reapIdleChannels();
+    }
+
     public function shutdown(): void
     {
         $this->client->close();
@@ -64,48 +56,15 @@ class TiKvWorker
 }
 ```
 
-#### Connection Pooling (Simulated)
+#### Connection Pooling
 
-While the client doesn't have explicit connection pooling, gRPC channels are reused:
-
-```php
-class TiKvPool
-{
-    private array $clients = [];
-    private array $config;
-    
-    public function __construct(array $config)
-    {
-        $this->config = $config;
-    }
-    
-    public function acquire(): RawKvClient
-    {
-        // Return existing client or create new one
-        foreach ($this->clients as $client) {
-            // Simple round-robin
-            return $client;
-        }
-        
-        $client = RawKvClient::create($this->config['endpoints']);
-        $this->clients[] = $client;
-        return $client;
-    }
-    
-    public function release(RawKvClient $client): void
-    {
-        // In PHP, we typically don't release - just reuse
-    }
-    
-    public function closeAll(): void
-    {
-        foreach ($this->clients as $client) {
-            $client->close();
-        }
-        $this->clients = [];
-    }
-}
-```
+The client has an explicit gRPC channel pool: it caches one channel per
+address, uses `maxChannels` (default 64) as a soft cap, and evicts a channel
+that has been idle for `idleTtlMs` (default 600000 ms). A long-lived client
+reuses those channels across operations; you do not need to pool clients
+yourself. See
+[Channel Pool](configuration.md#channel-pool-maxchannels-idlettlms) and
+[Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model).
 
 ### Caching Strategies
 
@@ -332,48 +291,11 @@ echo "Page views: $newCount\n";
 
 ### Batch Optimization
 
-#### Optimal Batch Sizes
+#### Batch Sizes
 
-```php
-class BatchOptimizer
-{
-    private const MAX_BATCH_SIZE = 1000;
-    private const TARGET_REGION_SIZE = 100;  // Keys per region
-    
-    public static function optimizeBatches(array $keys): array
-    {
-        // Split large batches into optimal chunks
-        if (count($keys) <= self::MAX_BATCH_SIZE) {
-            return [$keys];
-        }
-        
-        return array_chunk($keys, self::MAX_BATCH_SIZE);
-    }
-    
-    public static function parallelBatchGet(
-        RawKvClient $client,
-        array $keys,
-        int $concurrency = 5
-    ): array {
-        $batches = self::optimizeBatches($keys);
-        $results = [];
-        
-        // Process batches with limited concurrency
-        $queue = new SplQueue();
-        foreach ($batches as $batch) {
-            $queue->enqueue($batch);
-        }
-        
-        while (!$queue->isEmpty()) {
-            $batch = $queue->dequeue();
-            $batchResults = $client->batchGet($batch);
-            $results = array_merge($results, $batchResults);
-        }
-        
-        return $results;
-    }
-}
-```
+Do not write your own batch splitter. `batchGet`, `batchPut` and `batchDelete` already group keys by region.
+They split each group into sub-batches of at most 512 keys and 16 KiB, and send the sub-batches in parallel.
+See [Limits](operations.md#limits) for all constants.
 
 #### Write Batching
 
@@ -472,9 +394,9 @@ foreach ($client->scanPrefixIterator('log:2024-01-', batchSize: 1000, keyOnly: t
 
 The iterator fetches a page of up to `batchSize` rows (default `1024`, bounds
 `1 <= batchSize <= 10240`) per underlying `scan()` call and continues from
-after the page's last key until the range is exhausted. `batchSize` is
-validated immediately; scan RPCs (and their `RegionException` / `GrpcException`
-failures) happen lazily during iteration. The iterator is rewindable —
+after the page's last key until the range is exhausted. `batchSize` and the
+range order are validated immediately; scan RPCs (and their `RegionException` /
+`GrpcException` failures) happen lazily during iteration. The iterator is rewindable —
 `rewind()` re-scans from the original start key — and there is no reverse
 variant. Full semantics: [Iterating Large Ranges](operations.md#iterating-large-ranges).
 
@@ -486,7 +408,10 @@ most `options['maxConcurrency']` regions (default 16): each window is dispatched
 with the remaining page budget, awaited, trimmed in key order, and the next
 window is only sent while budget remains. A region/transport error (or a region
 that split after enumeration) transparently falls back to the sequential
-retrying path. Because the complete result is still held in memory, an
+retrying path. The same fan-out applies to an unbounded `reverseScan()`:
+its per-region sends run concurrently in windows of at most
+`options['maxConcurrency']` regions, and the rows are concatenated in
+descending key order. Because the complete result is still held in memory, an
 unbounded scan is guarded by `options['maxScanRows']` (default 100000) and
 throws `ScanLimitExceededException` once the accumulated rows exceed that —
 never a silent truncation. The guard is checked per fetched page (after the
@@ -536,9 +461,14 @@ if ($page !== []) {
 #### Parallel Scanning
 
 ```php
+// Bounded parallel sample: batchScan() returns at most $limitPerRange rows
+// from each range, so this is not a complete export. For a complete read,
+// iterate each range with scanIterator() (or raise the limit and page on the
+// last key you received).
 function parallelScan(
     RawKvClient $client,
     string $prefix,
+    int $limitPerRange = 10000,
     int $workers = 4
 ): array {
     // Divide key space into ranges
@@ -554,10 +484,11 @@ function parallelScan(
         $ranges[] = [$start, $end];
     }
     
-    // Scan ranges in parallel (using batchScan).
-    // The ranges are fanned out concurrently, capped by
+    // Scan ranges in parallel (using batchScan). The ranges are grouped by
+    // region and sent as one RawBatchScan per region; requests to distinct
+    // regions are dispatched concurrently, capped by
     // options['maxConcurrency'] (default 16, must be >= 1).
-    $results = $client->batchScan($ranges, eachLimit: 10000);
+    $results = $client->batchScan($ranges, eachLimit: $limitPerRange);
     
     // Merge results
     return array_merge(...$results);
@@ -580,14 +511,13 @@ function parallelScan(
 > option, not by the retry deadline) — and can pin PHP-FPM workers far
 > longer than either layer intends.
 >
-> When the attempt cap or the wall-clock deadline is reached, the operation
+> When any retry bound is reached — the attempt cap, the wall-clock deadline,
+> the cumulative backoff budget or the ServerBusy budget — the operation
 > throws `CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException`
 > (extends `TiKvException`). Treat it as a **hard failure**, not as a signal
 > to retry again; it exposes `attempts()` and `elapsedOrBackoffMs()` for
 > diagnostics, `getPrevious()` for the original TiKV error, and `getRawKey()`
-> for the un-redacted key (the message itself is redacted — issue #269). The
-> two sleep budgets behave differently: exhausting them **rethrows the original
-> TiKV error** instead.
+> for the un-redacted key (the message itself is redacted — issue #269).
 
 Built-in retry budgets (full reference incl. per-error backoff strategies:
 [docs/configuration.md — Retry and Backoff](configuration.md#retry-and-backoff)):
@@ -595,9 +525,27 @@ Built-in retry budgets (full reference incl. per-error backoff strategies:
 | Budget | Default | Exhaustion surfaces as | Tunable via |
 |--------|---------|------------------------|-------------|
 | Max attempts | 30 (`RetryExecutor::DEFAULT_MAX_ATTEMPTS`) | `RetryBudgetExhaustedException` | `RetryExecutor` constructor (no client option) |
-| Cumulative backoff budget (`maxBackoffMs`) | 20 000 ms | the original `TiKvException` | client constructor argument |
-| ServerBusy sleep budget (`serverBusyBudgetMs`) | 60 000 ms (`RawKvClient::DEFAULT_SERVER_BUSY_BUDGET_MS`) | the original `TiKvException` | `RawKvClient` constructor argument (fixed at 60 s on the transactional API) |
+| Cumulative backoff budget (`maxBackoffMs`) | 20 000 ms | `RetryBudgetExhaustedException` | client constructor argument |
+| ServerBusy sleep budget (`serverBusyBudgetMs`) | 60 000 ms (`RawKvClient::DEFAULT_SERVER_BUSY_BUDGET_MS`) | `RetryBudgetExhaustedException` | `RawKvClient` constructor argument (fixed at 60 s on the transactional API) |
 | Wall-clock deadline (`retryDeadlineMs`) | 30 000 ms, `0` disables (`RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`) | `RetryBudgetExhaustedException` | `options['retryDeadlineMs']` on `RawKvClient::create()` / `TxnKvClient::create()` |
+
+The three time/backoff budgets are scoped to **one logical operation**
+(issue #223): all regions and pages of one `scan()`, `batchGet()` or
+`commit()` share them, and a later operation starts from zero. The attempt
+cap is per retry loop (one region/page).
+
+With the default 60 s ServerBusy budget and 30 s deadline, the deadline is
+the binding bound: the budget is charged from the scheduled backoff before
+the sleep is clamped, so the accumulated charge is bounded by roughly
+`deadline + 10 s` ≈ 40 s, still below 60 s. The deadline is guaranteed to
+bind first only while the budget is at least one maximum ServerBusy backoff
+(~10 s) above it; when the budget is within ~10 s of the deadline or below
+it, either can bind. Under the defaults a sustained `ServerIsBusy` storm
+therefore surfaces as
+`RetryBudgetExhaustedException` with the region error in `getPrevious()`; a
+budget that binds first throws the same class, with the `ServerIsBusy` error
+as `getPrevious()`. See
+[ServerBusy Budget vs Retry Deadline](configuration.md#serverbusy-budget-vs-retry-deadline).
 
 What you should handle at the application level instead:
 
@@ -607,9 +555,10 @@ use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 try {
     $value = $client->get($key);
 } catch (RetryBudgetExhaustedException $e) {
-    // The client gave up after exhausting its attempt cap or wall-clock
-    // deadline. Log/alert with $e->attempts() and $e->elapsedOrBackoffMs();
-    // inspect $e->getPrevious() for the original TiKV error. Surface the
+    // The client gave up after exhausting one of its retry budgets (attempt
+    // cap, wall-clock deadline, cumulative backoff or ServerBusy budget).
+    // Log/alert with $e->attempts() and $e->elapsedOrBackoffMs(); inspect
+    // $e->getPrevious() for the original TiKV error. Surface the
     // failure to your caller or queue the work for later — do NOT
     // immediately retry in a tight loop.
     throw $e;
@@ -744,7 +693,7 @@ a decorator to time operations — the library already reports RPC counts,
 per-RPC latency, retries and region-cache behaviour from inside the client,
 which an external wrapper cannot see.
 
-The interface has six methods (full reference with emitted tag examples:
+The interface has seven methods (full reference with emitted tag examples:
 [Configuration → Metrics and Observability](configuration.md#metrics-and-observability)):
 
 | Method                 | Reported when                                            |
@@ -752,12 +701,19 @@ The interface has six methods (full reference with emitted tag examples:
 | `rpcStarted()`         | An outbound gRPC call is dispatched                       |
 | `rpcCompleted()`       | The call returns — carries duration in ms + success flag  |
 | `retryAttempted()`     | A retryable error triggers another attempt                |
-| `regionCacheHit()`     | A region was served from the client's region cache        |
+| `regionCacheHit()`     | A region was served from the client's region cache — or, tagged `epoch_not_match_refresh`, refreshed from an `EpochNotMatch` payload (#858) |
 | `regionCacheMiss()`    | The cache missed and PD had to be queried                 |
-| `regionInvalidated()`  | A region was dropped from the cache (e.g. `retry_region_error`, `fatal_region_error`) |
+| `regionInvalidated()`  | A region was dropped from the cache (e.g. `region_error:epoch_not_match`, `retry_region_error:epoch_not_match`, `fatal_region_error`); non-routing errors keep the entry, and a successful executor-side `EpochNotMatch` `current_regions` refresh is a superseding `put()` that emits no `regionInvalidated()` of its own (issue #246) — it is counted by `regionCacheHit('epoch_not_match_refresh')` instead (issue #858) |
+| `storeHealthChanged()` | A store entered its failure cooldown or recovered from one (issue #424) |
 
-Implementations must never throw; the default is a zero-cost no-op
-(`NoOpMetrics`). A ready-made in-memory recorder for tests and benchmarks
+For calls sent through `callAsync()`, `rpcCompleted()` fires when the future settles (`wait()`, failure, `cancel()`, also from `__destruct`). The duration covers dispatch to settle, including time before `wait()` is called (queueing in windowed fan-outs).
+
+Implementations must never throw; if one does, `GrpcClient` logs a warning and swallows the error from both `rpcStarted()` and `rpcCompleted()`, so the transport exception of a gRPC call is never replaced. The retry and region-cache counters are emitted directly and are not protected yet. The default is a no-op backend (`NoOpMetrics`): a call pays one empty-method
+dispatch, and the 2PC and lock-resolution paths take one timestamp for the
+optional detailed timings. It accepts every call — empty, binary or
+oversized tags, negative durations and store IDs included — and records
+nothing, so no call site can fail on the default backend. A ready-made
+in-memory recorder for tests and benchmarks
 ships as [`InMemoryMetrics`](../src/Client/Observability/InMemoryMetrics.php)
 with `getRpcStarted(string $operation)`, `getRpcSucceeded(string $operation)`,
 `getRetries(string $operation)`, `getCacheHits(string $operation)`,
@@ -765,78 +721,57 @@ with `getRpcStarted(string $operation)`, `getRpcSucceeded(string $operation)`,
 (this one keys on the invalidation *reason*, not an operation tag) and
 `reset()`.
 
-Production-shaped example — exporting the built-in counters to Prometheus:
+Production-shaped example — the library ships a dependency-free Prometheus
+adapter, so no extra Composer package is needed:
 
 ```php
-use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
+use CrazyGoat\TiKV\Client\Observability\PrometheusMetrics;
 
-final class PrometheusMetrics implements MetricsInterface
-{
-    public function __construct(
-        private readonly \Prometheus\CollectorRegistry $registry,
-        private readonly string $namespace = 'tikv_client',
-    ) {
-    }
-
-    public function rpcStarted(string $operation): void
-    {
-        $this->counter('rpc_started_total', 'Outbound gRPC calls', ['operation'])
-            ->inc(['operation' => $operation]);
-    }
-
-    public function rpcCompleted(string $operation, float $durationMs, bool $success): void
-    {
-        // Histograms give latency distribution, not just averages.
-        $this->histogram('rpc_duration_ms', 'gRPC call duration', [1, 5, 10, 50, 100, 500, 1000, 5000])
-            ->observe($durationMs, ['operation' => $operation, 'success' => $success ? '1' : '0']);
-    }
-
-    public function retryAttempted(string $backoffType): void
-    {
-        $this->counter('retries_total', 'Retryable errors retried', ['backoff_type'])
-            ->inc(['backoff_type' => $backoffType]);
-    }
-
-    public function regionCacheHit(string $operation): void
-    {
-        $this->counter('region_cache_hits_total', 'Region cache hits', ['operation'])
-            ->inc(['operation' => $operation]);
-    }
-
-    public function regionCacheMiss(string $operation): void
-    {
-        $this->counter('region_cache_misses_total', 'Region cache misses', ['operation'])
-            ->inc(['operation' => $operation]);
-    }
-
-    public function regionInvalidated(string $reason): void
-    {
-        $this->counter('region_invalidations_total', 'Regions dropped from cache', ['reason'])
-            ->inc(['reason' => $reason]);
-    }
-
-    private function counter(string $name, string $help, array $labels): \Prometheus\Counter
-    {
-        return $this->registry->getOrRegisterCounter($this->namespace, $name, $help, $labels);
-    }
-
-    private function histogram(string $name, string $help, array $buckets): \Prometheus\Histogram
-    {
-        // Label names must be declared at registration time or ->observe() throws.
-        return $this->registry->getOrRegisterHistogram($this->namespace, $name, $help, ['operation', 'success'], $buckets);
-    }
-}
-
-// Wire it up:
-$metrics = new PrometheusMetrics(new \Prometheus\CollectorRegistry(new \Prometheus\Storage\InMemory()));
+$metrics = new PrometheusMetrics();
 $client = RawKvClient::create(
     pdEndpoints: ['127.0.0.1:2379'],
     options: ['metrics' => $metrics],
 );
 
-// Counters are also reachable afterwards:
-$injected = $client->getMetrics();   // returns whatever was passed via 'metrics'
+// In your HTTP metrics endpoint (any PSR-7/PSR-15 framework):
+header('Content-Type: ' . PrometheusMetrics::CONTENT_TYPE);
+echo $metrics->render();
 ```
+
+`render()` emits counters and histograms in the Prometheus text exposition
+format (`tikv_client_rpc_duration_seconds`, `tikv_client_retries_total`,
+`tikv_client_region_cache_hits_total`, …). Durations are in seconds, as
+Prometheus expects. The default histogram buckets span 1 ms to 10 s; pass
+your own ascending list of second bounds to the constructor when your SLOs
+need a different resolution:
+
+```php
+$metrics = new PrometheusMetrics([0.005, 0.01, 0.05, 0.1, 0.5, 1.0]);
+```
+
+The adapter is single-process state, like `InMemoryMetrics`: every PHP-FPM
+worker exposes its own counters and Prometheus sums the `_total` series
+across instances. For cross-process aggregation, implement
+`MetricsInterface` on top of a shared store.
+
+#### Extended metrics
+
+`MetricsInterface` is frozen, so the richer signals live in the optional
+[`DetailedMetricsInterface`](../src/Client/Observability/DetailedMetricsInterface.php).
+Implement it **in addition to** `MetricsInterface` (use
+`PrometheusMetrics` or `InMemoryMetrics`, or copy either as a starting
+point) to receive:
+
+| Method | Reported when |
+|---|---|
+| `backoffCompleted()` | A retry loop waited a backoff interval; carries the backoff type, attempt and the duration actually slept (ms) |
+| `storeAttemptCompleted()` | One RPC attempt finished against a store; carries the store ID, success flag and the error kind (`server_is_busy`, `transport`, …) |
+| `lockResolved()` | One lock-resolution attempt finished; result is `resolved`, `live` or `error`, with its duration |
+| `twoPhasePhaseCompleted()` | One 2PC phase (`prewrite` or `commit`) finished, with its duration and success flag; 1PC and async commit emit only `prewrite` |
+
+A backend that implements only `MetricsInterface` keeps working unchanged:
+the client probes with `instanceof DetailedMetricsInterface` and simply
+skips the extra calls.
 
 For tests and quick diagnostics, skip the adapter entirely:
 
@@ -849,66 +784,135 @@ $client = RawKvClient::create(pdEndpoints: ['127.0.0.1:2379'], options: ['metric
 
 echo $metrics->getMeanLatencyMs('tikvpb.Tikv/RawGet'); // mean latency of completed RawGet RPCs
 echo $metrics->getRetries('NotLeader');                 // retries tagged with the backoff type
+echo $metrics->getStoreFailures(1);                     // failed attempts against store 1
+echo $metrics->getTwoPhaseCount('prewrite');            // 2PC prewrite phases observed
 ```
+
+### Tracing
+
+Tracing is a separate opt-in callback, not part of the metrics interface.
+Pass a [`TraceEventInterface`](../src/Client/Observability/TraceEventInterface.php)
+as `options['tracer']` and the client emits structured events; mapping them
+to spans is up to you, so the library needs no OpenTelemetry dependency.
+
+| Category | Events | Emitted by |
+|---|---|---|
+| `TraceCategory::KV_REQUEST` | `rpc_started`, `rpc_completed` | The gRPC transport, once per call |
+| `TraceCategory::TXN_2PC` | `prewrite_started`, `prewrite_completed`, `commit_started`, `commit_completed`, `one_pc_completed`, `async_commit_completed` | `TxnKv` commit |
+| `TraceCategory::TXN_LOCK_RESOLVE` | `lock_resolve_started`, `lock_resolve_completed` | Lock resolution |
+
+Fields are scalar attributes (`operation`, `eventId`, `durationMs`,
+`success`, `commitTs`, `result`, …). A paired `*_started` / `*_completed`
+event carries the same opaque `eventId`, so a bridge can correlate them
+even while several calls or transactions are in flight. A tracer that throws
+is logged and swallowed, exactly like a metrics backend, so tracing never
+breaks the data path.
+
+An OpenTelemetry bridge is a few lines:
+
+```php
+use CrazyGoat\TiKV\Client\Observability\TraceCategory;
+use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
+use OpenTelemetry\API\Trace\SpanKind;
+use OpenTelemetry\API\Trace\TracerInterface;
+
+final class OpenTelemetryTracer implements TraceEventInterface
+{
+    /** @var array<string, \OpenTelemetry\API\Trace\SpanInterface> */
+    private array $spans = [];
+
+    public function __construct(private readonly TracerInterface $tracer)
+    {
+    }
+
+    public function traceEvent(string $category, string $event, array $fields = []): void
+    {
+        $key = $category . ':' . ($fields['eventId'] ?? 'default');
+
+        if (str_ends_with($event, '_started')) {
+            $this->spans[$key] = $this->tracer
+                ->spanBuilder($event)
+                ->setSpanKind(SpanKind::KIND_CLIENT)
+                ->setAttributes(array_map('strval', $fields))
+                ->startSpan();
+
+            return;
+        }
+
+        $span = $this->spans[$key] ?? null;
+        if ($span === null) {
+            return;
+        }
+
+        $span->setAttributes(array_map('strval', $fields));
+        $span->end();
+        unset($this->spans[$key]);
+    }
+}
+
+$client = RawKvClient::create(
+    pdEndpoints: ['127.0.0.1:2379'],
+    options: ['tracer' => new OpenTelemetryTracer($otelTracer)],
+);
+```
+
+`InMemoryTracer` records events in order for tests; inspect them with
+`getEvents()` or `eventNames(TraceCategory::TXN_2PC)`.
 
 ### Health Checks
 
+Use the purpose-built `healthCheck()` instead of probing with a write and a
+delete. It issues a PD `GetMembers` RPC, touches no user data, and does not
+depend on any region being available:
+
 ```php
-class TiKvHealthChecker
-{
-    private RawKvClient $client;
-    private string $healthKey;
-    
-    public function __construct(RawKvClient $client)
-    {
-        $this->client = $client;
-        $this->healthKey = 'health:check:' . uniqid();
-    }
-    
-    public function check(): array
-    {
-        $start = microtime(true);
-        $checks = [
-            'write' => false,
-            'read' => false,
-            'delete' => false,
-            'latency_ms' => 0,
-        ];
-        
-        try {
-            // Test write
-            $this->client->put($this->healthKey, 'ok');
-            $checks['write'] = true;
-            
-            // Test read
-            $value = $this->client->get($this->healthKey);
-            $checks['read'] = $value === 'ok';
-            
-            // Test delete
-            $this->client->delete($this->healthKey);
-            $value = $this->client->get($this->healthKey);
-            $checks['delete'] = $value === null;
-            
-            $checks['latency_ms'] = (microtime(true) - $start) * 1000;
-            $checks['healthy'] = $checks['write'] && $checks['read'] && $checks['delete'];
-        } catch (Exception $e) {
-            $checks['error'] = $e->getMessage();
-            $checks['healthy'] = false;
-        }
-        
-        return $checks;
-    }
-}
+use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
+use CrazyGoat\TiKV\Client\Exception\HealthCheckException;
 
-// Usage in monitoring endpoint
-$health = new TiKvHealthChecker($client);
-$status = $health->check();
-
-if (!$status['healthy']) {
-    // Alert on-call, log to monitoring system
-    error_log("TiKV health check failed: " . json_encode($status));
+try {
+    $clusterId = $client->healthCheck();   // ?int; null = PD answered without a cluster ID
+} catch (ClientClosedException $e) {
+    // close() was called; the probe did not run
+} catch (HealthCheckException $e) {
+    // PD unreachable or rejected GetMembers; $e->getPrevious() is the cause
 }
 ```
+
+`healthCheck()` proves that the client is open and that PD answers. It does
+**not** exercise the TiKV write path: it never resolves a region, reads or
+writes a key, so a cluster whose stores are down or whose write path is degraded
+can still pass. If a readiness probe has to cover reads too, pair the PD probe
+with one shallow read of a key your deployment maintains:
+
+```php
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
+
+try {
+    $client->healthCheck();                            // PD is reachable
+    $healthy = $client->get('health:canary') !== null; // region + store are reachable
+} catch (TiKvException $e) {
+    $healthy = false;
+}
+```
+
+The read exercises region resolution and the read path; it still does not prove
+that writes work. Do not use a synthetic write/delete as a probe: at probe
+frequency it adds continuous write traffic to the cluster, and it fails whenever
+the write path is degraded even though the cluster is reachable. Monitor the
+write path through your application's own traffic and the counters exposed by
+`getMetrics()`.
+
+The data path also tracks per-store health internally (issue #424): after three
+consecutive `UNAVAILABLE` or `DEADLINE_EXCEEDED` failures within a 60-second
+window a store is skipped for a one-second cooldown and then probed again.
+Failures are attributed to the store the failing RPC actually targeted, so a PD
+outage or a nested RPC against another store does not demote the outer store,
+and replica reads skip a store in cooldown. `healthCheck()` does not report that
+state — it is visible through `MetricsInterface::storeHealthChanged()` when a
+metrics backend is configured.
+
+See [Operations → Cluster and lifecycle](operations.md#cluster-and-lifecycle)
+for the signatures, return values and exceptions.
 
 ## Security
 
@@ -923,7 +927,9 @@ be restricted to a base directory.
 The optional `caCertBaseDir` and `clientCertBaseDir` options restrict **where
 the certificate files may live**: the path is canonicalized with `realpath()`
 before the comparison, so a `..` segment or a symlink cannot pull in a file
-from outside the base directory. `caCertBaseDir` guards `caCertFile`;
+from outside the base directory, and the check compares directory boundaries
+rather than a string prefix, so a sibling directory such as `/etc/tikv-attacker`
+does not pass a base of `/etc/tikv`. `caCertBaseDir` guards `caCertFile`;
 `clientCertBaseDir` guards both `clientCertFile` and `clientKeyFile`.
 
 ```php

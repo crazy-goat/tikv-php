@@ -59,8 +59,9 @@ Main entry point. Located at `src/Client/RawKv/RawKvClient.php`.
 **Key Methods:**
 - `get()` / `put()` / `delete()` / … - Public operations, each building a `RetryExecutor` via `createRetryExecutor()` and delegating to a `RawKv*` collaborator
 
-The retry loop lives in `RetryExecutor::execute()` (`src/Client/Retry/RetryExecutor.php`). Batch routing and prefix scans are delegated to dedicated collaborators:
-- `RegionGrouper::groupKeysByRegion()` - Batch operation routing
+The retry loop lives in `RetryExecutor::execute()` (`src/Client/Retry/RetryExecutor.php`). Batch routing, batch splitting and prefix scans are delegated to dedicated collaborators:
+- `RegionGrouper::groupKeysByRegionBatch()` - Batch operation routing
+- `RawKvSplitter::splitIntoBatches()` / `splitPairsIntoBatches()` - Split a region's keys or key-value pairs into count- and byte-bounded requests; the pair variant keeps the TTL list aligned and throws `InvalidArgumentException` when a non-empty TTL array's length differs from the pair count (`TTL array count (N) must match pair count (M)`). Both are `@internal`; `calculatePrefixEndKey()` is the helper the user-facing documentation points callers at
 - `RawKvSplitter::calculatePrefixEndKey()` - Prefix scan helper
 
 ### PdClient
@@ -111,10 +112,11 @@ Located in `src/Client/Retry/`.
 
 **BackoffType** (`BackoffType.php`):
 - Defines retry strategies — see `docs/architecture.md`
-  for the full list with base/cap backoff values): `None`, `ServerBusy`,
-  `StaleCmd`, `RegionMiss`, `TiKvRpc`, `NotLeader`, `DiskFull`,
+  for the full list with base/cap backoff values): `None`, `EpochNotMatch`,
+  `ServerBusy`, `StaleCmd`, `RegionMiss`, `TiKvRpc`, `NotLeader`, `DiskFull`,
   `RegionNotInitialized`, `ReadIndexNotReady`, `ProposalInMergingMode`,
-  `RecoveryInProgress`, `IsWitness`, `MaxTimestampNotSynced`, `TxnLock`
+  `RecoveryInProgress`, `IsWitness`, `MaxTimestampNotSynced`, `TxnLock`,
+  `TxnLockFast`, `TxnNotFound`, `CommitTSLag`, `PDRpc`
 - `ServerBusy` (separate budget, 60 s)
 
 **Error Classification** — `ErrorClassifier::classifyByKind()`
@@ -124,6 +126,21 @@ the error-to-backoff mapping; message-based fallbacks live in
 ```php
 public static function classifyByKind(ErrorKind $kind): ?BackoffType
 ```
+
+`ErrorClassifier::classify()` returns a `RetryVerdict`
+(`src/Client/Retry/RetryVerdict.php`) instead of `?BackoffType`, so a custom
+classifier can distinguish "no opinion" (`RetryVerdict::pass()`) from an
+explicit fatal verdict (`RetryVerdict::fatal()`); the mapping helpers above
+keep returning `?BackoffType` (issue #534).
+
+`RetryExecutor` also carries an optional constructor-level classifier (issue
+#719). `execute()` consults its per-call classifier first, then the
+executor-level one, then `ErrorClassifier::classify()`; `beginOperation()`
+copies the classifier to the derived executor. The clients expose this as
+`options['retryClassifier']`, so a new entry point that builds an executor
+must forward the classifier to it — including `RawKvScanner`,
+`RawKvRangeOps` and `SstIngestor`, which own their executors instead of
+sharing the client's.
 
 ## Adding New Features
 
@@ -152,9 +169,11 @@ make proto-generate
 
 Proto generation creates these automatically in `src/Proto/Kvrpcpb/`.
 
-#### 4. Implement in RawKvClient
+#### 4. Implement the Operation
 
-Add public method:
+`RawKvClient` validates the input and delegates to a collaborator in
+`src/Client/RawKv/` — the client itself holds no region resolver. Add the
+public method to `RawKvClient`:
 
 ```php
 /**
@@ -166,16 +185,34 @@ Add public method:
 public function myOperation(string $key): MyResult
 {
     $this->ensureOpen();
+    $this->validateKeyNotEmpty($key, 'myOperation');
 
-    return $this->createRetryExecutor()->execute(
+    return $this->crud->myOperation($key, $this->createRetryExecutor(), $this->columnFamily);
+}
+```
+
+Then implement it in `RawKvCrud` (`src/Client/RawKv/RawKvCrud.php`), which
+holds the region resolver, the gRPC transport and the timeout configuration:
+
+```php
+public function myOperation(string $key, RetryExecutor $retryExecutor, string $columnFamily = ''): MyResult
+{
+    return $retryExecutor->execute(
         $key,
-        function () use ($key): MyResult {
+        function () use ($key, $columnFamily): MyResult {
             $region = $this->regionResolver->getRegionInfo($key);
             $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
             $request = new RawMyOperationRequest();
-            $request->setContext(RegionContextFactory::fromRegionInfo($region));
+            $request->setContext(RegionContextFactory::fromRegionInfo(
+                $region,
+                requestContext: $this->requestContext,
+                resourceControl: $this->resourceControl,
+            ));
             $request->setKey($key);
+            if ($columnFamily !== '') {
+                $request->setCf($columnFamily);
+            }
 
             /** @var RawMyOperationResponse $response */
             $response = $this->grpc->call(
@@ -184,7 +221,7 @@ public function myOperation(string $key): MyResult
                 'RawMyOperation',
                 $request,
                 RawMyOperationResponse::class,
-                $this->timeoutConfig->readTimeoutMs,
+                $this->timeoutMs('read'),
             );
 
             RegionErrorHandler::check($response);
@@ -253,25 +290,64 @@ class MyOperationTest extends TestCase
 
 #### 7. Add E2E Tests
 
+The E2E suite has no shared trait: each class creates a client in
+`setUpBeforeClass()` from `PD_ENDPOINTS` and cleans up the keys it created.
+`ClusterProbe::assertPdReachable()` (used by the existing E2E classes) fails
+with an actionable message when no cluster answers at those endpoints.
+
 ```php
 <?php
+
+declare(strict_types=1);
+
 namespace CrazyGoat\TiKV\Tests\E2E;
+
+use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
+use PHPUnit\Framework\TestCase;
 
 class MyOperationE2ETest extends TestCase
 {
-    use TiKvTestTrait;
-    
+    private static RawKvClient $client;
+    private array $keysToCleanup = [];
+
+    public static function setUpBeforeClass(): void
+    {
+        $endpoints = getenv('PD_ENDPOINTS');
+        $endpoints = $endpoints === false ? ['pd:2379'] : explode(',', $endpoints);
+
+        ClusterProbe::assertPdReachable($endpoints);
+        self::$client = RawKvClient::create($endpoints);
+    }
+
+    public static function tearDownAfterClass(): void
+    {
+        if (isset(self::$client)) {
+            self::$client->close();
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->keysToCleanup as $key) {
+            try {
+                self::$client->delete($key);
+            } catch (\Exception) {
+                // Ignore cleanup errors.
+            }
+        }
+    }
+
     public function testMyOperation(): void
     {
         $key = 'test:my-op:' . uniqid();
-        $this->trackKey($key);
-        
+        $this->keysToCleanup[] = $key;
+
         // Setup
         self::$client->put($key, 'value');
-        
+
         // Execute
         $result = self::$client->myOperation($key);
-        
+
         // Verify
         $this->assertNotNull($result);
     }
@@ -284,63 +360,46 @@ class MyOperationE2ETest extends TestCase
 - Update `README.md` usage section
 - Add example to `examples/` (if applicable)
 
-#### 9. Update Implementation Plans
+#### 9. Update the Changelog
 
-If this was a planned feature:
-
-```markdown
-# docs/superpowers/plans/XX-my-operation.md
-
-# My Operation Implementation
-
-## Status: ✅ COMPLETED
-
-## Implementation
-- [x] Proto message handling
-- [x] RawKvClient method
-- [x] Unit tests
-- [x] E2E tests
-- [x] Documentation
-- [x] Example
-
-## Notes
-Any special considerations...
-```
+Add an entry under `## [Unreleased]` in [`CHANGELOG.md`](../CHANGELOG.md), with
+the issue number in parentheses. Implementation plans live in
+[GitHub Issues](https://github.com/crazy-goat/tikv-php/issues), not in this
+repository.
 
 ### Pattern: Batch Operations
 
-For batch operations, implement parallel execution:
+For batch operations, implement parallel execution in the batch collaborator
+(`RawKvBatch`), which owns the region resolver and the logger:
 
 ```php
 public function batchMyOperation(array $keys): array
 {
-    $this->ensureOpen();
-    
     if ($keys === []) {
         return [];
     }
-    
-    // Group by region
-    $keysByRegion = $this->groupKeysByRegion($keys);
-    
+
+    // Group by region through the same helper the library uses.
+    $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+
     // Create async calls for each region
     $regionCalls = [];
     foreach ($keysByRegion as $regionId => $regionData) {
-        $regionCalls[$regionId] = fn(): GrpcFuture => 
-            $this->executeMyOperationForRegionAsync($regionData['region'], $regionData['keys']);
+        $regionCalls[$regionId] = fn(): GrpcFuture
+            => $this->executeMyOperationForRegionAsync($regionData['region'], $regionData['keys']);
     }
-    
+
     // Execute in parallel
     $executor = new BatchAsyncExecutor($this->logger);
     $regionResults = $executor->executeParallel($regionCalls);
-    
+
     // Merge results
     $results = [];
     foreach ($regionResults as $response) {
         // Extract data from response
         $results[] = ...;
     }
-    
+
     return $results;
 }
 ```
@@ -479,38 +538,59 @@ $grpc->method('call')
 
 **Mocking Region Info:**
 
+`RegionInfo` is a `readonly` DTO, so build it through its constructor. The
+epoch is flattened into `epochConfVer` / `epochVersion`; there is no
+`regionEpoch` argument:
+
 ```php
 private function createMockRegion(): RegionInfo
 {
     return new RegionInfo(
         regionId: 1,
+        leaderPeerId: 1,
+        leaderStoreId: 1,
+        epochConfVer: 1,
+        epochVersion: 1,
         startKey: '',
         endKey: '',
-        leaderStoreId: 1,
-        regionEpoch: new RegionEpoch(1, 1)
     );
 }
 ```
 
 **Testing Retry Logic:**
 
+The client resolves the region and the store through PD before the first
+gRPC call, so a retry test mocks both. `RegionException` takes the operation
+name first, then the message:
+
 ```php
 public function testRetryOnEpochNotMatch(): void
 {
+    $pdClient = $this->createMock(PdClientInterface::class);
+    $pdClient->method('getRegion')->willReturn($this->createMockRegion());
+
+    $store = new Store();
+    $store->setId(1);
+    $store->setAddress('127.0.0.1:20160');
+    $pdClient->method('getStore')->willReturn($store);
+
+    $mockSuccessResponse = new RawGetResponse();
+    $mockSuccessResponse->setValue('value');
+
     $grpc = $this->createMock(GrpcClientInterface::class);
-    
-    // First call fails
+
+    // First call fails, second succeeds.
     $grpc->method('call')
         ->willReturnOnConsecutiveCalls(
-            $this->throwException(new RegionException('EpochNotMatch')),
-            $mockSuccessResponse  // Second call succeeds
+            $this->throwException(new RegionException('RawGet', 'EpochNotMatch')),
+            $mockSuccessResponse
         );
-    
-    $client = new RawKvClient($mockPd, $grpc);
+
+    $client = new RawKvClient($pdClient, $grpc);
     $result = $client->get('key');
-    
+
     // Should succeed after retry
-    $this->assertEquals('value', $result);
+    $this->assertSame('value', $result);
 }
 ```
 
@@ -522,7 +602,9 @@ Run the gRPC-dependent unit tests with the PHP gRPC extension loaded:
 composer test:grpc
 ```
 
-CI runs the same suite on PHP 8.4 with `extensions: grpc` and `coverage: pcov`, using `--fail-on-skipped` so a missing extension fails the job instead of producing skipped tests.
+CI runs the same suite on PHP 8.4 with `extensions: grpc` and `coverage: pcov`, using `--fail-on-skipped` so a missing extension fails the job instead of producing skipped tests. The job also sets `REQUIRE_GRPC_EXTENSION=1`, so `GrpcExtensionGate` reports "The gRPC extension is required in this environment but is not loaded" rather than a bare skip if the setup step ever loses the extension.
+
+Locally, a bare `vendor/bin/phpunit` still skips the transport tests when the extension is absent, but `phpunit.xml` enables `displayDetailsOnSkippedTests` and `displayDetailsOnTestsThatTriggerWarnings`, and the gate emits one warning per skipped class. The run therefore ends with a list that names every skipped transport class and its reason — the warning covers the TestDox output, which ignores the skipped-details setting — and the message names the class, the `ext-grpc >= 1.57` requirement and `pecl install grpc` (issue #284, GRPC-25).
 
 ### Mutation Testing
 
@@ -562,9 +644,11 @@ The configuration lives in `infection.json`:
 
 Two details of the configuration are not obvious:
 
-1. `--do-not-fail-on-warning --do-not-fail-on-risky` keep PHPUnit's exit
-   code semantics identical to the rest of the project, where a warning does
-   not fail the run.
+1. `--do-not-fail-on-warning --do-not-fail-on-risky` pin the mutation run's
+   exit-code semantics independently of `phpunit.xml`, which sets
+   `failOnRisky="true"` (issue #665): Infection reads a non-zero exit code as
+   a killed mutant, so a risky test must not abort the run for a reason
+   unrelated to the mutant. Warnings do not fail the project's runs either.
 2. The `--filter` expression keeps `TlsConfigBuilderTest` out of the initial
    run. It deliberately reads an unreadable file, and the resulting PHP
    warning is a *defect* for PHPUnit — Infection forces
@@ -600,6 +684,40 @@ the script passes that mode itself). It writes the Clover report to `coverage.xm
 `bin/check-coverage.php`, which fails when the line coverage is below
 `DEFAULT_COVERAGE_FLOOR` in that script. CI runs the same two commands in the `grpc-unit-tests`
 job and uploads the Clover report as the `coverage-clover` artifact.
+
+#### Installing a coverage driver
+
+Neither driver is a project dependency, and PHPUnit 11 does not support `phpdbg`, so a fresh
+environment has none of them and the script stops with "No code coverage driver available".
+Install PCOV — the driver CI uses and the faster of the two:
+
+```bash
+# Debian/Ubuntu (the package tracks the default PHP version; use php8.x-pcov
+# if you run a different one)
+sudo apt-get install php-pcov
+
+# macOS/Homebrew, or any platform with phpize and a compiler
+pecl install pcov
+```
+
+`pecl install` prints the `extension=pcov.so` line to add to `php.ini`. Verify with:
+
+```bash
+php -m | grep pcov
+```
+
+Xdebug works too: load it with `zend_extension=xdebug.so` and leave `xdebug.mode` alone —
+`composer test:coverage` passes `-d xdebug.mode=coverage` itself. A bare
+`vendor/bin/phpunit --coverage-*` run needs `XDEBUG_MODE=coverage` in the environment instead.
+
+`composer test:coverage` also passes `-d memory_limit=-1`: the combined run loads ~2,900 tests
+with generated mock classes and PCOV's own structures, and the common 128M `php.ini` default is
+not enough for it.
+
+Coverage is opt-in on the command line: `phpunit.xml` configures no coverage report, so an
+ordinary `vendor/bin/phpunit` run — and every composer test script that does not request a
+report — neither asks for a coverage driver nor writes `coverage.xml` / `coverage-html/`. The
+report is requested only by the commands above (issue #556).
 
 The floor is a ratchet: it is set below the measured coverage and only moves up. The generated
 protobuf classes in `src/Proto/` are excluded from the coverage source set (see `phpunit.xml`),
@@ -839,7 +957,7 @@ trait TestDataGenerator
     
     protected function generateRandomData(int $size = 100): string
     {
-        return bin2hex(random_bytes($size / 2));
+        return bin2hex(random_bytes(intdiv($size, 2)));
     }
     
     protected function generateKeyRange(int $count, string $prefix = 'test'): array
@@ -897,10 +1015,15 @@ RegionCache benchmark exercises the ID-map/treap write path directly:
 php benchmarks/RegionCacheBenchmark.php
 ```
 
-It reports cold sequential inserts, warm replacements, and the resulting
-entry count. For new cache data structures, extend this standalone benchmark
-with the relevant random, overlap, eviction, and range-enumeration scenarios;
-do not turn machine-dependent timings into flaky unit-test failures.
+It reports cold sequential inserts, warm replacements, the resulting entry
+count, and the cost of a `put()` that has to evict the LRU entry, swept over
+capacities 1 000 / 10 000 / 50 000 (issue #255). That last curve must stay
+logarithmic in the capacity — the treap walk is O(log n) and the LRU victim is
+the first key of a recency-ordered hash — rather than grow with the number of
+cached entries, which is what a reintroduced linear scan would do. For new
+cache data structures, extend this standalone benchmark with the relevant
+random, overlap, eviction, and range-enumeration scenarios; do not turn
+machine-dependent timings into flaky unit-test failures.
 
 The batch region-resolution benchmark measures one
 `RegionResolver::batchResolveRegions()` call for a 100-region batch against a
@@ -941,26 +1064,35 @@ it must stay `fan-out/sequential` and equal. The benchmark also sweeps the
 region count (1, 2, 5, 10, 20), because the whole point is how the two curves
 diverge.
 
-For other operations, create focused benchmark classes under
-`tests/Benchmark/`:
+For other operations, create a focused standalone benchmark under
+`benchmarks/` (the existing scripts are plain PHP files, not PHPUnit test
+classes):
 
 ```php
 <?php
-namespace CrazyGoat\TiKV\Tests\Benchmark;
 
-class BatchPerformanceTest
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
+
+final class BatchPerformanceBenchmark
 {
-    private RawKvClient $client;
-    
+    public function __construct(private RawKvClient $client)
+    {
+    }
+
     public function benchmarkBatchPut(int $size): float
     {
         $data = [];
         for ($i = 0; $i < $size; $i++) {
             $data["bench:$i"] = "value-$i";
         }
-        
+
         $start = hrtime(true);
         $this->client->batchPut($data);
+
         return (hrtime(true) - $start) / 1e6;
     }
 }
@@ -974,7 +1106,7 @@ class BatchPerformanceTest
 public function streamScan(string $prefix, callable $callback): void
 {
     $startKey = $prefix;
-    $endKey = $this->calculatePrefixEndKey($prefix);
+    $endKey = RawKvSplitter::calculatePrefixEndKey($prefix);
     
     while (true) {
         $batch = $this->client->scan($startKey, $endKey, limit: 100);
@@ -1005,6 +1137,13 @@ public function streamScan(string $prefix, callable $callback): void
 ## Debugging
 
 ### Enable Verbose Logging
+
+> **Monolog is optional.** This snippet uses Monolog for illustration. It is a
+> **dev-only** dependency (`require-dev`), so `composer install` installs it but
+> `composer install --no-dev` does not and the snippet then fails with
+> `Class "Monolog\Logger" not found`. Install it with
+> `composer require monolog/monolog`, or pass any PSR-3 `LoggerInterface`
+> implementation instead — the client itself only depends on `psr/log`.
 
 ```php
 use Monolog\Logger;
@@ -1051,8 +1190,8 @@ sudo tcpdump -i lo -w tikv.pcap port 20160
 // Check region cache
 $logger->debug('Region lookup', ['key' => $key]);
 
-// Clear cache and retry
-$client->clearRegionCache();  // If you add this method
+// Force a refresh of the region cache and retry
+$client->refreshRegionCache(force: true);
 ```
 
 **Connection Issues:**

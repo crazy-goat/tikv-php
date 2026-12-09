@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Tests\Unit\Retry;
 
 use CrazyGoat\Proto\Errorpb\NotLeader;
+use CrazyGoat\Proto\Kvrpcpb\RawGetResponse;
 use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\NotLeaderHint;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
@@ -16,6 +18,7 @@ use CrazyGoat\TiKV\Client\Region\Dto\PeerInfo;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -81,8 +84,7 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
         // NotLeader WITHOUT a hint: handleNotLeader() must drop the region
         // (reason 'not_leader'). The operation then succeeds, so the drop
         // happens exactly once for this execute() call.
-        $notLeader = new NotLeader();
-        $notLeader->setRegionId(42);
+        $notLeader = new NotLeaderHint(regionId: 42);
         $error = new RegionException(
             operation: 'KvGet',
             message: 'not leader',
@@ -115,12 +117,11 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
 
         // Hint peer IS among the cached peers: only switchLeader() runs —
         // no invalidation, so regionInvalidated() must NOT be emitted.
-        $protoLeader = new Peer();
-        $protoLeader->setId(20);
-        $protoLeader->setStoreId(3);
-        $notLeader = new NotLeader();
-        $notLeader->setRegionId(42);
-        $notLeader->setLeader($protoLeader);
+        $notLeader = new NotLeaderHint(
+            regionId: 42,
+            leaderPeerId: 20,
+            leaderStoreId: 3,
+        );
         $error = new RegionException(
             operation: 'KvGet',
             message: 'not leader',
@@ -199,7 +200,7 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
     // RegionException propagate into the retry loop.
     // ========================================================================
 
-    private function makeNotLeaderResponse(int $regionId, ?Peer $hint): object
+    private function makeNotLeaderResponse(int $regionId, ?Peer $hint): RawGetResponse
     {
         $notLeader = new NotLeader();
         $notLeader->setRegionId($regionId);
@@ -210,16 +211,10 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
         $error->setMessage('not leader');
         $error->setNotLeader($notLeader);
 
-        return new class ($error) {
-            public function __construct(private readonly \CrazyGoat\Proto\Errorpb\Error $error)
-            {
-            }
+        $response = new RawGetResponse();
+        $response->setRegionError($error);
 
-            public function getRegionError(): \CrazyGoat\Proto\Errorpb\Error
-            {
-                return $this->error;
-            }
-        };
+        return $response;
     }
 
     /**
@@ -250,8 +245,9 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
                 return 'ok';
             });
             $this->fail('Expected the retry budget to exhaust');
-        } catch (RegionException) {
-            // expected — original error rethrown when maxBackoffMs crosses
+        } catch (RetryBudgetExhaustedException) {
+            // expected — the backoff budget crossing maxBackoffMs wraps the
+            // last RegionException as getPrevious()
         }
 
         $this->assertGreaterThan(2, $calls, 'NotLeader must be retried multiple times');
@@ -289,7 +285,7 @@ class RetryExecutorInvalidationMetricsTest extends TestCase
                 return 'ok';
             });
             $this->fail('Expected the retry budget to exhaust');
-        } catch (RegionException) {
+        } catch (RetryBudgetExhaustedException) {
             // expected
         }
 

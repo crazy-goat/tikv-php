@@ -7,6 +7,8 @@ namespace CrazyGoat\TiKV\Client\Region;
 use Closure;
 use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\Context;
+use CrazyGoat\Proto\Kvrpcpb\IsolationLevel;
+use CrazyGoat\Proto\Kvrpcpb\ResourceControlContext;
 use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\Proto\Metapb\RegionEpoch;
 use CrazyGoat\Proto\Metapb\Store;
@@ -51,6 +53,19 @@ final class RegionContextFactory
      *     (issue #336). Normal (0) is the proto3 default and is therefore
      *     not serialized — a request that never had a priority keeps its
      *     original wire bytes.
+     * @param RequestContextOptions|null $requestContext Optional control
+     *     fields (isolation level, not-fill-cache, max execution duration,
+     *     request source, resource group) applied on top of the routing
+     *     Context (issue #426). Null applies none of them.
+     * @param ResourceControl|null $resourceControl Resource-control metadata
+     *     (issue #427): the resource group and the resource-group tag. Null
+     *     (the default) writes neither field. Applied before
+     *     $requestContext, so a non-default field of the latter wins when
+     *     both name the same Context field.
+     * @param (Closure(int): bool)|null $storeAvailable Optional health filter
+     *     (issue #424): a replica whose store is in its health cooldown is
+     *     skipped, so a retry does not re-select the same unhealthy replica.
+     *     Null keeps the historical selection unchanged.
      */
     public static function resolveTarget(
         RegionInfo $region,
@@ -59,10 +74,22 @@ final class RegionContextFactory
         ?int $excludedStoreId = null,
         ?CodecInterface $codec = null,
         int $priority = CommandPri::Normal,
+        ?RequestContextOptions $requestContext = null,
+        ?ResourceControl $resourceControl = null,
+        ?Closure $storeAvailable = null,
     ): ReplicaReadTarget {
         $leader = self::leaderPeer($region);
         $leaderTarget = new ReplicaReadTarget(
-            self::buildContext($region, $leader, false, $policy->staleRead, $codec, $priority),
+            self::buildContext(
+                $region,
+                $leader,
+                false,
+                $policy->staleRead,
+                $codec,
+                $priority,
+                $requestContext,
+                $resourceControl,
+            ),
             $region->leaderStoreId,
         );
 
@@ -71,10 +98,12 @@ final class RegionContextFactory
         }
 
         $labels = $policy->matchStoreLabels;
+        $leaderAvailable = !$storeAvailable instanceof \Closure || $storeAvailable($region->leaderStoreId);
 
         if (
             $policy->mode === ReplicaReadMode::PreferLeader
             && $excludedStoreId !== $region->leaderStoreId
+            && $leaderAvailable
             && self::storeMatchesLabels($region->leaderStoreId, $labels, $storeLookup)
         ) {
             return $leaderTarget;
@@ -83,7 +112,8 @@ final class RegionContextFactory
         $candidates = array_values(array_filter(
             $region->peers,
             static fn (PeerInfo $peer): bool => $peer->storeId !== $excludedStoreId
-                && ($policy->mode === ReplicaReadMode::Mixed || $peer->storeId !== $region->leaderStoreId),
+                && ($policy->mode === ReplicaReadMode::Mixed || $peer->storeId !== $region->leaderStoreId)
+                && (!$storeAvailable instanceof \Closure || $storeAvailable($peer->storeId)),
         ));
 
         if ($labels !== []) {
@@ -100,7 +130,16 @@ final class RegionContextFactory
         $peerInfo = $candidates[random_int(0, count($candidates) - 1)];
 
         return new ReplicaReadTarget(
-            self::buildContext($region, self::peerFromInfo($peerInfo), true, $policy->staleRead, $codec, $priority),
+            self::buildContext(
+                $region,
+                self::peerFromInfo($peerInfo),
+                true,
+                $policy->staleRead,
+                $codec,
+                $priority,
+                $requestContext,
+                $resourceControl,
+            ),
             $peerInfo->storeId,
         );
     }
@@ -112,11 +151,18 @@ final class RegionContextFactory
      *     (issue #336). Normal (0) is the proto3 default and is not
      *     serialized, so a request without a priority keeps its original
      *     wire bytes.
+     * @param RequestContextOptions|null $requestContext Optional control
+     *     fields applied on top of the routing Context (issue #426).
+     * @param ResourceControl|null $resourceControl Resource-control metadata
+     *     (issue #427); null writes neither resource-control field. Applied
+     *     before $requestContext, so the latter wins on overlapping fields.
      */
     public static function fromRegionInfo(
         RegionInfo $region,
         ?CodecInterface $codec = null,
         int $priority = CommandPri::Normal,
+        ?RequestContextOptions $requestContext = null,
+        ?ResourceControl $resourceControl = null,
     ): Context {
         $epoch = new RegionEpoch();
         $epoch->setConfVer($region->epochConfVer);
@@ -131,7 +177,9 @@ final class RegionContextFactory
         $ctx->setRegionEpoch($epoch);
         $ctx->setPeer($peer);
         $ctx->setPriority($priority);
+        $resourceControl?->apply($ctx);
         self::applyCodec($ctx, $codec);
+        self::applyRequestContext($ctx, $requestContext);
 
         return $ctx;
     }
@@ -143,6 +191,8 @@ final class RegionContextFactory
         bool $staleRead,
         ?CodecInterface $codec = null,
         int $priority = CommandPri::Normal,
+        ?RequestContextOptions $requestContext = null,
+        ?ResourceControl $resourceControl = null,
     ): Context {
         $epoch = new RegionEpoch();
         $epoch->setConfVer($region->epochConfVer);
@@ -155,9 +205,48 @@ final class RegionContextFactory
         $ctx->setReplicaRead($replicaRead);
         $ctx->setStaleRead($staleRead);
         $ctx->setPriority($priority);
+        $resourceControl?->apply($ctx);
         self::applyCodec($ctx, $codec);
+        self::applyRequestContext($ctx, $requestContext);
 
         return $ctx;
+    }
+
+    /**
+     * Copy the optional control fields onto the Context (issue #426).
+     *
+     * Each field is written only when it differs from its proto3 default, so
+     * an unset option leaves the serialized Context byte-for-byte unchanged.
+     */
+    private static function applyRequestContext(Context $context, ?RequestContextOptions $options): void
+    {
+        if (!$options instanceof RequestContextOptions) {
+            return;
+        }
+
+        if ($options->isolationLevel !== IsolationLevel::SI) {
+            $context->setIsolationLevel($options->isolationLevel);
+        }
+        if ($options->notFillCache) {
+            $context->setNotFillCache(true);
+        }
+        if ($options->maxExecutionDurationMs > 0) {
+            $context->setMaxExecutionDurationMs($options->maxExecutionDurationMs);
+        }
+        if ($options->requestSource !== '') {
+            $context->setRequestSource($options->requestSource);
+        }
+        if ($options->resourceGroupTag !== '') {
+            $context->setResourceGroupTag($options->resourceGroupTag);
+        }
+        if ($options->busyThresholdMs > 0) {
+            $context->setBusyThresholdMs($options->busyThresholdMs);
+        }
+        if ($options->resourceGroupName !== '') {
+            $resourceControlContext = new ResourceControlContext();
+            $resourceControlContext->setResourceGroupName($options->resourceGroupName);
+            $context->setResourceControlContext($resourceControlContext);
+        }
     }
 
     private static function applyCodec(Context $context, ?CodecInterface $codec): void

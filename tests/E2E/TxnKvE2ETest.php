@@ -14,6 +14,8 @@ use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\ConnectionFactory;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
+use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
+use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException;
@@ -384,6 +386,34 @@ class TxnKvE2ETest extends TestCase
         $txn->rollback();
     }
 
+    public function testDeleteRangeCommitsTheDeletion(): void
+    {
+        $prefix = 'txn-delete-range-' . uniqid();
+        $keys = [$prefix . '-a', $prefix . '-b', $prefix . '-c'];
+        foreach ($keys as $key) {
+            $this->keysToCleanup[] = $key;
+        }
+
+        $setupTxn = $this->testClient->begin(['pessimistic' => false]);
+        foreach ($keys as $index => $key) {
+            $setupTxn->set($key, 'value-' . $index);
+        }
+        $setupTxn->commit();
+
+        $txn = $this->testClient->begin(['pessimistic' => false]);
+        $deleted = $txn->deleteRange($prefix, $prefix . '~');
+
+        $this->assertSame(3, $deleted);
+        $txn->commit();
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+
+        $check = $this->testClient->begin(['pessimistic' => false]);
+        foreach ($keys as $key) {
+            $this->assertNull($check->get($key), sprintf('deleteRange must remove %s', $key));
+        }
+        $check->rollback();
+    }
+
     // ========================================================================
     // Pessimistic transactions
     // ========================================================================
@@ -402,6 +432,54 @@ class TxnKvE2ETest extends TestCase
         $readTxn = $this->testClient->begin(['pessimistic' => false]);
         $this->assertSame('pessimistic-value', $readTxn->get($key));
         $readTxn->rollback();
+    }
+
+    public function testGetForUpdateReturnsTheValueAndLockOnlyCommitReleasesTheLock(): void
+    {
+        $key = $this->uniqueKey('txn-get-for-update');
+        $this->keysToCleanup[] = $key;
+
+        $setup = $this->testClient->begin(['pessimistic' => false]);
+        $setup->set($key, 'initial');
+        $setup->commit();
+
+        $locker = $this->testClient->begin(['pessimistic' => true]);
+        $this->assertSame('initial', $locker->getForUpdate($key));
+        $locker->commit();
+        $this->assertSame(TransactionStatus::Committed, $locker->getStatus());
+
+        // The lock-only commit must release the lock: the next writer takes it
+        // immediately instead of waiting for the pessimistic TTL.
+        $writer = $this->testClient->begin(['pessimistic' => true]);
+        $writer->set($key, 'written-after-lock');
+        $writer->commit();
+
+        $verify = $this->testClient->begin(['pessimistic' => false]);
+        $this->assertSame('written-after-lock', $verify->get($key));
+        $verify->rollback();
+    }
+
+    public function testLockKeysWithAPartialWriteCommitsTheLockOnlyKey(): void
+    {
+        $lockedKey = $this->uniqueKey('txn-lock-only');
+        $writtenKey = $this->uniqueKey('txn-lock-partial-write');
+        $this->keysToCleanup[] = $lockedKey;
+        $this->keysToCleanup[] = $writtenKey;
+
+        $setup = $this->testClient->begin(['pessimistic' => false]);
+        $setup->set($lockedKey, 'locked-value');
+        $setup->commit();
+
+        $txn = $this->testClient->begin(['pessimistic' => true]);
+        $txn->lockKeys($lockedKey);
+        $txn->set($writtenKey, 'written-value');
+        $txn->commit();
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+
+        $verify = $this->testClient->begin(['pessimistic' => false]);
+        $this->assertSame('locked-value', $verify->get($lockedKey));
+        $this->assertSame('written-value', $verify->get($writtenKey));
+        $verify->rollback();
     }
 
     public function testPessimisticReadModifyWriteDetectsInterveningCommit(): void
@@ -703,10 +781,14 @@ PHP;
     // Client lifecycle (close behavior)
     // ========================================================================
 
-    private function createFreshTxnClient(): TxnKvClient
+    private function createFreshTxnClient(?InMemoryMetrics $metrics = null): TxnKvClient
     {
         $pdEndpoints = getenv('PD_ENDPOINTS') ? explode(',', (string) getenv('PD_ENDPOINTS')) : ['pd:2379'];
-        return TxnKvClient::create($pdEndpoints);
+        $options = $metrics instanceof InMemoryMetrics
+            ? [TxnKvClient::OPT_METRICS => $metrics]
+            : [];
+
+        return TxnKvClient::create($pdEndpoints, null, $options);
     }
 
     public function testCloseThenBeginThrowsClientClosedException(): void
@@ -731,41 +813,73 @@ PHP;
         $client->begin();
     }
 
-    public function testTransactionBeforeCloseRemainsUsable(): void
+    public function testCloseRollsBackTransactionHeldAcrossClose(): void
     {
         $key = $this->uniqueKey('txn-lifecycle');
-        $otherKey = $this->uniqueKey('txn-lifecycle-other');
         $this->keysToCleanup[] = $key;
-        $this->keysToCleanup[] = $otherKey;
 
-        $client = $this->createFreshTxnClient();
+        $metrics = new InMemoryMetrics();
+        $client = $this->createFreshTxnClient($metrics);
         $txn = $client->begin(['pessimistic' => false]);
         $txn->set($key, 'value-before-close');
 
-        // Close the client — this releases the shared gRPC connection pool.
-        $client->close();
-
-        // Reading a key from the local write set does NOT require a gRPC call.
+        // Before close() the transaction is active and reads its own buffered
+        // write locally.
+        $this->assertSame(TransactionStatus::Active, $txn->getStatus());
         $this->assertSame('value-before-close', $txn->get($key));
 
-        // But reading a key NOT in the write set requires a remote gRPC call,
-        // which is blocked by the GrpcClient closed guard.
-        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidStateException::class);
-        $this->expectExceptionMessage('gRPC client is closed');
-        $txn->get($otherKey);
+        // Give the transaction a real server-side lock. close() must roll that
+        // lock back, not just discard the local write set.
+        $this->prewriteOnly($key, $txn->getStartTs(), 'value-before-close');
+
+        // close() rolls the live transaction back before it releases the
+        // transport and the PD client.
+        $client->close();
+
+        $this->assertSame(TransactionStatus::RolledBack, $txn->getStatus());
+        $this->assertSame(
+            1,
+            $metrics->getRpcStarted('tikvpb.Tikv/KvBatchRollback'),
+            'close() must issue the rollback RPC for the live transaction',
+        );
+
+        // The transaction is inactive now: using it fails before any RPC.
+        try {
+            $txn->get($key);
+            $this->fail('A transaction held across close() must not be usable');
+        } catch (InvalidStateException $e) {
+            $this->assertStringContainsString('Transaction is not active', $e->getMessage());
+        }
+
+        // The prewritten lock is gone: a fresh client reads the key as absent.
+        $reader = $this->createFreshTxnClient();
+        try {
+            $readTxn = $reader->begin(['pessimistic' => false]);
+            $this->assertNull($readTxn->get($key));
+            $readTxn->rollback();
+        } finally {
+            $reader->close();
+        }
     }
 
     public function testMultiplePostCloseBeginAllThrow(): void
     {
         $client = $this->createFreshTxnClient();
+
+        // A live client begins normally; close() changes only the post-close
+        // behaviour pinned below.
+        $txn = $client->begin(['pessimistic' => false]);
+        $this->assertSame(TransactionStatus::Active, $txn->getStatus());
+        $txn->rollback();
+
         $client->close();
 
         for ($i = 0; $i < 3; $i++) {
             try {
                 $client->begin();
                 $this->fail('Expected ClientClosedException on iteration ' . $i);
-            } catch (ClientClosedException) {
-                // Expected
+            } catch (ClientClosedException $e) {
+                $this->assertSame('Client is closed', $e->getMessage());
             }
         }
     }
@@ -794,6 +908,55 @@ PHP;
         $txnB->rollback();
 
         unset($txnA);
+    }
+
+    /**
+     * A reader that runs into many locks of one abandoned transaction asks
+     * for the transaction status once (the outcome is cached) and resolves
+     * the locks in a batch, instead of one status check and one resolve per
+     * lock (issue #428).
+     */
+    public function testScanPastManyAbandonedLocksResolvesInFewRpcs(): void
+    {
+        $lockCount = 20;
+        $prefix = 'txn-batch-resolve-' . uniqid();
+        $keys = [];
+        for ($i = 0; $i < $lockCount; ++$i) {
+            $keys[] = sprintf('%s-%03d', $prefix, $i);
+        }
+
+        // The abandoned transaction: prewrite only, 1 s TTL, never committed.
+        $abandoned = $this->testClient->begin(['pessimistic' => false]);
+        $this->prewriteOnly($keys, $abandoned->getStartTs(), 'abandoned-value');
+
+        // Wait until the lock TTL (1 s) has certainly elapsed.
+        sleep(3);
+
+        $pdEndpoints = getenv('PD_ENDPOINTS') ? explode(',', (string) getenv('PD_ENDPOINTS')) : ['pd:2379'];
+        $metrics = new InMemoryMetrics();
+        $reader = TxnKvClient::create($pdEndpoints, null, [TxnKvClient::OPT_METRICS => $metrics]);
+
+        try {
+            $txn = $reader->begin(['pessimistic' => false]);
+            $rows = $txn->scan($prefix, $prefix . '~');
+            $txn->rollback();
+
+            $this->assertSame([], $rows, 'the rolled-back puts are invisible');
+            $this->assertSame(
+                1,
+                $metrics->getRpcStarted('tikvpb.Tikv/KvCheckTxnStatus'),
+                'one status check for the whole transaction, not one per lock',
+            );
+            $this->assertLessThanOrEqual(
+                2,
+                $metrics->getRpcStarted('tikvpb.Tikv/KvResolveLock'),
+                'one resolve per region (two at most if the region split during the test), not one per lock',
+            );
+        } finally {
+            $reader->close();
+        }
+
+        unset($abandoned);
     }
 
     // ========================================================================
@@ -868,9 +1031,9 @@ PHP;
         // sub-scan starts exactly at the split boundary ("\x01\x00" / "mrr").
         // The old escape decoder stopped at the first 0x00 0x00 and produced
         // "\x01", one byte below the region's lower bound, which TiKV rejects
-        // as an invalid range. TxnKV has no reverse-scan API (only RawKV does),
-        // so a forward scan is the strongest cross-region scan coverage
-        // available for the transactional path.
+        // as an invalid range. The reverse direction over the same pre-split
+        // regions is covered by
+        // testReverseScanAcrossPreSplitRegionsWithBufferedWrites() below.
         $scan = $this->testClient->begin(['pessimistic' => false]);
         $scanned = $scan->scan("\x00", "\x72");
         $scan->rollback();
@@ -882,6 +1045,65 @@ PHP;
         foreach ($keys as $i => $key) {
             $this->assertSame('value-' . $i, $scannedMap[$key] ?? null, sprintf('scan of key %s', bin2hex($key)));
         }
+    }
+
+    public function testReverseScanAcrossPreSplitRegionsWithBufferedWrites(): void
+    {
+        $pdEndpoints = getenv('PD_ENDPOINTS') ? explode(',', (string) getenv('PD_ENDPOINTS')) : ['pd:2379'];
+
+        $this->splitTxnKeyspaceIntoRegions($pdEndpoints, 3);
+
+        $suffix = '-' . uniqid();
+        // One key per pre-split region: "\x00" is in [empty, "\x01\x00"),
+        // "\x01\x00" starts the middle region and "mrr" the last one. The
+        // suffix keeps them unique to this run.
+        $keyRegion1 = "\x00" . $suffix;
+        $keyRegion2 = "\x01\x00" . $suffix;
+        $keyRegion3 = 'mrr' . $suffix;
+        $keyRegion3b = 'qzzz' . $suffix;
+        $bufferedKey = 'qrev' . $suffix;
+        $deletedKey = $keyRegion3;
+
+        foreach ([$keyRegion1, $keyRegion2, $keyRegion3, $keyRegion3b, $bufferedKey] as $key) {
+            $this->keysToCleanup[] = $key;
+        }
+
+        $setupTxn = $this->testClient->begin(['pessimistic' => false]);
+        foreach ([$keyRegion1, $keyRegion2, $keyRegion3, $keyRegion3b] as $index => $key) {
+            $setupTxn->set($key, 'stored-' . $index);
+        }
+        $setupTxn->commit();
+
+        // The scanning transaction buffers a set above every stored key and a
+        // delete of the "mrr" key: read-your-writes must hold in reverse too.
+        $txn = $this->testClient->begin(['pessimistic' => false]);
+        $txn->set($bufferedKey, 'buffered');
+        $txn->delete($deletedKey);
+
+        $scanned = $txn->reverseScan("\x72", "\x00");
+        $txn->rollback();
+
+        $keys = array_column($scanned, 'key');
+        $this->assertNotEmpty($keys);
+
+        // The whole result is in descending byte order, including the rows
+        // from the other regions and the buffered key.
+        $sorted = $keys;
+        rsort($sorted, SORT_STRING);
+        $this->assertSame($sorted, $keys, 'reverseScan must return keys in descending order');
+
+        // Our own keys keep the same descending order; the deleted key is
+        // hidden and the buffered set appears in its sorted position.
+        $ours = array_values(array_filter(
+            $keys,
+            static fn(string $key): bool => str_contains($key, $suffix),
+        ));
+        $this->assertSame(
+            [$keyRegion3b, $bufferedKey, $keyRegion2, $keyRegion1],
+            $ours,
+            'reverseScan must span the pre-split regions and apply buffered writes',
+        );
+        $this->assertNotContains($deletedKey, $ours);
     }
 
     /**
@@ -968,47 +1190,60 @@ PHP;
     }
 
     /**
-     * Send a bare KvPrewrite for the given key, simulating a transaction
-     * abandoned right after its prewrite phase.
+     * Send bare KvPrewrite requests for the given keys (one per region, the
+     * first key is the primary), simulating a transaction abandoned right
+     * after its prewrite phase.
+     *
+     * @param string|list<string> $keys
      */
-    private function prewriteOnly(string $key, int $startTs, string $value): void
+    private function prewriteOnly(string|array $keys, int $startTs, string $value): void
     {
+        $keys = is_array($keys) ? $keys : [$keys];
         $pdEndpoints = getenv('PD_ENDPOINTS') ? explode(',', (string) getenv('PD_ENDPOINTS')) : ['pd:2379'];
         // This is a transactional prewrite: region lookups must run in the
         // MCE-encoded key space like TxnKvClient::create() (issue #415).
         $bundle = ConnectionFactory::create($pdEndpoints, null, [], new CodecV1(Mode::Txn));
 
         try {
-            $region = $bundle->pdClient->getRegion($key);
-            $store = $bundle->pdClient->getStore($region->leaderStoreId);
-            $this->assertNotNull($store, 'Leader store must be resolvable for prewrite');
+            $mutationsByRegion = [];
+            $regions = [];
+            foreach ($keys as $key) {
+                $region = $bundle->pdClient->getRegion($key);
+                $mutation = new Mutation();
+                $mutation->setOp(Op::Put);
+                $mutation->setKey($key);
+                $mutation->setValue($value);
+                $regions[$region->regionId] = $region;
+                $mutationsByRegion[$region->regionId][] = $mutation;
+            }
 
-            $mutation = new Mutation();
-            $mutation->setOp(Op::Put);
-            $mutation->setKey($key);
-            $mutation->setValue($value);
+            foreach ($mutationsByRegion as $regionId => $mutations) {
+                $region = $regions[$regionId];
+                $store = $bundle->pdClient->getStore($region->leaderStoreId);
+                $this->assertNotNull($store, 'Leader store must be resolvable for prewrite');
 
-            $request = new PrewriteRequest();
-            $request->setContext(RegionContextFactory::fromRegionInfo($region));
-            $request->setMutations([$mutation]);
-            $request->setPrimaryLock($key);
-            $request->setStartVersion($startTs);
-            $request->setLockTtl(1000);
+                $request = new PrewriteRequest();
+                $request->setContext(RegionContextFactory::fromRegionInfo($region));
+                $request->setMutations($mutations);
+                $request->setPrimaryLock($keys[0]);
+                $request->setStartVersion($startTs);
+                $request->setLockTtl(1000);
 
-            /** @var PrewriteResponse $response */
-            $response = $bundle->grpc->call(
-                (string) $store->getAddress(),
-                'tikvpb.Tikv',
-                'KvPrewrite',
-                $request,
-                PrewriteResponse::class,
-                5000,
-            );
+                /** @var PrewriteResponse $response */
+                $response = $bundle->grpc->call(
+                    (string) $store->getAddress(),
+                    'tikvpb.Tikv',
+                    'KvPrewrite',
+                    $request,
+                    PrewriteResponse::class,
+                    5000,
+                );
 
-            RegionErrorHandler::check($response);
+                RegionErrorHandler::check($response);
 
-            $errors = $response->getErrors();
-            $this->assertCount(0, $errors, 'Prewrite for abandoned lock must succeed');
+                $errors = $response->getErrors();
+                $this->assertCount(0, $errors, 'Prewrite for abandoned lock must succeed');
+            }
         } finally {
             $bundle->grpc->close();
             $bundle->pdClient->close();

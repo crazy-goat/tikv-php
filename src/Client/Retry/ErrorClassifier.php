@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\Retry;
 
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStoreAddressException;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
+use CrazyGoat\TiKV\Client\Exception\StoreUnavailableException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcStatusCode;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
@@ -15,16 +18,36 @@ use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnAbortedByGcException;
 final class ErrorClassifier
 {
     /**
-     * Classify a TiKvException into a BackoffType.
+     * Classify a TiKvException into a retry verdict.
      *
-     * The primary classification path uses the typed ErrorKind carried by
-     * RegionException, eliminating dependence on message-string matching.
-     * For exceptions that do not carry a typed kind (legacy or non-region
-     * errors), a message-based fallback is used.
+     * The built-in classifier always has an opinion: a retryable error gets
+     * the mapped {@see BackoffType}, anything else is {@see RetryVerdict::fatal()}.
+     * It never returns {@see RetryVerdict::pass()}, which exists for custom
+     * classifiers that want to defer to this one (issue #534).
+     *
+     * A RegionException is classified from its typed ErrorKind only. An
+     * errorpb.Error whose variant the enum does not know yet (a newer TiKV
+     * release) gets a bounded RegionMiss retry instead of being matched
+     * against its message or failing immediately (issue #444, DIV-08). A
+     * synthetic RegionException without a kind stays fatal. Non-region
+     * exceptions without a typed kind still use the message-based fallback,
+     * which exists for errors such as PdException.
+     */
+    public static function classify(TiKvException $e): RetryVerdict
+    {
+        $backoffType = self::classifyToBackoffType($e);
+
+        return $backoffType instanceof BackoffType
+            ? RetryVerdict::retry($backoffType)
+            : RetryVerdict::fatal();
+    }
+
+    /**
+     * Map a TiKvException to a BackoffType, or null when it is fatal.
      *
      * @return BackoffType|null BackoffType for retryable errors, null for fatal/non-retryable
      */
-    public static function classify(TiKvException $e): ?BackoffType
+    private static function classifyToBackoffType(TiKvException $e): ?BackoffType
     {
         // A rejected store address is always fatal. Checked before any message
         // matching: the raw address inside the exception may contain retry
@@ -34,9 +57,43 @@ final class ErrorClassifier
             return null;
         }
 
+        // A store in its health cooldown is a transport-level transient
+        // condition, not a routing error: wait it out through the normal RPC
+        // backoff so the next attempt is a half-open probe (issue #424).
+        if ($e instanceof StoreUnavailableException) {
+            return BackoffType::TiKvRpc;
+        }
+
+        // A per-pair KeyError is not a region error and must never be retried
+        // as a region miss (issue #251, REG-20).
+        if ($e instanceof KeyErrorException) {
+            return null;
+        }
+
+        // A CAS whose outcome is indeterminate must never be retried, even if
+        // its message happens to contain a retryable-looking fragment (the
+        // redacted key comes from a user-supplied redactor). The verdict is
+        // carried by the type, not by the message-text fallback below.
+        if ($e instanceof CasIndeterminateException) {
+            return null;
+        }
+
         // === Primary path: typed error kind on RegionException ===
-        if ($e instanceof RegionException && $e->errorKind instanceof ErrorKind) {
-            return self::classifyByKind($e->errorKind);
+        //
+        // A region error never falls through to message matching: the typed
+        // oneof is the contract, and an unrecognised variant (a newer TiKV
+        // release) gets a bounded RegionMiss retry rather than an immediate
+        // failure. The retry path invalidates the cached region for a
+        // kind-less RegionException, so the next attempt re-resolves it.
+        if ($e instanceof RegionException) {
+            if ($e->errorKind instanceof ErrorKind) {
+                return self::classifyByKind($e->errorKind);
+            }
+
+            // Only an errorpb.Error is an unrecognised REGION error. A
+            // synthetic RegionException (a response-level error string or a
+            // top-level KeyError) is not a routing signal and stays fatal.
+            return $e->fromErrorpb ? BackoffType::RegionMiss : null;
         }
 
         // === GC aborted: a transaction whose start timestamp GC has passed
@@ -66,7 +123,22 @@ final class ErrorClassifier
             return self::classifyGrpcStatus($e->grpcStatusCode);
         }
 
-        // === Fallback: message-text matching for exceptions without a typed kind ===
+        // A retry-budget exhaustion is terminal: an outer executor must not
+        // retry a give-up. The library's ServerBusy-budget message says
+        // "ServerBusy" and does not match the fallback's "ServerIsBusy"
+        // keyword, but a message that does name the region error would
+        // otherwise classify as retryable. The typed arm keeps the verdict
+        // fatal either way (issue #256).
+        if ($e instanceof RetryBudgetExhaustedException) {
+            return null;
+        }
+
+        // === Fallback: message-text matching for non-region exceptions ===
+        //
+        // RegionException returned above, so this path only sees errors that
+        // carry no typed variant at all (for example PdException, whose
+        // message is the only classification signal). It is never reached for
+        // an errorpb.Error.
         $message = $e->getMessage();
 
         // Fatal errors (non-retryable)
@@ -124,19 +196,10 @@ final class ErrorClassifier
             return BackoffType::MaxTimestampNotSynced;
         }
 
-        // Fatal flashback errors
-        if (str_contains($message, 'FlashbackInProgress')) {
-            return null;
-        }
-        if (str_contains($message, 'FlashbackNotPrepared')) {
-            return null;
-        }
-
-        // Generic exception type checks
-        if ($e instanceof RegionException) {
-            return BackoffType::RegionMiss;
-        }
-
+        // A non-region error with no recognised text is fatal by default:
+        // unknown errors must not be retried (issue #251, REG-20). Region
+        // errors never reach this point — they are classified by their typed
+        // kind or get the bounded RegionMiss retry above (issue #444).
         return null;
     }
 

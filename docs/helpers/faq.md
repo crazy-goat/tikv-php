@@ -1,7 +1,248 @@
 # FAQ — Recurring Pitfalls
 
 Frequently asked questions and recurring pitfalls in crazy-goat/tikv-php.
-Ordered roughly by how often they bite.
+Sections are ordered roughly by how often they bite, except that new ones are
+added directly below the index (newest first).
+
+**Index** — one link per section, in file order.
+
+A new section goes directly below this index, newest first, and its link
+goes at the top of the list. The fixed insertion point is what keeps two
+branches that learn something at the same time from conflicting at the end
+of the file.
+
+<!-- index:start -->
+- [Detect the cluster mode with a V2 RawKV read — the error names the storage mode](#detect-the-cluster-mode-with-a-v2-rawkv-read--the-error-names-the-storage-mode)
+- [A test that reads a value out of the file under test pins the relation, not the value (issue #731)](#a-test-that-reads-a-value-out-of-the-file-under-test-pins-the-relation-not-the-value-issue-731)
+- [A transactional scan is a read: one timestamp for every returned key](#a-transactional-scan-is-a-read-one-timestamp-for-every-returned-key)
+- [A lock-resolution deadline fix starts from the current LockResolver, not from #470's TTL sleep](#a-lock-resolution-deadline-fix-starts-from-the-current-lockresolver-not-from-470s-ttl-sleep)
+- [RetryExecutor unit tests that need zero-sleep retries: use DataIsNotReady or an explicit classifier](#retryexecutor-unit-tests-that-need-zero-sleep-retries-use-dataisnotready-or-an-explicit-classifier)
+- [Sizing a retry-budget regression test under equal jitter: do the min-cumulative-sleep math](#sizing-a-retry-budget-regression-test-under-equal-jitter-do-the-min-cumulative-sleep-math)
+- [The retry budget is per logical operation, not per execute() call](#the-retry-budget-is-per-logical-operation-not-per-execute-call)
+- [With the default settings the retry deadline fires before the ServerBusy budget](#with-the-default-settings-the-retry-deadline-fires-before-the-serverbusy-budget)
+- [Store-health invalidation runs after the retry invalidation, so only sibling regions remain](#store-health-invalidation-runs-after-the-retry-invalidation-so-only-sibling-regions-remain)
+- [PHPStan: `$this->fail()` directly after a call whose closure always throws is dead code](#phpstan-this-fail-directly-after-a-call-whose-closure-always-throws-is-dead-code)
+- [E2E tests need a running TiKV cluster (Docker)](#e2e-tests-need-a-running-tikv-cluster-docker)
+- [The Compose image runs as a non-root user; match `HOST_UID`/`HOST_GID`](#the-compose-image-runs-as-a-non-root-user-match-host_uidhost_gid)
+- [Protobuf `RepeatedField` is not a PHP array — `iterator_to_array()` before `array_map()`](#protobuf-repeatedfield-is-not-a-php-array--iterator_to_array-before-array_map)
+- [Unit tests don't need TiKV — gRPC tests do](#unit-tests-dont-need-tikv--grpc-tests-do)
+- [`composer.json` requires `ext-grpc`, but the unit job installs without it](#composerjson-requires-ext-grpc-but-the-unit-job-installs-without-it)
+- [PHP coerces numeric-string array keys to int — string-cast at every typed consumption point](#php-coerces-numeric-string-array-keys-to-int--string-cast-at-every-typed-consumption-point)
+- [Associative-array write APIs carry PHP's array-key semantics — canonical decimal keys collapse, non-canonical ones survive](#associative-array-write-apis-carry-phps-array-key-semantics--canonical-decimal-keys-collapse-non-canonical-ones-survive)
+- [The same array-key rule applies to every READ/WRITE map keyed by a TiKV key](#the-same-array-key-rule-applies-to-every-readwrite-map-keyed-by-a-tikv-key)
+- [There is no pre-push hook in this repo](#there-is-no-pre-push-hook-in-this-repo)
+- [CI is skipped entirely for non-collaborators](#ci-is-skipped-entirely-for-non-collaborators)
+- [gh issue list returns at most 30 issues by default](#gh-issue-list-returns-at-most-30-issues-by-default)
+- [No `gh milestone` subcommand — use the API](#no-gh-milestone-subcommand--use-the-api)
+- [Work starts from the lowest open version milestone](#work-starts-from-the-lowest-open-version-milestone)
+- [E2E job runs two clusters, one at a time](#e2e-job-runs-two-clusters-one-at-a-time)
+- [Coverage is enforced: the floor lives in `bin/check-coverage.php`](#coverage-is-enforced-the-floor-lives-in-bincheck-coveragephp)
+- [Every TiKV `*_ts` protobuf field must be a PD TSO timestamp, never a monotonic-clock value](#every-tikv-_ts-protobuf-field-must-be-a-pd-tso-timestamp-never-a-monotonic-clock-value)
+- [gRPC target strings accept more than host:port — always validate PD-supplied addresses](#grpc-target-strings-accept-more-than-hostport--always-validate-pd-supplied-addresses)
+- [PHP properties can never be typed `callable` (even nullable) — use `Closure`](#php-properties-can-never-be-typed-callable-even-nullable--use-closure)
+- [`$` in PCRE matches before a trailing newline — anchor with `\A…\z` for strict string validation](#-in-pcre-matches-before-a-trailing-newline--anchor-with-az-for-strict-string-validation)
+- [Classify the store-address host before policy matching — IPs are not DNS names](#classify-the-store-address-host-before-policy-matching--ips-are-not-dns-names)
+- [Store ports are part of the trust decision — the default policy rejects privileged ports](#store-ports-are-part-of-the-trust-decision--the-default-policy-rejects-privileged-ports)
+- [The shared-suffix rule must be derived from DNS-name PD hosts only](#the-shared-suffix-rule-must-be-derived-from-dns-name-pd-hosts-only)
+- [grpc-core 1.80 registers more resolver schemes than the classic set](#grpc-core-180-registers-more-resolver-schemes-than-the-classic-set)
+- [The pessimistic-lock retry loop usually exits via the do-while condition, not the budget guard](#the-pessimistic-lock-retry-loop-usually-exits-via-the-do-while-condition-not-the-budget-guard)
+- [`PessimisticLockRequest.wait_timeout` has three meanings, and 0 is not "no wait"](#pessimisticlockrequestwait_timeout-has-three-meanings-and-0-is-not-no-wait)
+- [Retry closures must re-resolve the region inside the loop — scans resolve on the sub-range start, reverse scans on the sub-range end](#retry-closures-must-re-resolve-the-region-inside-the-loop--scans-resolve-on-the-sub-range-start-reverse-scans-on-the-sub-range-end)
+- [`RegionErrorHandler::check()` uses the same routing table but its own metric prefix](#regionerrorhandlercheck-uses-the-same-routing-table-but-its-own-metric-prefix)
+- [`RegionErrorHandler::check()` is a closed-set `instanceof` dispatch, not duck typing (PERF-16, issue #303)](#regionerrorhandlercheck-is-a-closed-set-instanceof-dispatch-not-duck-typing-perf-16-issue-303)
+- [PHPStan `ternary.alwaysFalse` fires for by-ref bool flags mutated in a sibling closure — sequence mocks instead](#phpstan-ternaryalwaysfalse-fires-for-by-ref-bool-flags-mutated-in-a-sibling-closure--sequence-mocks-instead)
+- [PHPStan remembers a helper's return value across calls — poll loops need `@phpstan-impure`](#phpstan-remembers-a-helpers-return-value-across-calls--poll-loops-need-phpstan-impure)
+- [Bash 3.2 portability: process substitution, tab-IFS, BSD/GNU sed/date](#bash-32-portability-process-substitution-tab-ifs-bsdgnu-seddate)
+- [A negative scan limit is a uint32 overflow, not a no-op — reject it before the wire](#a-negative-scan-limit-is-a-uint32-overflow-not-a-no-op--reject-it-before-the-wire)
+- [Metrics on a shared collaborator: nullable + accessor + in-place attach, and one sole owner per emission reason](#metrics-on-a-shared-collaborator-nullable--accessor--in-place-attach-and-one-sole-owner-per-emission-reason)
+- [Wrapping a formerly-direct call site in RetryExecutor flips its NotLeader ownership — and mocks must answer getByKey() and expect its invalidate()s](#wrapping-a-formerly-direct-call-site-in-retryexecutor-flips-its-notleader-ownership--and-mocks-must-answer-getbykey-and-expect-its-invalidates)
+- [Error-handling docs must be derived from source, not from the issue text](#error-handling-docs-must-be-derived-from-source-not-from-the-issue-text)
+- [The 0.x semver facts: Composer's caret is patch-only, and a finding's `[Unreleased]` anchor expires](#the-0x-semver-facts-composers-caret-is-patch-only-and-a-findings-unreleased-anchor-expires)
+- [A guard test only guards where CI runs it — the `docs-regex` decides that](#a-guard-test-only-guards-where-ci-runs-it--the-docs-regex-decides-that)
+- [TTL mode and TxnKV are mutually exclusive — say it at every enable-ttl recommendation](#ttl-mode-and-txnkv-are-mutually-exclusive--say-it-at-every-enable-ttl-recommendation)
+- [PHPUnit `--fail-on-skipped`: any skip fails, and mocking `\Grpc\Call` without ext-grpc ERRORs (not skips)](#phpunit---fail-on-skipped-any-skip-fails-and-mocking-grpccall-without-ext-grpc-errors-not-skips)
+- [A PHPUnit suite selector that matches nothing exits 0 — use `--fail-on-empty-test-suite`](#a-phpunit-suite-selector-that-matches-nothing-exits-0--use---fail-on-empty-test-suite)
+- [Rector version drift: local rector ≠ CI rector (no committed composer.lock)](#rector-version-drift-local-rector--ci-rector-no-committed-composerlock)
+- [PHPUnit attributes: docblock must IMMEDIATELY precede the declaration (issue #452)](#phpunit-attributes-docblock-must-immediately-precede-the-declaration-issue-452)
+- [Don't test generated proto setter behavior in unit tests (PR #498)](#dont-test-generated-proto-setter-behavior-in-unit-tests-pr-498)
+- [Catching a RegionException around `RegionErrorHandler::check()` is safe because check() invalidates BEFORE throwing](#catching-a-regionexception-around-regionerrorhandlercheck-is-safe-because-check-invalidates-before-throwing)
+- [Replica reads: selection must live inside the retry closure, and DataIsNotReady is an exclusion signal](#replica-reads-selection-must-live-inside-the-retry-closure-and-dataisnotready-is-an-exclusion-signal)
+- [Re-grouping a key batch restores the retry budget — cap the regroups](#re-grouping-a-key-batch-restores-the-retry-budget--cap-the-regroups)
+- [Channel arguments change ext-grpc's persistent-channel key (#265)](#channel-arguments-change-ext-grpcs-persistent-channel-key-265)
+- [There is no `grpc.http2.initial_window_size` channel arg (#423)](#there-is-no-grpchttp2initial_window_size-channel-arg-423)
+- [ext-grpc's persistent channels are shared and reference-counted (#283)](#ext-grpcs-persistent-channels-are-shared-and-reference-counted-283)
+- [The issue's suggested fix can silently differ from what the test suite needs — reflection seams over protected methods](#the-issues-suggested-fix-can-silently-differ-from-what-the-test-suite-needs--reflection-seams-over-protected-methods)
+- [Escaping a RetryExecutor retry loop for control flow: throw a non-TiKvException](#escaping-a-retryexecutor-retry-loop-for-control-flow-throw-a-non-tikvexception)
+- [TxnKV E2E can flake with a one-off empty scan on a fresh CI cluster](#txnkv-e2e-can-flake-with-a-one-off-empty-scan-on-a-fresh-ci-cluster)
+- [`git log master..HEAD --oneline` is the definitive "what's in this PR" check](#git-log-masterhead---oneline-is-the-definitive-whats-in-this-pr-check)
+- [Service safe-point E2E tests must assert invariants, never exact values](#service-safe-point-e2e-tests-must-assert-invariants-never-exact-values)
+- [The commit-point guard for rollback() must be on the status, not commitTs (TXN-10)](#the-commit-point-guard-for-rollback-must-be-on-the-status-not-committs-txn-10)
+- [A failed rollback is still terminal — finalise in a finally (issue #231, TXN-26)](#a-failed-rollback-is-still-terminal--finalise-in-a-finally-issue-231-txn-26)
+- [The classifier contract is a RetryVerdict — return a decision, not a throw (issue #534)](#the-classifier-contract-is-a-retryverdict--return-a-decision-not-a-throw-issue-534)
+- [A rebase can leave stray conflict markers in docs — grep before finishing](#a-rebase-can-leave-stray-conflict-markers-in-docs--grep-before-finishing)
+- [RegionCache overlap removal on put() — touching ranges are not overlapping](#regioncache-overlap-removal-on-put--touching-ranges-are-not-overlapping)
+- [A PdClientInterface mock auto-returns \[\] from scanRegions — grouping comes back empty (loud since #187)](#a-pdclientinterface-mock-auto-returns--from-scanregions--grouping-comes-back-empty-loud-since-187)
+- [Adding a `TiKvException` subclass means updating `docs/error-handling.md` in the same commit](#adding-a-tikvexception-subclass-means-updating-docserror-handlingmd-in-the-same-commit)
+- [gRPC status codes, not exception type, decide GrpcException retries — and detail text must not leak into classification](#grpc-status-codes-not-exception-type-decide-grpcexception-retries--and-detail-text-must-not-leak-into-classification)
+- [Jittered backoff makes "exact retry count" budget tests flaky — assert the range that distinguishes the budget semantics](#jittered-backoff-makes-exact-retry-count-budget-tests-flaky--assert-the-range-that-distinguishes-the-budget-semantics)
+- [Budget carry-over detection becomes probabilistic under jittered backoff](#budget-carry-over-detection-becomes-probabilistic-under-jittered-backoff)
+- [Issue duplication: a fix's refactor can silently close an older issue — grep the source before coding](#issue-duplication-a-fixs-refactor-can-silently-close-an-older-issue--grep-the-source-before-coding)
+- [A stray Markdown fence can become a legitimate closer — render the file before deleting it](#a-stray-markdown-fence-can-become-a-legitimate-closer--render-the-file-before-deleting-it)
+- [Equal-jitter randomness can collapse the separating boundary in budget assertions — assert `<=` over more iterations, never strict `<`](#equal-jitter-randomness-can-collapse-the-separating-boundary-in-budget-assertions--assert--over-more-iterations-never-strict-)
+- [An unresolvable key fails the whole call — do not "handle" the exception by writing the rest](#an-unresolvable-key-fails-the-whole-call--do-not-handle-the-exception-by-writing-the-rest)
+- [Doc enum/const lists drift — regenerate them from code, never hand-write](#doc-enumconst-lists-drift--regenerate-them-from-code-never-hand-write)
+- [PHPUnit mock `willReturnCallback` closures on PHP 8.5 must use explicit `use` — implicit capture yields null](#phpunit-mock-willreturncallback-closures-on-php-85-must-use-explicit-use--implicit-capture-yields-null)
+- [A constant named "capacity" used as a shift amount shifts away the whole timestamp — name bit counts explicitly](#a-constant-named-capacity-used-as-a-shift-amount-shifts-away-the-whole-timestamp--name-bit-counts-explicitly)
+- [TSO batching / low-res cache semantics (#420)](#tso-batching--low-res-cache-semantics-420)
+- [BatchPartialFailureException's array keys are call indices; use getFailedRegionIds() for region IDs](#batchpartialfailureexceptions-array-keys-are-call-indices-use-getfailedregionids-for-region-ids)
+- [Capturing gRPC requests in a helper-scoped PHPUnit mock callback — closure must take `$requests` by reference](#capturing-grpc-requests-in-a-helper-scoped-phpunit-mock-callback--closure-must-take-requests-by-reference)
+- [Tests pinning a not-yet-merged contract — a temporary guard, now removed](#tests-pinning-a-not-yet-merged-contract--a-temporary-guard-now-removed)
+- [RawKvBatch dispatches through `callAsync()` — tests use a dead endpoint, not a dead channel (issue #273)](#rawkvbatch-dispatches-through-callasync--tests-use-a-dead-endpoint-not-a-dead-channel-issue-273)
+- [Several legacy RawKvBatchTest TTL tests dispatch nothing (silently before #187)](#several-legacy-rawkvbatchtest-ttl-tests-dispatch-nothing-silently-before-187)
+- [Unit tests can silently pass because batch grouping dropped every key — check for a missing scanRegions mock](#unit-tests-can-silently-pass-because-batch-grouping-dropped-every-key--check-for-a-missing-scanregions-mock)
+- [PD `scanRegions(start, end)` is half-open — the maximum batch key needs an appended `\x00`](#pd-scanregionsstart-end-is-half-open--the-maximum-batch-key-needs-an-appended-x00)
+- [Byte order for TiKV key ordering — never PHP's default `sort()` or loose `<`/`>=`](#byte-order-for-tikv-key-ordering--never-phps-default-sort-or-loose-)
+- [Stubbing rollback tests: batchResolveRegions() reads the region cache first and throws on an unresolvable key since #187](#stubbing-rollback-tests-batchresolveregions-reads-the-region-cache-first-and-throws-on-an-unresolvable-key-since-187)
+- [`willReturnOnConsecutiveCalls()` on `getByKey()` is a bet on how many cache lookups the code performs (#288)](#willreturnonconsecutivecalls-on-getbykey-is-a-bet-on-how-many-cache-lookups-the-code-performs-288)
+- [Bounding a fan-out: reuse executeParallelCapped() before building a new windowed executor](#bounding-a-fan-out-reuse-executeparallelcapped-before-building-a-new-windowed-executor)
+- [Rector's PrivatizeFinalClassMethodRector also demotes private static test helpers to instance methods](#rectors-privatizefinalclassmethodrector-also-demotes-private-static-test-helpers-to-instance-methods)
+- [Pooling TSO timestamps: keep the low-res path off the pool, and bound the pool by our own clock (#292)](#pooling-tso-timestamps-keep-the-low-res-path-off-the-pool-and-bound-the-pool-by-our-own-clock-292)
+- [Adding a method to `RegionCacheInterface` is how you keep old scan tests passing (#293)](#adding-a-method-to-regioncacheinterface-is-how-you-keep-old-scan-tests-passing-293)
+- [`executeScanForRegion()`'s `$limit <= 0` sentinel means "unbounded" — continuation callers must pass the real budget (#293)](#executescanforregions-limit--0-sentinel-means-unbounded--continuation-callers-must-pass-the-real-budget-293)
+- [PHP arrow functions capture by value once — a `fn() => array_shift($seq)` stub replays the first element](#php-arrow-functions-capture-by-value-once--a-fn--array_shiftseq-stub-replays-the-first-element)
+- [The unbounded scan fan-out is windowed, and the batchScan sub-response region error is now guarded (#293)](#the-unbounded-scan-fan-out-is-windowed-and-the-batchscan-sub-response-region-error-is-now-guarded-293)
+- [`RawBatchScan` returns a flat kv list — per-range grouping needs disjoint ranges (#433)](#rawbatchscan-returns-a-flat-kv-list--per-range-grouping-needs-disjoint-ranges-433)
+- [TxnKV region lookups must be MCE-encoded (GAP-01)](#txnkv-region-lookups-must-be-mce-encoded-gap-01)
+- [Prewrite `KeyError` handling must be exhaustive and fail-closed (TXN-09, issue #214)](#prewrite-keyerror-handling-must-be-exhaustive-and-fail-closed-txn-09-issue-214)
+- [Raw user keys must not appear in exception messages either — redact and expose via a typed accessor (GRPC-10)](#raw-user-keys-must-not-appear-in-exception-messages-either--redact-and-expose-via-a-typed-accessor-grpc-10)
+- [`KeyRedactor::redact()` output is unquoted for non-empty keys — pass it to an unquoted `%s`, and anchor key-redaction guards to the `sprintf()` argument list](#keyredactorredact-output-is-unquoted-for-non-empty-keys--pass-it-to-an-unquoted-s-and-anchor-key-redaction-guards-to-the-sprintf-argument-list)
+- [The pessimistic-lock error loop is also exhaustive/fail-closed (TXN-25, issue #454)](#the-pessimistic-lock-error-loop-is-also-exhaustivefail-closed-txn-25-issue-454)
+- [Range-op retries: dispatch-phase re-resolve (#190) and response-borne retry (#566)](#range-op-retries-dispatch-phase-re-resolve-190-and-response-borne-retry-566)
+- [Batch region errors: eager first dispatch + retry in the waiter (#183)](#batch-region-errors-eager-first-dispatch--retry-in-the-waiter-183)
+- [EpochNotMatch `current_regions` has no leader — seed it from the stale cached entry (issue #246)](#epochnotmatch-current_regions-has-no-leader--seed-it-from-the-stale-cached-entry-issue-246)
+- [A refreshed EpochNotMatch can leave a prewrite group spanning regions — re-group before retry (issue #246)](#a-refreshed-epochnotmatch-can-leave-a-prewrite-group-spanning-regions--re-group-before-retry-issue-246)
+- [`limit: 0` scans paginate and are guarded, not capped (RAW-06, issue #191)](#limit-0-scans-paginate-and-are-guarded-not-capped-raw-06-issue-191)
+- [A scan cap that is *reached* is not a scan that was *truncated* — probe for one more row](#a-scan-cap-that-is-reached-is-not-a-scan-that-was-truncated--probe-for-one-more-row)
+- [The optimistic prewrite primary region is always processed first — the heartbeat guard only bites for async commit (TXN-13, #218)](#the-optimistic-prewrite-primary-region-is-always-processed-first--the-heartbeat-guard-only-bites-for-async-commit-txn-13-218)
+- [TxnHeartBeat on a successfully one-phase-committed txn returns `TxnNotFound` — never heartbeat after `try_one_pc` (TXN-13 review)](#txnheartbeat-on-a-successfully-one-phase-committed-txn-returns-txnnotfound--never-heartbeat-after-try_one_pc-txn-13-review)
+- [A feature-gap fix obligates a docs sweep of its own "currently only the first…" claims](#a-feature-gap-fix-obligates-a-docs-sweep-of-its-own-currently-only-the-first-claims)
+- [`unlink()` needs write permission on the **parent directory**, not on the file](#unlink-needs-write-permission-on-the-parent-directory-not-on-the-file)
+- [PHPUnit counts a verified mock as one assertion — `expectNotToPerformAssertions()` asserts nothing and back-fires](#phpunit-counts-a-verified-mock-as-one-assertion--expectnottoperformassertions-asserts-nothing-and-back-fires)
+- [A TTL array shorter than the pair list breaks the `int[]` contract — the count check belongs in the public helper](#a-ttl-array-shorter-than-the-pair-list-breaks-the-int-contract--the-count-check-belongs-in-the-public-helper)
+- [A proto3 default is not serialized — an explicit `CommandPri::Normal` is wire-neutral](#a-proto3-default-is-not-serialized--an-explicit-commandprinormal-is-wire-neutral)
+- [A cached gRPC channel must never be closed while calls run on it — `maxChannels` is a soft cap (#278)](#a-cached-grpc-channel-must-never-be-closed-while-calls-run-on-it--maxchannels-is-a-soft-cap-278)
+- [A PD mock that ignores the `ScanRegions` limit breaks the batched region loader (issue #282)](#a-pd-mock-that-ignores-the-scanregions-limit-breaks-the-batched-region-loader-issue-282)
+- [A scratch tree that symlinks `vendor/` silently runs the *branch's* sources](#a-scratch-tree-that-symlinks-vendor-silently-runs-the-branchs-sources)
+- [Counting gRPC cancellations in a test: `GrpcFuture::__destruct()` always cancels, so keep your own reference](#counting-grpc-cancellations-in-a-test-grpcfuture__destruct-always-cancels-so-keep-your-own-reference)
+- [The batch executor cancels on a deadline breach and on an unexpected throwable — not on a `TiKvException`](#the-batch-executor-cancels-on-a-deadline-breach-and-on-an-unexpected-throwable--not-on-a-tikvexception)
+- [An audit issue's premise can expire: the slow-log wrapper has kept the inner future since #183](#an-audit-issues-premise-can-expire-the-slow-log-wrapper-has-kept-the-inner-future-since-183)
+- [Documenting a deprecated option key: guard the quoted form, check the premise, and describe the code as it is](#documenting-a-deprecated-option-key-guard-the-quoted-form-check-the-premise-and-describe-the-code-as-it-is)
+- [An audit issue's "this loop is sequential" premise expires — read the tree before re-implementing](#an-audit-issues-this-loop-is-sequential-premise-expires--read-the-tree-before-re-implementing)
+- [A region layout built from variable-width keys ("k1", "k10") makes the regions overlap — the cache then drops one of them](#a-region-layout-built-from-variable-width-keys-k1-k10-makes-the-regions-overlap--the-cache-then-drops-one-of-them)
+- [The `slowLog` option is RawKV-only](#the-slowlog-option-is-rawkv-only)
+- [Infection forces `stopOnDefect="true"` — one PHP warning truncates the whole mutation score](#infection-forces-stopondefecttrue--one-php-warning-truncates-the-whole-mutation-score)
+- [A relative timing control in a unit test needs a warmup, or protobuf autoload lands in the first measured phase](#a-relative-timing-control-in-a-unit-test-needs-a-warmup-or-protobuf-autoload-lands-in-the-first-measured-phase)
+- [A token-scanning guard test must recognise how `token_get_all()` spells a property, an operator and a keyword](#a-token-scanning-guard-test-must-recognise-how-token_get_all-spells-a-property-an-operator-and-a-keyword)
+- [A PHPCS exclude pattern of `*.cache` silently excludes every path that contains "cache"](#a-phpcs-exclude-pattern-of-cache-silently-excludes-every-path-that-contains-cache)
+- [A `NullLogger` subclass may record: deciding from `log()` alone silences it](#a-nulllogger-subclass-may-record-deciding-from-log-alone-silences-it)
+- [A guard that asks the logger once freezes the answer](#a-guard-that-asks-the-logger-once-freezes-the-answer)
+- [`0` means "disabled" in one knob and "invalid" in another — the knob decides](#0-means-disabled-in-one-knob-and-invalid-in-another--the-knob-decides)
+- [An `options['timeout']` / `options['slowLog']` entry the client cannot apply is a startup error, not a no-op](#an-optionstimeout--optionsslowlog-entry-the-client-cannot-apply-is-a-startup-error-not-a-no-op)
+- [MCE marker for a key is 0xFF - pad, not a fixed value (issue #252)](#mce-marker-for-a-key-is-0xff---pad-not-a-fixed-value-issue-252)
+- [A test double for `PdClient::getRegion()` must contain the key (#253)](#a-test-double-for-pdclientgetregion-must-contain-the-key-253)
+- [GrpcClient: every RPC must be metered through `startRpc()` / `completeRpc()`, never `rpcStarted()` / `rpcCompleted()` directly](#grpcclient-every-rpc-must-be-metered-through-startrpc--completerpc-never-rpcstarted--rpccompleted-directly)
+- [Why does `composer update` not install the newest packages? (#311)](#why-does-composer-update-not-install-the-newest-packages-311)
+- [Why is the `PdClient` store cache not nullable? (#298)](#why-is-the-pdclient-store-cache-not-nullable-298)
+- [The idle sweep of `GrpcClient` must run on the cache-hit path too, and tests age channels with the injected clock (#277)](#the-idle-sweep-of-grpcclient-must-run-on-the-cache-hit-path-too-and-tests-age-channels-with-the-injected-clock-277)
+- [The batch deadline is finite by default, and checked only between waits (#275)](#the-batch-deadline-is-finite-by-default-and-checked-only-between-waits-275)
+- [Destructors log best-effort and skip rollback during shutdown (#287)](#destructors-log-best-effort-and-skip-rollback-during-shutdown-287)
+<!-- index:end -->
+
+## Detect the cluster mode with a V2 RawKV read — the error names the storage mode
+
+The per-mode end-to-end runners have to know whether the cluster is V1,
+V1TTL or API V2 before a suite starts (issue #730). TiKV exposes no
+cluster-level mode endpoint, but one API V2 RawKV read answers all three
+without writing anything (`tests/E2E/ClusterMode.php`, called by
+`bin/cluster-mode.php`):
+
+- an API V2 server serves the read normally;
+- a V1TTL server refuses it with `Api version in request does not match with
+  TiKV storage, cmd: raw_get, storage: V1ttl, request: V2`;
+- a V1 server refuses it with the same message naming `storage: V1`.
+
+The refusal carries the server's storage mode, and the probe parses that
+token. Do not replace it with a V1 raw TTL request: measured against TiKV
+8.5.5, `getKeyTTL()` against a V1 cluster did not answer within 10 s (the
+retry budget expired), and a `put()` with a TTL returned the documented
+`ttl is not enabled` error only after ~2.2 s and wrote a key. The probe is
+best-effort by design: when it cannot reach a store (for example a host run
+where PD advertises `tikv1:20160`, which resolves only inside the compose
+network) it warns and lets the suite run, and `tests/E2E/ClusterProbe.php`
+reports the unreachable cluster with a better message.
+
+## A test that reads a value out of the file under test pins the relation, not the value (issue #731)
+
+`tests/Unit/Bin/CoverageFloorCheckTest.php` greps `DEFAULT_COVERAGE_FLOOR` out of
+`bin/check-coverage.php` and drives the check with it. That is the right shape — the
+script owns the value and the test cannot drift from it — but it does **not** guard the
+value: a scratch copy of the script with the constant set to 86.5, 88.2 (or 100.0) passes
+the whole suite, because every fixture is derived from whatever the constant says. What
+the test pins is the comparison (below the floor fails, at or above it passes, a report a
+tenth of a point below it fails, `--floor` overrides the default).
+
+Two consequences worth remembering:
+
+1. **Do not describe such a test as pinning the constant.** The coverage floor is a ratchet
+   by convention: raising it is a deliberate edit in `bin/check-coverage.php` and the diff
+   is the review. A prose claim that the suite "pins the floor value" is wrong, and the
+   changelog carried exactly that claim until issue #731.
+2. **Do not confuse the two directions.** A guard that derives a list from `src/` (option
+   keys, subclasses, table rows) catches drift, because the source changes without the
+   docs. A test that reads the value under test and asserts *with* it pins only the
+   relation — so the value must not be restated in prose either, or the copy becomes
+   another place to keep in step. The coverage floor is now named only as
+   `DEFAULT_COVERAGE_FLOOR`, and `bin/check-coverage.php` prints the value it applied.
+
+## A transactional scan is a read: one timestamp for every returned key
+
+`Transaction::scan()` used to record only the **write-set** keys in
+`$readTsByKey`, so a pessimistic `scan()` followed by a `set()` of a scanned
+key minted a fresh TSO as `for_update_ts` and TiKV could not see a commit that
+happened between the scan and the write — the lost update #209 prevents for
+`get()`/`batchGet()` (issue #724). A scan reads every row at the transaction's
+snapshot (`startTs`), so one timestamp taken before the RPC covers the whole
+scan: `Transaction::scan()` assigns it to every returned key after the reader
+returns, and `TxnReader::finalizeScanResults()` records the same rows in the
+tracked read set (skipping a key the transaction also wrote, which returns the
+buffered value, not a snapshot read). The assignment uses `??=`, so an earlier
+`get()` timestamp wins — it is the more conservative one, because any commit
+after it becomes a conflict. Pinned by
+`TransactionTest::testEagerPessimisticWriteAfterScanReusesTheScansTimestamp`
+and `::testScanRecordsTheScannedKeysInTheTrackedReadSet`; both fail when the
+per-row `readTsByKey` assignment or the `setReadValue()` loop is dropped.
+
+## A lock-resolution deadline fix starts from the current LockResolver, not from #470's TTL sleep
+
+Issue #569 describes `LockResolver` capping a lock-TTL `usleep()` at
+`maxBackoffMs`, but #206 removed that sleep: a live lock now raises
+`TxnRetryableException` and the caller's `RetryExecutor` owns the backoff.
+The remaining overshoot is the lock-resolution RPC time (`lockResolveTimeoutMs`
+defaults to 5 s and the TSO fetch to 3 s), not a sleep. The seam is
+`RetryBudget`: `RetryExecutor::beginOperation()` returns an executor whose
+`execute()` calls share one budget, and `RetryExecutor::currentBudget()` exposes
+that same object. `RetryBudget::remainingDeadlineMs()` computes the live value
+at call time, and `TwoPhaseCommitter` / `TxnReader` pass it into
+`LockResolver::resolveLock()` / `resolveLocks()`. `LockResolver` converts that
+value once into an absolute deadline and recomputes the live remaining time
+before every nested RPC, so the TSO fetch, `CheckTxnStatus`,
+`CheckSecondaryLocks` and `ResolveLock` share one budget instead of each
+starting from the full snapshot. Do not reintroduce a sleep in `LockResolver`:
+it would break the #206 resolve-then-retry contract. The budget is the single
+source of truth for the deadline; do not add a second context object next to
+it. The live value is computed at call time, so time spent inside the current
+attempt's RPC is already deducted; a snapshot taken before the attempt would
+overstate it.
 
 ## RetryExecutor unit tests that need zero-sleep retries: use DataIsNotReady or an explicit classifier
 
@@ -11,12 +252,13 @@ Since issue #241 (REG-10) `EpochNotMatch` classifies as `BackoffType::EpochNotMa
 ~10 s of real wall clock and burns ~11 s of budget. To keep a retry test fast
 and deterministic: (a) throw `DataIsNotReady` — still the only zero-sleep class,
 so the attempt cap fires in milliseconds; (b) pass an explicit
-`fn () => BackoffType::None` classifier; or (c) when you WANT the new behavior,
+`fn (): RetryVerdict => RetryVerdict::retry(BackoffType::None)` classifier; or (c) when you WANT the new behavior,
 use a small `maxBackoffMs` (e.g. 50) so the sleep budget exhausts after a
 handful of 2/4/8/16 ms retries — a regression test can then assert
 `attempts < DEFAULT_MAX_ATTEMPTS` and a minimum wall-clock elapsed time.
-Remember that budget exhaustion for sleep-budget classes **rethrows the
-original TiKvException**, not `RetryBudgetExhaustedException`, and that
+Remember that budget exhaustion for sleep-budget classes also throws
+`RetryBudgetExhaustedException` (with the original TiKvException in
+`getPrevious()`), and that
 `Backoff::exponential(..., equalJitter: true)` returns `[base/2, base]` — so
 `sleepMs(100)` for a cap of 500 returns in `[250, 500]`, never exactly the cap.
 
@@ -39,6 +281,71 @@ sleeps alone (budget exhaustion implies > 50 ms of sleeps), not from
 scheduling overhead. The #241 tests in `RetryExecutorTest` are the reference
 implementation of this sizing.
 
+## The retry budget is per logical operation, not per execute() call
+
+Since issue #223 a client's fan-out entry points wrap their `RetryExecutor`
+in `beginOperation()`, so every `execute()` call for one scan, batch,
+transactional read, commit, rollback or range operation charges the same
+`maxBackoffMs`, `serverBusyBudgetMs` and wall-clock deadline. A standalone
+`RetryExecutor` still resets the budget on every `execute()` call (issue
+#271), and `beginOperation()` on the same executor starts a new operation.
+Consequence for tests: a multi-region `RawKvScanner`/`RawKvRangeOps`/
+`TxnReader` operation shares one budget across regions (a later region gets
+no fresh budget after an earlier one spent it), while two calls to
+`execute()` on a bare executor each get a full budget. The attempt cap stays
+per `execute()` call (one retry loop), so a wide fan-out does not exhaust it
+on ordinary one-retry-per-region traffic.
+
+## With the default settings the retry deadline fires before the ServerBusy budget
+
+`RetryExecutor` charges `serverBusyBudgetMs` (60 s) only for `ServerBusy`
+backoff sleeps, while `retryDeadlineMs` (30 s) is checked before every
+attempt and before every sleep, with the sleep clamped to the remaining
+deadline. The budget accumulator is charged the pre-clamp sleep, so it can
+exceed the wall clock by up to one maximum ServerBusy sleep: the
+accumulated charge is bounded by roughly `deadline + 10 s` ≈ 40 s, still
+below the 60 s budget. With the defaults the deadline therefore always binds
+first and the ServerBusy budget is unreachable — raising it alone changes
+nothing. The deadline is guaranteed to bind first only while the budget is
+at least one maximum ServerBusy backoff (~10 s) above it; when the budget is
+within ~10 s of the deadline or below it, either can bind. Diagnostics
+differ only in the message: the deadline throws
+`RetryBudgetExhaustedException` with `Retry deadline (...) exhausted`, while
+an exhausted ServerBusy budget throws the same class with
+`ServerBusy budget (...) exhausted`; both carry the original `ServerIsBusy`
+error in `getPrevious()`. See
+[ServerBusy Budget vs Retry Deadline](../configuration.md#serverbusy-budget-vs-retry-deadline).
+
+## Store-health invalidation runs after the retry invalidation, so only sibling regions remain
+
+Issue #424 records a transport failure at the end of `RetryExecutor`'s catch,
+after the existing routing invalidation has already dropped the region the
+failed attempt was routed through. `RegionResolver::recordStoreFailure()`
+therefore invalidates the *other* cached regions whose leader is the same
+store, with reason `store_unhealthy`; the failing region is already gone under
+`retry_region_error` (or `fatal_region_error`). A test that asserts one
+`store_unhealthy` emission must cache a second region on the same store.
+Success recording is skipped when the caller supplied no target-store provider
+and no failure state is tracked, so the common success path does not pay an
+extra cache lookup; once a failure is recorded, the leader lookup runs so a
+success can reset the counter.
+
+Failure recording uses the exception's own `targetAddress`, resolved through
+`RegionResolver`'s address-to-store index, not the outer operation's provider.
+That is what keeps a PD outage (`pd:2379` is a configured PD endpoint and is
+never in the index) and a nested lock-resolution RPC against store B from
+demoting store A. An address that was never validated through
+`RegionResolver::validateStoreAddress()` is deliberately not guessed: a
+synthetic or direct `GrpcClient` address records nothing. `CasIndeterminateException`
+is unwrapped to its underlying `GrpcException` before this check.
+
+The consecutive-failure counter expires after `DEFAULT_FAILURE_WINDOW_MS`
+(60 s), so isolated failures spread over time never accumulate into a
+demotion. An unhealthy store does **not** become healthy when its cooldown
+expires: it is half-open and routable, but `isHealthy()` and a gauge fed from
+`storeHealthChanged()` stay false until a probe actually succeeds. This is
+intentional — the cooldown is not evidence of recovery.
+
 ## PHPStan: `$this->fail()` directly after a call whose closure always throws is dead code
 
 A test like `try { $executor->execute($k, fn () => throw …); $this->fail(...); } catch (TiKvException) {}`
@@ -58,6 +365,43 @@ anyway if the code under test misbehaves (issue #241).
 The `E2E-RawKV` and `E2E-TxnKV` testsuites require real TiKV nodes. Start
 the cluster with `make up` (PD on 2379, tikv1/2/3 on 20160/20161/20162),
 stop with `make down`. If state gets corrupted: `make clean && make up`.
+
+## The Compose image runs as a non-root user; match `HOST_UID`/`HOST_GID`
+
+`Dockerfile` creates an unprivileged `app` user and runs Composer, PHPUnit and
+the default `CMD` as it. `docker-compose.yml` bind-mounts the checkout at
+`/app`, so the image user must be the checkout owner or Composer cannot write
+`vendor/` and PHPUnit cannot write `.phpunit.cache/`. Compose builds the user
+from `HOST_UID`/`HOST_GID`; the `Makefile` and the E2E runner scripts fill both
+from `id -u` / `id -g`. A direct `docker compose build`/`run` on a host whose
+owner is not `1000` needs them in the environment, and changing them requires a
+rebuild because they are build args. The symptom of a mismatch is
+`Permission denied` under `/app` during `composer install` or a test run.
+
+A host GID that already exists in Alpine does not fail the build. macOS
+`staff` is GID 20 and Alpine owns several low GIDs, so the `app` group falls
+back to a free GID and the build prints a warning; the bind mount is governed
+by the owner UID, so writes still work. A host UID that already exists (for
+example `ntp` or `guest`) is reused numerically, and `USER` is numeric so no
+passwd entry is required. `APP_UID=0` is refused with an explicit error
+instead of silently building a root-running image.
+
+If you used the previous root-running image, `vendor/` and `.phpunit.cache/`
+in an existing checkout are root-owned and the first run as `app` fails with
+`Permission denied`. Fix it once:
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" vendor .phpunit.cache
+```
+
+or remove both and let Composer and PHPUnit recreate them:
+
+```bash
+rm -rf vendor .phpunit.cache && composer install
+```
+
+The base image digest is pinned in `Dockerfile`; bump it together with the
+`alpine:3.21` tag.
 
 ## Protobuf `RepeatedField` is not a PHP array — `iterator_to_array()` before `array_map()`
 
@@ -87,8 +431,8 @@ extension-free (see the section above). Two consequences:
   `extensions: grpc` to that job**: the obvious "fix" for a red unit job
   would silently delete the guarantee that the Unit suite runs without the
   extension. Every other job (lint, `grpc-unit-tests`, `integration-tests`,
-  the two E2E jobs) installs the extension and therefore enforces the
-  requirement.
+  the two E2E jobs, and the mutation job) installs the extension and
+  therefore enforces the requirement.
 - The flag has a second effect: Composer drops the ignored requirement from
   the generated `vendor/composer/platform_check.php`, so the autoloader still
   boots on a machine without the extension. Without the flag the generated
@@ -100,6 +444,25 @@ The local scripts follow the same rule: `bin/worktree-setup.sh` (used by
 on a machine that has it (an extension that is too old is still reported) and
 the Unit-only workflow keeps working on one that has not. Re-check both
 whenever the job's PHP setup changes.
+
+A missing extension must not hide the transport tests, though (issue #284):
+
+- `phpunit.xml` enables `displayDetailsOnSkippedTests` and
+  `displayDetailsOnTestsThatTriggerWarnings`; `GrpcExtensionGate` emits one
+  `E_USER_WARNING` per skipped class (once, not once per test), so every run
+  names each skipped transport class and its reason instead of reducing it to
+  one `S`. The warning is what makes the class visible in the TestDox output
+  the CI jobs and composer scripts use, because the TestDox printer ignores
+  `displayDetailsOnSkippedTests`.
+- The gate's message names the test class, the `ext-grpc >= 1.57` requirement
+  and `pecl install grpc`, and points at `composer test:grpc`.
+- The `grpc-unit-tests` job sets `REQUIRE_GRPC_EXTENSION=1`; if `ext-grpc`
+  disappears from its PHP setup, the gate calls `self::fail()` with that
+  message instead of skipping. The job also passes `--fail-on-skipped`, so a
+  skip fails the build either way.
+- The `unit-tests` job needs no such flag: it passes `--fail-on-skipped`, so a
+  transport test that leaks into the Unit suite fails there instead of
+  skipping.
 
 ## PHP coerces numeric-string array keys to int — string-cast at every typed consumption point
 
@@ -191,8 +554,11 @@ rule, so all of them declare `array-key`:
 correctness-of-the-declaration fix only, not an API change.
 
 Pinned by `tests/Unit/RawKv/RawKvBatchArrayKeyTest.php` (the BatchCommands
-multiplexer is the ext-grpc-free transport seam) and
-`tests/Unit/TxnKv/TxnReaderArrayKeyTest.php`.
+multiplexer is the ext-grpc-free transport seam), its public-boundary sibling
+`tests/Unit/RawKv/RawKvClientBatchGetArrayKeyTest.php` (issue #202, RAW-17 —
+the same finding as #261, filed separately by the audit; the production fix
+already shipped in #603, so only the client-level regression test was added)
+and `tests/Unit/TxnKv/TxnReaderArrayKeyTest.php`.
 
 ## There is no pre-push hook in this repo
 
@@ -243,22 +609,32 @@ docker-compose.txnkv.yml up`.
 
 CI runs the `Unit` and `Grpc` suites together under PCOV in the `grpc-unit-tests` job, uploads the
 Clover report as the `coverage-clover` artifact and fails the build when the line coverage drops
-below the floor. The floor is `DEFAULT_COVERAGE_FLOOR` in `bin/check-coverage.php` (87.0 %) and it
-is a ratchet — it only moves up. `composer test:coverage` runs the same suites and the same
-check, so a red build is reproducible locally.
+below the floor. The floor is `DEFAULT_COVERAGE_FLOOR` in `bin/check-coverage.php` and it
+is a ratchet — it only moves up. The value is not repeated here: the script prints the
+floor it applied, so there is nothing to keep in step. `composer test:coverage` runs the
+same suites and the same check, so a red build is reproducible locally.
 
 Two traps when measuring coverage:
 
 1. **The metric excludes the generated `src/Proto` classes.** `phpunit.xml` excludes them from the
    `<source>` set; they are ~62 % of the executable lines of `src/` and are not hand-written, so
-   counting them would report 42 % instead of 87 % for the same run.
+   counting them would report 42 % for the same run.
 2. **A local run needs a coverage driver.** PCOV wins over Xdebug when both are installed
    (`SebastianBergmann\CodeCoverage\Driver\Selector` checks PCOV first), and the two measure the
    same metric within a few tenths of a point — but only with Xdebug in coverage mode
-   (`xdebug.mode=coverage`; the default `develop` mode makes PHPUnit report "No code coverage
-   driver is available"). `composer test:coverage` passes `-d xdebug.mode=coverage` for that
-   reason. `ext-grpc` is required too: the `Grpc` suite mocks `\Grpc\Call`, which is a hard error
-   (not a skip) without the extension.
+   (`xdebug.mode=coverage`; the default `develop` mode makes PHPUnit refuse to collect and warn
+   that `XDEBUG_MODE=coverage` has to be set). `composer test:coverage` passes
+   `-d xdebug.mode=coverage` for that reason. `ext-grpc` is required too: the `Grpc` suite mocks
+   `\Grpc\Call`, which is a hard error (not a skip) without the extension. Neither driver is a
+   project dependency: install PCOV with `sudo apt-get install php-pcov` or `pecl install pcov`
+   (then add `extension=pcov.so` to `php.ini`). `composer test:coverage` also raises
+   `memory_limit` to `-1`, because the combined run does not fit the common 128M default.
+
+`phpunit.xml` configures no coverage report on purpose (issue #556): a report block there makes
+every bare `vendor/bin/phpunit` run request a driver, so on the documented local setup
+(`xdebug.mode=debug`) it exits 1 with the warning above although every test passed, and with a
+driver in coverage mode it leaves `coverage.xml` / `coverage-html/` behind. The report is requested
+on the command line by `composer test:coverage` and the CI coverage job.
 
 ## Every TiKV `*_ts` protobuf field must be a PD TSO timestamp, never a monotonic-clock value
 
@@ -372,10 +748,11 @@ SEC-03 (issue #306).
 
 ## The pessimistic-lock retry loop usually exits via the do-while condition, not the budget guard
 
-In `TwoPhaseCommitter::pessimisticLockBatch()` the per-attempt `remainingMs
-<= 0` guard looks like the retry-budget exit, but it is almost unreachable:
-`delayMs` is capped by `remainingMs` before sleeping, so `elapsedMs` lands
-exactly on `maxBackoffMs` and the loop leaves through the
+In `TwoPhaseCommitter::lockKeysInternal()` (called by
+`pessimisticLockBatch()` and the eager `lockKeys()`) the per-attempt
+`remainingMs <= 0` guard looks like the retry-budget exit, but it is almost
+unreachable: `delayMs` is capped by `remainingMs` before sleeping, so
+`elapsedMs` lands exactly on `maxBackoffMs` and the loop leaves through the
 `while ($elapsedMs < maxBackoffMs)` condition instead (issue #219, TXN-14).
 Both exits must be treated as "lock acquisition failed" — the fix throws
 `LockWaitTimeoutException` after the loop whenever `$needRetry` is still
@@ -383,6 +760,22 @@ true. Unit-test tip: pass a small `maxBackoffMs` (e.g. 100) to
 `createTransaction(['maxBackoffMs' => …])` to exercise budget exhaustion
 without sleeping the full default 20 s budget — and `maxBackoffMs = 0`
 hits the `remainingMs <= 0` guard after the very first locked response.
+
+The retry delay is `min(100 × 2^attempt, 10000)` ms, clipped to the
+remaining budget, so the sleeps grow 200, 400, 800 … and the last one
+never overshoots `maxBackoffMs`. The loop has no injectable clock, so the
+schedule is pinned from the `Pessimistic lock conflict, retrying` debug
+record's `delayMs` context rather than wall-clock timing
+(`TransactionTest::testPessimisticLockRetryDelayGrowsAndIsCappedByBudget`).
+
+`for_update_ts` deliberately does **not** advance on a retry
+(`TransactionTest::testPessimisticLockRetryKeepsForUpdateTsAcrossAttempts`).
+The audit issue that asked for a fresh PD timestamp per attempt (#337,
+TEST-17) assumed client-go's statement-retry semantics, but this loop only
+retries the RPC of one logical statement: a new `for_update_ts` after the
+wait would let a stale read-modify-write value pass the later prewrite
+constraint check. The caller has to retry the statement (a new read
+timestamp) instead.
 
 ## `PessimisticLockRequest.wait_timeout` has three meanings, and 0 is not "no wait"
 
@@ -396,12 +789,14 @@ also the case the audit finding quoted: the field was never set at all).
 
 The client derives the value from the remaining lock-wait budget, like
 client-go's `calculateEffectiveWaitTime`: the value sent to TiKV is
-`min(lockWaitTimeMs, remaining budget)`, so it never exceeds the budget and
-shrinks as the budget is consumed. The budget that shrinks is the **backoff**
-budget of the key group (`maxBackoffMs` minus the sleep already spent), not
-the wall clock — the group's RPC time is not part of it, so the total
-occupancy of a contended key is the budget plus the server-side waits of the
-attempts, not `maxBackoffMs` alone.
+`min(lockWaitTimeMs, remaining budget, RPC deadline - 100 ms)`, so it never
+exceeds the budget and shrinks as the budget is consumed. The budget that
+shrinks is the **backoff** budget of the key group (`maxBackoffMs` minus the
+sleep already spent), not the wall clock — the group's RPC time is not part
+of it, so the total occupancy of a contended key is the budget plus the
+server-side waits of the attempts, not `maxBackoffMs` alone. The
+`RPC deadline - 100 ms` term is the #229 cap described below; `0` is exempt
+from both the shrink and the cap because it delegates the timeout to TiKV.
 
 Note that the issue's *first* acceptance criterion ("exhausting the budget
 raises `LockWaitTimeoutException` instead of continuing to prewrite") was
@@ -409,10 +804,26 @@ already satisfied by #219/#500 before #443 was worked on — an audit issue's
 premise can expire while it waits in the milestone (the same trap as #394).
 The remaining gap was the missing `wait_timeout` and the missing knob.
 
+The #229 review found three residuals, fixed together: a positive
+`lockWaitTimeMs` is capped by the request's gRPC deadline (`writeTimeoutMs`
+minus a 100 ms headroom), because a server-side wait at or above the client
+deadline can only end in `GrpcException` (`DEADLINE_EXCEEDED`) rather than
+`KeyIsLocked`; when the deadline is shorter than the headroom the request
+carries `-1` ("do not wait"). `lockWaitTimeMs` is accepted by `create()` as
+a client-wide default, with `begin()` overriding it per transaction.
+`LockWaitTimeoutException` now carries both timeouts: `getTimeoutMs()` /
+`getBudgetMs()` are the exhausted `maxBackoffMs` budget, and
+`getConfiguredWaitTimeoutMs()` is the configured per-request wait before the
+budget and deadline caps (the message renders `0` as "TiKV default"). The
+budget is the timeout that actually expired — the exception is raised by the
+client-side loop, not by TiKV's server-side wait timer — so the historical
+accessor keeps its value.
+
 ## Retry closures must re-resolve the region inside the loop — scans resolve on the sub-range start, reverse scans on the sub-range end
 
-`RetryExecutor` invalidates the region cache and switches leader hints on
-`NotLeader`/`EpochNotMatch`, but those updates only take effect if the
+`RetryExecutor` invalidates the region cache on routing errors
+(`NotLeader`/`EpochNotMatch`/`RegionNotFound`/`StoreNotMatch`/…) and switches
+leader hints on `NotLeader`, but those updates only take effect if the
 retried closure asks `RegionResolver::getRegionInfo()` again on every
 attempt. Scan closures (issue #267, GRPC-08) used to capture the
 `RegionInfo` resolved before the loop, so every retry re-sent the same
@@ -434,14 +845,16 @@ keeps a stale upper bound receives a partial success — re-clip or guard
 explicitly. The same stale-capture bug in `RawKvRangeOps`
 (deleteRange/checksum) was fixed by #190: resolution now happens inside the
 retry closure and the `scanRegions()` result is pre-populated into the
-region cache (so the first attempt is a cache hit). Remaining limitation:
-because of the #295 fan-out the retry closure only observes dispatch-phase
-failures; response-borne region errors surface at wait time as
-`BatchPartialFailureException`. Unlike `RawKvBatch` — whose response-borne
-region errors are now retried in the wait phase by #183 — this
-`RawKvRangeOps` wait-time path is still **unfixed** and remains an open gap;
-#236/#189 covered the batch wrappers, not `RawKvRangeOps`. A region that shrank
-after enumeration (a split) is also guarded by
+region cache (so the first attempt is a cache hit). Because of the #295
+fan-out the original retry closure only observed dispatch-phase failures:
+response-borne region errors surfaced at wait time as
+`BatchPartialFailureException`. Issue #566 closed that gap by moving
+`deleteRange`/`checksum` onto `CheckedGrpcFuture::fromRetryableDispatch()`
+(the #183 pattern used by the batch wrappers): the first attempt is still
+dispatched eagerly, while the wait phase runs the whole dispatch+await cycle
+under the retry executor, so a `NotLeader`/`EpochNotMatch`/… carried in the
+response is retried and the region is re-resolved on every attempt. A region
+that shrank after enumeration (a split) is also guarded by
 `RawKvRangeOps::assertRegionCoversRange()`: `deleteRange` fails closed, and
 `checksum` refuses a partial result — its data read is silently clamped by
 the region snapshot, so a truncated checksum would otherwise be XOR-merged
@@ -456,6 +869,53 @@ scan fix, the retry does not re-clip or re-group: after a split the
 re-resolved region may not cover the whole key group and the server
 keeps erroring until the budget is exhausted (documented limitation,
 same as the #500 lock path).
+
+## `RegionErrorHandler::check()` uses the same routing table but its own metric prefix
+
+`RegionErrorHandler::check()` is a second drop path beside the retry
+executor: TxnKV call sites pass their `$cache` and `$regionId`, so `check()`
+invalidates before the `RegionException` reaches `RetryExecutor`. Since
+issue #245 both paths gate the drop on the same
+`RetryExecutor::invalidatesRoutingKind()` table, so
+`ServerIsBusy`/`DiskFull`/`IsWitness`/`RecoveryInProgress` keep the cached
+entry there too. `check()` builds the `RegionException` first because the
+typed `ErrorKind` lives on it. The handler keeps its own reason prefix —
+`region_error:<kind>`, and plain `region_error` for an unclassified error —
+rather than `retry_region_error:<kind>`: the latter means "RetryExecutor
+dropped the entry before scheduling another attempt", while `check()` may run
+outside any retry executor. Do not collapse the two labels, and do not
+assume the executor owns every drop.
+
+## `RegionErrorHandler::check()` is a closed-set `instanceof` dispatch, not duck typing (PERF-16, issue #303)
+
+`check()` used to call `method_exists()` twice on every response. It now
+matches the response against the explicit set of types the client sends
+(`RawGetResponse`, `RawBatchGetResponse`, the transactional responses, …) and
+calls the getter only in the matching arm. The generated protobuf classes
+share no interface, so the set lives in the two `match (true)` blocks inside
+`check()` (region error first, then the top-level error); a new response type
+that can carry a `region_error` or a top-level `error` must be added there, or
+`check()` will silently treat it as clean. That is deliberate for an object
+the handler does not know (the `stdClass` test pins it): the handler only
+sees the client's own response types in production, and duck-typing a
+`getRegionError()` method was exactly the reflection cost the issue removed.
+The `regionErrorResponseProvider` / `topLevelErrorResponseProvider` data
+providers in `RegionErrorHandlerTest` enumerate the 24 region-error types and
+the 18 `getError()` types, so removing one from a match fails the suite
+instead of silently accepting that response.
+
+The batch-get path also walks its repeated `pairs` field once. The unary path
+resolves to the collected `array<array-key, ?string>` from
+`CheckedGrpcFuture::fromBatchGetFuture()` /
+`RegionErrorHandler::checkAndCollectBatchGet()`; the multiplexed path calls
+`check(..., checkPairErrors: false)` in `tryMultiplex()` and collects with
+`RegionErrorHandler::collectBatchGetPairs()` in `RawKvBatch::batchGet()`.
+Both loops throw the same `KeyErrorException` at the same point in the order
+(region error first, then the first bad pair), so the exception surface is
+unchanged: the unary path still wraps it in `BatchPartialFailureException`,
+the multiplexed path still lets it escape. Do not "simplify" by moving the
+pair check out of the per-region waiter on the unary path — that would change
+the wrapper the caller sees.
 
 ## PHPStan `ternary.alwaysFalse` fires for by-ref bool flags mutated in a sibling closure — sequence mocks instead
 
@@ -576,6 +1036,13 @@ unsigned value. `batchScan`/`scanIterator` use a `<= 0` guard with their
 own ('eachLimit'/'batchSize' must be greater than 0) messages; the scan
 limit itself uses the 'Scan limit must be 0 or greater' message.
 
+Issue #310 was filed before the fix shipped in v0.4.0 (#332); by the time it
+was picked up, `scan(-1)` already threw. The remaining gap was that nothing
+asserted the rejection happens before the scan RPC (a pessimistic
+`Transaction::scan()` still fetches its read timestamp first), so #310 adds
+tests and docs, not a guard — check the code before implementing an audit
+finding (the same premise-expiry trap as #394 and #361 above).
+
 ## Metrics on a shared collaborator: nullable + accessor + in-place attach, and one sole owner per emission reason
 
 Issue #474 (regionInvalidated()) settled three rules worth reusing:
@@ -632,9 +1099,10 @@ today are safe for two *different* reasons, worth knowing instead of
 re-deriving: `CheckedGrpcFutureRetryableDispatchTest`'s NotLeader-with-hint
 case never reaches the fatal block because `handleNotLeader()` claims it
 first (it returns `BackoffType::NotLeader` ahead of the classifier chain — the
-predicate would in fact answer `true` for it), and its kind-less
-`RaftEntryTooLarge` `RegionException` is built without a typed kind, so
-`errorKind === null` and the predicate rejects it before touching the cache.
+predicate would in fact answer `true` for it), and its `RaftEntryTooLarge`
+`RegionException` carries a typed non-routing kind, so the predicate rejects it
+before touching the cache. The kind-less synthetic case is covered separately
+by `testBareBatchErrorStringRegionExceptionIsFatal`.
 
 ## Error-handling docs must be derived from source, not from the issue text
 
@@ -786,8 +1254,11 @@ Facts verified empirically (PHPUnit 11.5.55, PR #484 for #323/#358/#359):
    though every test passed. `ParallelRangeOpsCapTest` and
    `CheckedGrpcFutureRetryableDispatchTest` were listed in both suites until
    issue #362; they now live in `Unit` only, which the coverage job runs too.
-5. `php -n vendor/bin/phpunit --testsuite Unit --fail-on-skipped` is the
-   faithful local simulation of CI's unit job (php -n = no extensions).
+5. `php -n vendor/bin/phpunit --testsuite Unit --fail-on-skipped` is a
+   **stricter** local simulation than CI's unit job: `php -n` ignores
+   `php.ini`, so none of the extensions configured there are loaded, while
+   CI runs `shivammathur/setup-php` with its default extension set and lacks
+   only `ext-grpc`.
 6. XML comment gotcha hit while documenting this: XML comments cannot
    contain `--` — the phrase `--testsuite` inside an XML comment breaks
    parsing with "Double hyphen within comment". Use "testsuite selector".
@@ -864,7 +1335,11 @@ Facts verified empirically (PHPUnit 11.5.57, issue #361):
 
 ## Rector version drift: local rector ≠ CI rector (no committed composer.lock)
 
-The repo has **no committed `composer.lock`**, so CI's `composer install`
+Historical note: since #311 `composer.lock` is committed and CI installs
+from it, so this drift only appears after a `composer update`. Entry below
+describes the state before that.
+
+The repo had **no committed `composer.lock`**, so CI's `composer install`
 resolves the latest rector within `^2.3` every run, while local devs use
 whatever `vendor/` happens to hold (this repo historically pinned 2.4.3).
 When rector 2.6.x shipped (2026-08), CI's Lint job started flagging 8 files
@@ -998,6 +1473,25 @@ single seam — its output is the effective channel key material — and it is
 unit-tested via reflection in the Unit suite (`GrpcClientChannelArgsTest`)
 without ext-grpc, since no real channel is created.
 
+## There is no `grpc.http2.initial_window_size` channel arg (#423)
+
+The gRPC HTTP/2 initial stream window is not a channel argument of its own.
+`grpc.http2.lookahead_bytes` (`GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES`) is the
+knob: `chttp2_transport.cc::read_channel_args()` feeds it to
+`settings.SetInitialWindowSize()` and `flow_control.set_target_initial_window_size()`.
+`grpc.http2.initial_window_size` — the name used in issue #423's sketch — does
+not exist and is silently ignored by the core, so `GrpcClient` maps
+`initialWindowSizeBytes` to `lookahead_bytes`.
+
+`lookahead_bytes` alone does **not** pin the window: while
+`grpc.http2.bdp_probe` is true (the default) the chttp2 transport's
+`PeriodicUpdate()` overwrites `target_initial_window_size_` from its BDP
+estimate and memory pressure almost immediately, so the configured value is
+only a starting point. `GrpcClient` therefore also emits
+`grpc.http2.bdp_probe => 0` when `initialWindowSizeBytes > 0`; the cost is a
+fixed window that no longer adapts to the link. Do not "fix" that by dropping
+the bdp_probe arg — the configured window would not stick.
+
 ## ext-grpc's persistent channels are shared and reference-counted (#283)
 
 `Grpc\Channel` keys its process-global persistent-channel table on the
@@ -1012,7 +1506,16 @@ channel for the target is maxed out bounded"). Measured: two handles
 on one target open a single TCP connection. `Channel::close()` is a
 reference-count decrement (`php_grpc_channel_unref()`), **not** a destroy —
 the channel survives until its last holder releases it, and the persistent
-table is one of those holders. Consequences worth remembering:
+table is one of those holders.
+
+Connection identity has a second layer: gRPC core gives each `ClientChannel`
+a subchannel from a local pool or from its process-global subchannel pool (the
+default, `grpc.use_local_subchannel_pool` false), and the global pool shares
+subchannels — and therefore TCP connections — among channels
+(`client_channel.cc`, `GetSubchannelPool()`). A different `grpc_channel` is
+therefore not automatically a different connection.
+
+Consequences worth remembering:
 
 - closing one `GrpcClient` cannot invalidate a channel another
   `GrpcClient` holds — the audit finding GRPC-24 assumed otherwise, and the
@@ -1022,10 +1525,16 @@ table is one of those holders. Consequences worth remembering:
 - a shared channel is always in the persistent table (a channel that is not
   persisted is never shared), so `close()` is safe even for a channel nobody
   else holds;
-- `GrpcClient::closeChannel()` does **not** force a reconnect: the persistent
-  entry survives and the next `getChannel()` reuses the same underlying
-  channel. The idle and the LRU eviction have the same effect — they drop
-  the cached handle, not the connection;
+- `GrpcClient::closeChannel()` forces a reconnect in both layers: it drops the
+  cached handle and builds the replacement with `'force_new' => true` (keeps
+  it out of ext-grpc's persistent table) and
+  `'grpc.use_local_subchannel_pool' => 1` (keeps its subchannel out of gRPC
+  core's global pool), so the next call gets a new underlying channel on a new
+  subchannel and a new TCP connection (issue #717; measured by counting TCP
+  accepts). The retry path is its caller — it closes the channel after an
+  `UNAVAILABLE` because that connection just failed. The idle and the LRU
+  eviction are different: they drop the cached handle but keep both pools, so
+  a later call reuses the warm connection;
 - `GrpcClient::close()` does **not** release the TCP connection either: the
   persistent entry keeps the channel alive until the process ends (or until
   the per-target bound drops the entry);
@@ -1073,11 +1582,20 @@ flake, not a code regression. If it recurs, suspect the scan loop in
 `TxnReader::executeScanForRegion()` — an empty batch with `$pending > 0` and no
 split exits silently (see `while (true)` loop, `break` conditions); a one-off
 empty answer for non-empty data is never retried.
+Fixed in #512: such an empty batch is now re-asked once (see
+`MAX_EMPTY_SCAN_REATTEMPTS`, and decisions.md for the trade-off). Tests: a
+mocked `KvScan` that answers empty is now called twice, and any `getByKey()`
+consecutive-return stub needs one more value. The truncation probe is
+re-asked too: a transient empty probe would otherwise make `scan(limit: 0)`
+return a truncated range silently.
 
-E2E note: `docker-compose run --rm php-test …` recreates the tikv
+E2E note: `docker compose run --rm php-test …` recreates the tikv
 containers it depends on; if the cluster was just (re)started the run
 container's DNS can fail with "Name does not resolve tikv1:20160" and the
-whole suite errors — wait ~20 s after `make up` before running E2E.
+whole suite errors. `scripts/test-e2e.sh` now waits until all four service
+containers are running and PD reports all three stores `Up` before the first
+test (issue #514), so the flake is gone from the full run; a manual `make up`
+followed by a per-mode script still needs ~20 s.
 
 ## `git log master..HEAD --oneline` is the definitive "what's in this PR" check
 
@@ -1118,14 +1636,30 @@ status Active so a second `commit()` could reuse the timestamp — that premise
 expired with #215, and the test now asserts the failure is swallowed and
 exactly one timestamp is minted.
 
-## The issue's suggested classifier fix would silently fall back to the default classifier — return a decision or rethrow
+## A failed rollback is still terminal — finalise in a finally (issue #231, TXN-26)
 
-The RetryExecutor's classifier chain is `handleNotLeader → classifier → ErrorClassifier`; a classifier that returns `null` is NOT a "do not retry" verdict — the executor falls through to the default `ErrorClassifier::classify()`, which retries every `GrpcException` as `TiKvRpc`. Issue #239's suggested snippet (`if ($e instanceof GrpcException) { return null; }`) would therefore have retried CAS exactly as before. To make an exception non-retriable from a custom classifier without changing `RetryExecutor`'s signature, **rethrow** it inside the classifier (the throw escapes the executor's catch and propagates with the original type/trace) — that is what `RawKvAtomic::compareAndSwap()` now does for `GrpcException` (#239). Side effect: the executor's fatal path (`'Fatal error, not retrying'` log) and its post-classification region invalidation + `closeChannel()` on `GrpcException` are skipped for the rethrown error; if a CAS transport error needs channel cleanup, that logic would have to move. If this pattern recurs, consider promoting it: a classifier result type with an explicit `Rethrow`/`Fatal` variant instead of the throw-from-classifier trick.
+`rollback()` used to set `RolledBack` and `close()` only after every RPC
+succeeded. A permanent `KvBatchRollback`/`KVPessimisticRollback` failure then
+left the transaction `Active`: `getStatus()` reported a dead transaction as
+usable, and `__destruct()` repeated the same failing rollback and logged a
+second error. The state finalisation now runs in a `finally` block around the
+RPCs, so the write/read sets are cleared and the status becomes `RolledBack`
+with the state closed on both paths, while the exception still propagates.
+Do not "retry a failed rollback": the client-side transaction is terminal by
+design, and any locks the failed RPC left behind are removed by their TTL (or
+by a lock resolver). This does not weaken #559 — that fix keeps the failure
+from being swallowed and reported as a confirmed rollback; it does not promise
+the transaction stays reusable.
+
+## The classifier contract is a RetryVerdict — return a decision, not a throw (issue #534)
+
+The RetryExecutor's classifier chain is `handleNotLeader → classifier → ErrorClassifier`. A classifier returns a `RetryVerdict`: `RetryVerdict::retry($backoff)` retries, `RetryVerdict::fatal()` stops immediately, and `RetryVerdict::pass()` falls through to the default `ErrorClassifier::classify()`. Before issue #534 the contract was `?BackoffType`, so `null` meant "no opinion" and a classifier that wanted a fatal verdict had to throw from inside the executor's catch block — which skipped the executor's fatal path (`'Fatal error, not retrying'` log, region invalidation and `closeChannel()` cleanup). Issue #239's snippet (`if ($e instanceof GrpcException) { return null; }`) is still wrong for a different reason: `null` (now `pass()`) is not "do not retry", it defers to the built-in classifier, which retries every retryable `GrpcException` as `TiKvRpc`. `RawKvAtomic::compareAndSwap()` therefore returns `RetryVerdict::fatal()` for a `GrpcException` (#239/#534), and a fatal `UNAVAILABLE` now closes the broken channel. Do not reintroduce the throw-from-classifier trick.
 
 ## A rebase can leave stray conflict markers in docs — grep before finishing
 
 All three of fix/216, fix/237 and fix/238 carried a leftover
-`their rebase (and #238 also in `docs/helpers/faq.md`), silently committed
+`>>>>>>> <sha> (...)` line right after the new CHANGELOG.md bullet after
+their rebase (and #238 also in `docs/helpers/faq.md`), silently committed
 by the follow-up fix. A squash/fixup during a rebase can resurrect markers
 from an earlier conflict that was "resolved" by keeping both sides. Before
 every push, grep the whole diff for conflict markers:
@@ -1144,6 +1678,22 @@ genuinely sharing a start key cannot coexist: the newest put wins (the
 overlap removal also deletes the equal-startKey stale entry that the
 ordered treap would otherwise retain). Supersession is silent metrics-wise;
 `invalidate()` remains the sole `regionInvalidated()` emission point.
+
+Caveat: the overlap removal itself does not compare epochs; the stale-epoch
+guard is a separate check earlier in `put()`. On the leader-known path, a
+same-ID region whose `epochVersion` is lower — or equal with a lower
+`epochConfVer` — is ignored before any removal, so an incoming *older-epoch*
+region cannot evict a newer one (issue #249, REG-18, fixed). The leaderless
+early return (`leaderStoreId === 0`) is not covered by that guard: it removes
+the same-ID and overlapping entries before the epoch check runs, so a stale
+leaderless answer can still evict a fresher entry. The guard is same-ID only:
+a split or merge changes the region layout (a new ID, or the surviving ID
+with a newer epoch), and the new range must still supersede the cached entries
+it replaces.
+
+When a unit test inspects the cache's private maps (`entriesById`, `lruOrder`)
+by reflection, PHPStan level 9 needs `is_array`/`instanceof` asserts on the
+`getValue()` results — they are `mixed`.
 
 ## A PdClientInterface mock auto-returns [] from scanRegions — grouping comes back empty (loud since #187)
 
@@ -1176,18 +1726,6 @@ shifts the counts and must be added to the tree — issue #216 added
 proactive corollary of the #394 lesson (counts derived from source, not issue
 text): when *writing* a subclass, update the enumeration in the same commit.
 
-## A rebase can leave stray conflict markers in docs — grep before finishing
-
-All three of fix/216, fix/237 and fix/238 carried a leftover
-`their rebase (and #238 also in `docs/helpers/faq.md`), silently committed
-by the follow-up fix. A squash/fixup during a rebase can resurrect markers
-from an earlier conflict that was "resolved" by keeping both sides. Before
-every push, grep the whole diff for conflict markers:
-`git diff master...HEAD | grep -n ">>>>>>>\|<<<<<<<"`. PHPCS/PHPStan do
-not catch these in Markdown files.
-
-
-
 ## gRPC status codes, not exception type, decide GrpcException retries — and detail text must not leak into classification
 
 `ErrorClassifier` used to return `BackoffType::TiKvRpc` for every
@@ -1210,18 +1748,20 @@ retryable because the outcome is indeterminate; the idempotency split is
 REG-08's job, not the classifier's.
 
 
-## Jittered backoff makes "exact retry count" budget tests flaky — assert ranges with a shared-budget lower bound
+## Jittered backoff makes "exact retry count" budget tests flaky — assert the range that distinguishes the budget semantics
 
 When all `BackoffType`s became jittered (issue #242, equal jitter `[expo/2, expo]`), unit
 tests that asserted an **exact** retry/call count against a `maxBackoffMs` budget broke:
 randomly halved sleeps can squeeze one extra attempt into the same budget
-(`tests/Unit/RawKv/RetryBudgetSharedAcrossRegionsTest.php` went from always 6 calls to
-6–8). Fix pattern: assert the invariant the test actually cares about — the *lower* bound
-that distinguishes per-region from shared budgets (`>= 6`) plus a derived upper bound
-(`<= 8`) — not the exact count. Anything comparing budget-exhaustion attempt counts must
-now tolerate ±1 attempt per jittered exponential step. Also: `1 << $attempt` instead of
-`2 ** $attempt` keeps the exponent math int-typed so Rector's `RecastingRemovalRector`
-doesn't strip a needed `(int)` cast before `intdiv()`.
+(`tests/Unit/RawKv/RetryBudgetSharedAcrossRegionsTest.php` used to assert always 6 calls,
+then 6–8 under per-region budgets; since issue #223 the same file pins the shared budget
+at 4–5 calls and the per-region alternative at 6–8). Fix pattern: assert the invariant the
+test actually cares about — the bound that distinguishes the two semantics (`<= 5` for the
+shared budget, `>= 6` for per-region) plus a derived counter-bound — not the exact count.
+Anything comparing budget-exhaustion attempt counts must now tolerate ±1 attempt per
+jittered exponential step. Also: `1 << $attempt` instead of `2 ** $attempt` keeps the
+exponent math int-typed so Rector's `RecastingRemovalRector` doesn't strip a needed `(int)`
+cast before `intdiv()`.
 
 ## Budget carry-over detection becomes probabilistic under jittered backoff
 
@@ -1254,6 +1794,77 @@ so compute the attempt count from the exponential sequence (2+4=6 ≤ 6 allows
 two retries; 6+8=14 > 6 aborts the third), and an operation that "fails twice
 then succeeds" needs a per-call failure counter (a shared `$calls % 3`
 pattern silently gives the second execute() zero retries).
+
+The same premise expiry closed issue #296 (audit PERF-09, jitter for
+`NotLeader` / `RegionMiss` / `StaleCmd`): 54036f8 (issue #242) had already
+made `BackoffType::equalJitter()` return `true` for every type, so the
+deterministic 2, 4, 8, ... ms schedule the audit describes no longer existed,
+and `BackoffTest` already asserted both the `[expo/2, expo]` range and
+non-constant values for all types. The #296 change adds only a
+NotLeader-specific pin and this note; no production code changed. Close such
+an audit import as a duplicate instead of re-implementing the jitter.
+
+The same happened to issue #320 (audit SEC-17, "pass the configured metrics
+instance through `RawKvClient::create()`"): 6911928 (#368) had already added
+`metrics: $bundle->metrics` to both `create()` methods and the region cache,
+retry executors and transactions. The acceptance criterion still open was the
+behavioural regression test — `getMetrics()` returning the injected instance
+proves the client property but not that the collaborators and the transport
+received the backend: a `GrpcClient` or resolver built with `NoOpMetrics`
+still passes the identity assertions while every counter goes nowhere.
+`MetricsWiringTest` drives one operation through each factory with
+`allowInsecure: false`, which fails closed in `getChannel()` right after
+`rpcStarted()`, and asserts the transport's `rpcStarted()` / `rpcCompleted()`
+for both factories plus the client-side `regionCacheMiss` on the RawKV path.
+
+The same premise expiry closed issue #259 (audit REG-28, "duplicated
+`getAllStores()` docblock"): 0c50f7e added two identical
+`/** @return Store[] */` blocks above `PdClient::getAllStores()`, and 6c7cbf2
+(PR #612, issue #234, the PD `ResponseHeader.error` rewrite) deleted the first
+block while it was already editing that docblock. Current `master` therefore has one block
+and `phpcs` reports nothing, so no source or test change is needed;
+`git log -S '@return Store[]' -- src/Client/Connection/PdClient.php` shows both
+the introduction and the removal. A duplicate docblock of the same shape still
+sits above `ApiV2GrpcClient::call()`
+(`src/Client/Grpc/ApiV2GrpcClient.php:57-66`, added by a1415aa0) — a separate
+finding, not part of this issue.
+
+The same premise expiry closed issue #227 (audit TXN-22, "the `priority`
+option is never written to the request `Context`"): the audit's line
+references are stale. `TxnKvClient::begin()` has read `options['priority']`
+since the option was introduced in 7404768 and passed it to `Transaction`;
+`TwoPhaseCommitter` has received it since it was split out of `Transaction`
+in 32f8948 (#173). The write path has set `Context.priority` since #441
+(`fc3c7c1`); the read path followed in #336 (`739b1c1`), which added the
+`priority` argument to `RegionContextFactory::fromRegionInfo()` and
+`resolveTarget()` and made `TxnReader` pass it at all three read
+context-building call sites. `begin(['priority' => 2])` therefore reaches
+`KvGet`, `KvBatchGet`, `KvScan`, `KvPrewrite`, `KvCommit`,
+`KvPessimisticLock`, `TxnHeartBeat` and both rollback RPCs; the
+lock-resolution RPCs stay Normal by design, because they resolve other
+transactions' locks. Pinned by
+`TransactionTest::testPriorityIsCarriedOnGetPrewriteAndCommitContexts()`,
+`::testPriorityIsCarriedOnBatchGetAndScanContexts()`,
+`::testPriorityIsCarriedOnPessimisticLockContext()`,
+`::testPriorityIsCarriedOnRollbackContexts()` and
+`TxnKvClientTest::testBeginWithPriorityReachesTheRpcContext()`, so no source
+or test change is needed. The user-facing behaviour is documented in
+`docs/configuration.md#transaction-priority-txnkv`.
+
+## A stray Markdown fence can become a legitimate closer — render the file before deleting it
+
+Issue #381 (DOC-15) reported an orphan closing fence after the TLS "manual
+construction" note in `docs/configuration.md`, which made everything from
+`## Logging` to the end render as code. By the time the issue was picked the
+premise had expired: c3af3eb (#304/#524) replaced that note with a paragraph
+and a PHP example whose closing fence *was* the orphan, so the file has been
+balanced since 2026-09-09 and renders correctly.
+`tests/Unit/Docs/AtomicModeDocumentationGuardTest.php` already fails on an
+unterminated fence in every `docs/**/*.md` file and in `README.md`, so the
+acceptance criteria need no new guard. Lesson: `git log -S '<quoted phrase>'
+-- <file>` and render the file (or compare the `^#` lines with the parsed
+heading count) before deleting a fence an audit issue quotes — a later feature
+can turn a stray fence into a legitimate closer.
 
 ## Equal-jitter randomness can collapse the separating boundary in budget assertions — assert `<=` over more iterations, never strict `<`
 
@@ -1299,10 +1910,12 @@ decide — do not re-derive routability in application code. `TwoPhaseCommitter`
 is not affected: it groups through `RegionGrouper`, so it has failed closed
 since #244.
 
-Separately, `ingest()` is not retried at all: any region/transport error
-aborts the remaining regions (the `finally` still switches all stores back to
-normal mode), and a killed process leaves the cluster in import mode — see the
-[DOC-24] section in `docs/operations.md`.
+Separately, `ingest()` retries each region group through the retry executor
+(issue #197), but the import is not atomic across regions: a permanent failure
+aborts the remaining groups, reports the applied region IDs through
+`IngestPartialFailureException`, and the `finally` still switches all stores
+back to normal mode. A killed process leaves the cluster in import mode — see
+the [DOC-24] section in `docs/operations.md`.
 
 ## Doc enum/const lists drift — regenerate them from code, never hand-write
 
@@ -1312,9 +1925,13 @@ growing case list (issue #375). When documenting an enum or constant table,
 copy the cases and values straight from the source file (`baseMs()` /
 `capMs()` values) and link to the file as the source of truth, rather than
 paraphrasing. Related trap: `docs/configuration.md`'s custom-classifier
-example still returns a non-existent `BackoffType::Custom` case — doc
-examples that subclass and override must match the real class signatures
-(`classifyError()` lives on `ErrorClassifier`, not `RawKvClient`).
+example used to return a non-existent `BackoffType::Custom` case and to
+reference a `classifyError()` hook on `RawKvClient`; issue #719 replaced it
+with a working `options['retryClassifier']` example. Doc examples must match
+the real class signatures (`classifyError()` lives on `ErrorClassifier`, not
+`RawKvClient`), and a `create()` snippet must pass the options array through
+the named `options:` argument — the second positional parameter is the
+logger.
 
 ## PHPUnit mock `willReturnCallback` closures on PHP 8.5 must use explicit `use` — implicit capture yields null
 
@@ -1364,20 +1981,22 @@ Facts fixed by the implementation, worth not re-deriving:
   reassigned after construction. Cache-carrying services can't be
   `readonly` classes.
 
-## BatchPartialFailureException's array keys are sub-batch indices, not region IDs or user keys
+## BatchPartialFailureException's array keys are call indices; use getFailedRegionIds() for region IDs
 
-`BatchPartialFailureException::getRegionErrors()` is documented in several
-places as "regionId → exception", but the keys are actually indices into the
-internal list of sub-batch callables (`RawKvBatch` groups keys per region and
-splits each region into ≤512-key/16 KB sub-batches before dispatch, so the
-count of units is larger than the region count whenever any region's keys
-exceed one sub-batch). There is no public
-mapping from a failed index back to the user keys it contained. Practical
-consequence for recovery advice: you cannot "re-drive only the affected keys"
-through the exception alone — for idempotent work retry the whole batch; for
-non-idempotent work re-read and recompute, or use a transaction. (Documented
-in docs/operations.md, issue #393; `docs/troubleshooting.md`'s "regionId →
-exception" wording is a candidate for the same correction.)
+`BatchPartialFailureException::getRegionErrors()` is keyed by an internal
+fan-out call index, not a region ID or a user key (`RawKvBatch` groups keys
+per region and splits each region into ≤512-key/16 KB sub-batches before
+dispatch, so the number of calls is larger than the region count). Since
+issue #285 the exception also carries a `BatchCallId` per call:
+`getFailedRegionIds()` returns the real TiKV region IDs (unique, ascending,
+ready for `pd-ctl` and cluster metrics) and `getFailedCallIds()` maps each
+failed call index to `{regionId, subBatchIndex}`, so several sub-batches of
+one region are distinguishable and identifiers never collide. There is still
+no public mapping from a failed call back to the user keys it contained: for
+idempotent work retry the whole batch; for non-idempotent work re-read and
+recompute, or use a transaction. (Documented in docs/operations.md, issue
+#393; `BatchDeadlineExceededException` carries the same real region IDs under
+`getContext()['dispatchedRegionIds']` / `['pendingRegionIds']`.)
 
 ## Capturing gRPC requests in a helper-scoped PHPUnit mock callback — closure must take `$requests` by reference
 
@@ -1389,37 +2008,45 @@ capture by value. Return `[$txn, static function () use (&$requests): array {
 return $requests; }]` and call the getter after the operation
 (used in `CommitPrewriteKeyCoverageTest`, issue #329).
 
-## Tests pinning a not-yet-merged fail-closed contract — guard with a behavior probe, not an env flag
+## Tests pinning a not-yet-merged contract — a temporary guard, now removed
 
-When an audit issue's tests assert behavior another (open) PR implements
-(e.g. #329's tests assert the fail-closed contract of unmerged #244/PR #531),
-CI must stay green without weakening the pin: probe the contract at runtime
-(call the resolver with an unresolvable key; if it doesn't throw, the fix is
-absent) and `trigger_error(..., E_USER_WARNING)` with a message naming the blocking PR (NOT `markTestSkipped()`: the `unit-tests` CI job runs with `--fail-on-skipped`, so a skip breaks the build; PHPUnit 11 has no add-warning API, and an `E_USER_WARNING` during a test is recorded as a non-failing warning that still names the pending contract). The
-tests then fail against master if the guard is removed (verify once by
-temporarily replacing the warning-early-return with `self::fail()`) and activate
-automatically when the fix merges — no env var to clean up later, and no
-duplicate tests alongside the fix PR's own coverage.
+When an audit issue's tests assert behavior another (open) PR implements, CI
+must stay green without weakening the pin: probe the contract at runtime (call
+the resolver with an unresolvable key; if it doesn't throw, the fix is absent)
+and `trigger_error(..., E_USER_WARNING)` with a message naming the blocking PR
+(NOT `markTestSkipped()`: the `unit-tests` CI job runs with
+`--fail-on-skipped`, so a skip breaks the build; PHPUnit 11 has no add-warning
+API, and an `E_USER_WARNING` during a test is recorded as a non-failing warning
+that still names the pending contract). Verify once by temporarily replacing the
+warning-early-return with `self::fail()`: the tests then fail against master if
+the guard is removed.
 
-## RawKvBatch hardcodes `new Call(...)` — retries are tested via the wait boundary or a dead channel
+This pattern was used by #329 to pin the fail-closed contract of then-unmerged
+#244/PR #531. That contract has since merged and #682 replaced both probes with
+a direct `expectException(TiKvException::class)` assertion, so no such guard
+remains in the suite. The technique is still the fallback for a future
+cross-PR pin, but delete it once the dependency merges rather than leaving a
+dead branch behind.
 
-`RawKvBatch::execute*ForRegionAsync()` constructs `\Grpc\Call` directly, so
-the transport cannot be injected with a mocked Call (which `GrpcFutureTest`
-does for the future itself). A response-borne region error therefore cannot
-be delivered end-to-end through `batchGet()` in unit tests. Before #183 the
-contract was pinned at the wait-boundary composition
-(`CheckedGrpcFuture::fromGrpcFuture(...)` through
-`BatchAsyncExecutor::executeParallel()`, issue #330); those tests were
-replaced when #183 moved the retry into
-`CheckedGrpcFuture::fromRetryableDispatch()`. The current coverage:
+## RawKvBatch dispatches through `callAsync()` — tests use a dead endpoint, not a dead channel (issue #273)
+
+`RawKvBatch::execute*ForRegionAsync()` used to build `\Grpc\Call` on
+`getChannel()` itself, so its calls were never counted as in-flight and an LRU
+eviction could close the channel under them (#278). They now call
+`GrpcClientInterface::callAsync()` only; `getChannel()` is not used by the
+batch fan-out any more. `GrpcFuture` is `final`, so a mocked `callAsync()`
+cannot return a double: tests that need a real future against a dead
+endpoint use `Tests\Unit\Support\DeadEndpointGrpcFuture::callback()` as the
+`willReturnCallback()` of `callAsync` (needs ext-grpc, so they stay in the
+`Grpc` suite). A response-borne region error still cannot be delivered
+end-to-end through `batchGet()` in unit tests. The current coverage:
 `CheckedGrpcFutureRetryableDispatchTest` pins the retry/invalidate/
 switchLeader/terminal behaviour with synthetic `fromCallable()` futures, and
 `RawKvBatchTest::testBatch*WithRetryReResolvesRegionOnEveryAttempt` reaches
 the real `RawKvBatch` dispatch path by invoking the private `*WithRetry`
-methods via reflection against a dead `127.0.0.1:1` channel, asserting
-`pdClient->getRegion` and `grpc->getChannel` are each called exactly twice
-with `maxAttempts: 2` — one resolution/send per attempt, which the old
-dispatch-only-retry code could not produce.
+methods via reflection against a dead `127.0.0.1:1` endpoint, asserting
+`pdClient->getRegion` and `grpc->callAsync` are each called exactly twice
+with `maxAttempts: 2`.
 
 ## Several legacy RawKvBatchTest TTL tests dispatch nothing (silently before #187)
 
@@ -1437,7 +2064,7 @@ declines. If you instead want the PD path exercised, stub
 as well, and note that a dispatch also needs
 `$this->pdClient->method('getStore')->willReturn($this->defaultStore())`
 (missing getStore makes dispatch fail early with "Store 1 not found in PD"
-before `getChannel()` is reached).
+before `callAsync()` is reached).
 
 ## Unit tests can silently pass because batch grouping dropped every key — check for a missing scanRegions mock
 
@@ -1571,9 +2198,9 @@ stray call site to the existing knob is the whole fix. When an audit issue also 
 "reject batches above a documented key-count maximum", that is a separate, breaking API
 decision (needs a chosen cap + semver note) — do not silently fold it into a concurrency fix.
 
-Testing the cap through `RawKvBatch` (Grpc suite only — the wire path constructs real
-`\Grpc\Call` objects from `GrpcClientInterface::getChannel()`, so no ext-grpc = no test):
-mock `getChannel()` to count concurrent dispatches and return a real channel to a dead
+Testing the cap through `RawKvBatch` (Grpc suite only — the wire path needs a real
+`GrpcFuture`, which is `final`, so no ext-grpc = no test): mock `callAsync()` with
+`DeadEndpointGrpcFuture::callback()` to count dispatches against a dead
 endpoint (`127.0.0.1:1`); the sends succeed, the waits fail, and the test asserts the
 peak in-flight count equals the window size while expecting
 `BatchPartialFailureException` (which also proves partial-failure semantics survive
@@ -1701,6 +2328,39 @@ through `executeScanForRegion()` (the concurrent send is awaited outside the
 per-range retry loop, so a region error there is neither retried nor
 invalidated otherwise).
 
+## `RawBatchScan` returns a flat kv list — per-range grouping needs disjoint ranges (#433)
+
+`kvrpcpb.RawBatchScanResponse` carries only `region_error` and a flat `kvs`
+list; unlike the client's `batchScan()` return shape it has no per-range
+boundaries. TiKV concatenates each requested range's results in request
+order and applies `each_limit` **per region and per range**, so the client
+restores the per-range grouping by walking the clipped bounds of each entry
+in the per-region request. That walk is unambiguous only when the requested
+ranges are pairwise disjoint (the common case); an overlapping pair can
+return the same key for both ranges, so `batchScan()` keeps the per-range
+`RawScan` path for such a call. The same fallback covers a region error,
+transport failure, missing store or an older TiKV that does not implement
+`RawBatchScan` (gRPC `UNIMPLEMENTED`): reads are idempotent, so the whole
+call is re-run through the retrying per-range path. Because TiKV's
+`each_limit` is per region, a range spanning several regions can return up
+to `eachLimit` rows from each; the client trims the merged ascending rows to
+`eachLimit` before returning. A clipped range with an empty end key
+(+infinity) must stay last in a per-region request: TiKV reads an empty end
+key on a non-final range as "up to the next range's start". The client
+therefore sorts each region's entries by start key.
+
+The fallback starts its own retry budget and receives only the part of
+`options['timeout']['batchDeadlineMs']` that the region path did not consume.
+The deadline covers region enumeration too (it is checked before every
+range's `resolveScanRegions()`), so a cold cache cannot spend an unbounded
+number of PD round trips outside the budget. A PD failure during enumeration
+is wrapped in `BatchPartialFailureException` — before #433 the enumeration ran
+inside the per-range callables and the batch executor produced that type — so
+the documented exception surface does not widen. The fallback is a deliberate
+deviation from a strict regroup-and-retry: it re-reads every range instead of
+regrouping only the failed regions, which is safe because reads are
+idempotent.
+
 ## TxnKV region lookups must be MCE-encoded (GAP-01)
 
 Validated empirically against TiKV v8.5.5 / PD v8.5.5 (V1 txn cluster) while
@@ -1734,9 +2394,10 @@ implementing issue #415:
    `EncodeBytes` / `DecodeBytes` faithfully, so `decode` is lossless and a
    decoded boundary is a valid txn scan start key. The GAP-01 E2E test
    (`TxnKvE2ETest::testTxnWorkloadAcrossPreSplitRegions`) drives writes, reads,
-   `batchGet()` **and a forward `scan()`** across the split regions. (TxnKV
-   exposes no reverse-scan API — only RawKV does — so a forward scan is the
-   strongest cross-region scan coverage available for the transactional path.)
+   `batchGet()` **and a forward `scan()`** across the split regions. The
+   reverse direction is covered by `Transaction::reverseScan()` in
+   `TxnKvE2ETest::testReverseScanAcrossPreSplitRegionsWithBufferedWrites`,
+   which also asserts read-your-writes for a buffered `set()` / `delete()`.
 3. Manual region pre-split for E2E is reliable on v8.5.5 via the raw gRPC
    call `tikvpb.Tikv/SplitRegion` (service string `tikvpb.Tikv`, method
    `SplitRegion`) with a `kvrpcpb.SplitRegionRequest` carrying
@@ -1794,21 +2455,23 @@ must never parse keys out of `getMessage()`. A guard test
 key-bearing message (`for key`) but whose arguments lack a
 `KeyRedactor::redact()` invocation, so the pattern cannot silently return.
 
-## `KeyRedactor::redact()` output already contains quotes — pass it to an unquoted `%s`, and anchor key-redaction guards to the `sprintf()` argument list
+## `KeyRedactor::redact()` output is unquoted for non-empty keys — pass it to an unquoted `%s`, and anchor key-redaction guards to the `sprintf()` argument list
 
-Two lessons from the #269 (GRPC-10) review:
+Two lessons from the #269 (GRPC-10) review, updated for the keyed-hash format
+of #309 (SEC-06):
 
-1. **Doubled quotes in exception messages.** `KeyRedactor::redact()` already
-   starts with `"` and, for short keys (up to 8 bytes), also ends with `"`:
-   `"6b65795f61" (5 bytes)` vs `"757365725f656d61... (28 bytes)`. A template that also
-   quotes the placeholder (`for key "%s"`) renders
-   `... for key ""757365725f656d61... (28 bytes)"`. Pass the redacted value to an
+1. **Do not quote the redacted value a second time.** `KeyRedactor::redact()`
+   returns `#<16 hex chars> (<n> bytes)` for a non-empty key
+   (`#3c469e9d6c5875d3 (5 bytes)`) and `"" (0 bytes)` for an empty one. A
+   template that quotes the placeholder (`for key "%s"`) renders
+   `... for key "#3c469e9d6c5875d3 (5 bytes)"`; pass the redacted value to an
    *unquoted* `%s` (`for key %s`). Do not change `KeyRedactor`'s own output —
    log contexts store the value unwrapped and depend on the current shape.
-   The user-facing description of the whole redaction contract (the default
-   format, the places the redactor is applied, the process-global nature of
-   `setRedactor()` and the fact that values are never logged at all) lives
-   in [`configuration.md`](../configuration.md#log-redaction) (#400).
+   The user-facing description of the whole redaction contract (the keyed-hash
+   format, the process-scoped salt, the places the redactor is applied, the
+   one-shot `setRedactor()`/`setSalt()` setters and the fact that values are
+   never logged at all) lives in
+   [`configuration.md`](../configuration.md#log-redaction) (#400, #309).
 2. **Guard tests must scan the `sprintf()` argument list, not raw text.** The
    first cut matched the raw form with a text regex keyed off a positional
    bare `$key`; it stayed green only because the raw key was passed as the
@@ -1819,6 +2482,11 @@ Two lessons from the #269 (GRPC-10) review:
    immune to quoting and to unrelated `$key` arguments on adjacent
    constructors. Any future source-scanning guard should follow the same
    "inspect the call, not the file text" rule.
+
+The 16-byte salt floor added in #810 is a **length** check, not an entropy
+guarantee: `setSalt()` rejects a shorter value, but a low-entropy 16-byte
+string is still guessable. Use `KeyRedactor::generateSalt()` (32 random bytes
+as 64 hex characters) or another high-entropy secret.
 
 ## The pessimistic-lock error loop is also exhaustive/fail-closed (TXN-25, issue #454)
 
@@ -1844,26 +2512,35 @@ The regression tests live in `TransactionTest` and use the shared
 asserts `['KvPessimisticLock']`, i.e. no `KvPrewrite`/`KvCommit`); there is
 also a first-variant-wins test for multi-error responses.
 
-## Range-op retries only see dispatch-phase failures — make both callAsync attempts throw in the regression test
+## Range-op retries: dispatch-phase re-resolve (#190) and response-borne retry (#566)
 
 `RawKvRangeOps::deleteRange()/checksum()` fan their per-region sends out
-through `callAsync()` and return an un-waited `CheckedGrpcFuture`; the wait
-happens later inside `BatchAsyncExecutor`, outside `RetryExecutor::execute()`.
-So moving `getRegionInfo($startKey)` inside the retry closure (#190) only
-helps for errors raised during *dispatch* (`callAsync()` itself or
-store-address resolution) — a region error carried on the response surfaces
-at wait time and is not retried per region at all (the documented fan-out
-trade-off). Proving the re-resolve in a pure-PHP `Unit` test therefore does
-**not** need a successful second future: let the first `callAsync()` throw a
-retryable `TiKvException('StaleCommand')` and the second throw a
-deliberately non-retryable one (`ErrorClassifier` leaves it unclassified, so
-the loop stops and the original exception propagates). Record the target
-address of each attempt and assert the pair — e.g.
-`['tikv1:20160', 'tikv2:20160']` — with `regionCache->getByKey()` stubbed
+through `callAsync()`. Since #190 the retry closure re-resolves
+`getRegionInfo($startKey)` on every attempt, which covers errors raised during
+*dispatch* (`callAsync()` itself or store-address resolution): the first
+`callAsync()` throws a retryable `TiKvException('StaleCommand')`, the retry
+re-resolves and sends to the new leader, and the test records the target
+address of each attempt — e.g. `['tikv1:20160', 'tikv2:20160']` — with
+`regionCache->getByKey()` stubbed
 `willReturnOnConsecutiveCalls($stale, $stale, null)` so the retry models the
 invalidation lookup before going to PD. No `\Grpc\Call` / resolved-future
 machinery is required, so the test stays in the `Unit` suite under `php -n`.
-The same harness covers the fail-closed shrink guard: let the
+
+Before #566 that dispatch-phase harness was the whole story: the wait happened
+later inside `BatchAsyncExecutor`, outside `RetryExecutor::execute()`, so a
+region error carried on the response surfaced at wait time and was not retried
+per region at all (the documented #295 fan-out trade-off). Issue #566 moved
+both wrappers onto `CheckedGrpcFuture::fromRetryableDispatch()` (the #183
+pattern): the first attempt is still dispatched eagerly, so the #295 fan-out is
+unchanged, while the wait phase runs the whole dispatch+await cycle under the
+operation-scoped retry executor (`beginOperation()`, #223) and re-resolves the
+region on every attempt. Response-borne coverage now lives in
+`RawKvRangeOpsRetryTest`
+(`testDeleteRangeRetriesResponseBorneNotLeaderAndSucceeds`,
+`testChecksumRetriesResponseBorneEpochNotMatchAndSucceeds`); the
+dispatch-phase harness above still covers #190.
+
+The same dispatch-phase harness covers the fail-closed shrink guard: let the
 post-invalidation `getRegion` return a smaller region (end key `k` for the
 request `a..z`); `assertRegionCoversRange()` fires before the second send, so
 expect exactly **one** `callAsync` and a `TiKvException` whose message
@@ -1899,8 +2576,9 @@ PHPStan L9 correlates the try/catch: at the rethrow check it already knows
 Test seam: drive the composition directly with `fromCallable()` futures (no
 `\Grpc\Call` mocks, no ext-grpc) and a real `RetryExecutor` over a mocked
 `RegionCacheInterface`; `NotLeader` with a hint must call `switchLeader`
-(not `invalidate`), `EpochNotMatch` must `invalidate`, and a non-retryable
-error must propagate after exactly one attempt.
+(not `invalidate`), an `EpochNotMatch` with an empty payload must
+`invalidate`, and a non-retryable error must propagate after exactly one
+attempt.
 `tests/Unit/Batch/CheckedGrpcFutureRetryableDispatchTest.php` is the
 reference. When a test pins dispatch counts through a dead endpoint, pass
 `maxAttempts: 1` (or a tiny `maxBackoffMs`) to stop the new wait-phase retry
@@ -1912,10 +2590,59 @@ To observe *region re-resolution per attempt* specifically, do not count
 `regionCache->getByKey()`: the executor also calls it once per retryable
 failure for its own invalidation lookup, so the count is attempts + retries.
 Force a cache miss (`getByKey` → null), stub `pdClient->getRegion`, and count
-that (and/or `grpc->getChannel`, exactly one per dispatch): with
+that (and/or `grpc->callAsync`, exactly one per dispatch): with
 `maxAttempts: 2` both are exactly 2, while the old dispatch-only-retry code
 resolved once. Reference:
 `RawKvBatchTest::testBatchGetWithRetryReResolvesRegionOnEveryAttempt`.
+
+## EpochNotMatch `current_regions` has no leader — seed it from the stale cached entry (issue #246)
+
+`errorpb.EpochNotMatch.current_regions` is a `metapb.Region` list, and
+`metapb.Region` has **no leader field** (only `peers`, `region_epoch`, …).
+Mapping it through `RegionInfoMapper::fromProto($region, null, $codec)` yields
+`leaderStoreId = 0`, which `RegionCache::put()` deliberately refuses to cache
+(issue #576) — so the "avoid PD" path would silently do nothing. The leader
+must come from the stale cached entry's leader store: if that store is still
+one of the new region's peers, use the new peer on that store (same assumption
+as client-go's `onRegionEpochNotMatch`; a replica read may have been sent to a
+follower, but the cached leader is still the right seed). If the old leader
+store is gone from the new peer set, treat the payload as unusable and fall
+back to PD.
+
+Two more traps in the same path:
+
+- `RegionErrorHandler::check()` invalidates the TxnKV entry **before** the
+  `RegionException` reaches `RetryExecutor`, so the stale leader is already
+  gone from the cache. `check()` therefore captures `getById($regionId)` into
+  `RegionException::$cachedRegion` before invalidating; RawKV check sites pass
+  no cache, so the executor reads the entry with `getByKey($key)` instead.
+- The payload is all-or-nothing and must be *newer*. A same-ID region whose
+  epoch is not strictly newer is ignored by `RegionCache::put()` (issue #249),
+  so accepting it would retry the same stale routing until the budget runs
+  out; the executor rejects it and falls back to PD. A returned region that
+  does not contain the key is also a fallback, not a reason to cache the
+  partial payload. A successful executor-side refresh is a superseding
+  `put()`, so it emits no `regionInvalidated()` metric of its own (issue
+  #238); it is counted once as `regionCacheHit('epoch_not_match_refresh')`
+  (#858), and the `check()` drop above is counted separately. The executor's
+  fallback emits `retry_region_error:epoch_not_match` only where the stale
+  entry is still cached (e.g. RawKV); at TxnKV sites `check()` already
+  dropped it, so only `region_error:epoch_not_match` is emitted.
+
+## A refreshed EpochNotMatch can leave a prewrite group spanning regions — re-group before retry (issue #246)
+
+`prewriteWithRetry()` re-resolves only the group's first key. If a split
+happened after `groupMutationsByRegion()` built the group, the refreshed cache
+may now give a narrow left region while the group still contains keys at or
+after its **exclusive** end. Replaying that group to the left region produces a
+`KeyError.abort` with a message such as `Key 0100… is out of [region 14]
+[, 0100…)`, not another `EpochNotMatch`, so the retry loop cannot recover.
+The group must be re-grouped by resolving **every** mutation's key and sending
+one prewrite per region. Keep the primary sub-group first in the normal path
+and last for async commit; a split group cannot use 1PC. Unlike the
+pessimistic-lock/rollback re-groups (#503/#505), this one is local to the
+prewrite group, so the primary/secondary phase ordering is unchanged.
+Reference: `TransactionTest::testCommitPrewriteRegroupsGroupAfterSplitAtExclusiveEnd`.
 
 ## `limit: 0` scans paginate and are guarded, not capped (RAW-06, issue #191)
 
@@ -2026,11 +2753,12 @@ authorised by the **write permission of the directory that contains it**, not by
 the permissions of the file itself. `unlink()` on a `chmod 0000` file inside a
 writable directory succeeds. The real cause of the leak was a non-recursive
 `glob($dir . '/*')` in `tearDown()`: a nested directory was passed to `unlink()`
-(which fails with "Operation not permitted") and the following `rmdir()` then
-failed with "Directory not empty". Restoring the file mode alone would have
-silenced nothing. When a cleanup leaks a directory, look at the **shape** of the
-tree (nested directories, symlinks) before you look at file modes — and remove
-the tree recursively.
+(which fails with `EISDIR` / "Is a directory" on Linux and `EPERM` / "Operation
+not permitted" on macOS and the BSDs — the wording is platform-specific) and the
+following `rmdir()` then failed with "Directory not empty" (`ENOTEMPTY`).
+Restoring the file mode alone would have silenced nothing. When a cleanup leaks a
+directory, look at the **shape** of the tree (nested directories, symlinks)
+before you look at file modes — and remove the tree recursively.
 
 ## PHPUnit counts a verified mock as one assertion — `expectNotToPerformAssertions()` asserts nothing and back-fires
 
@@ -2061,6 +2789,23 @@ assertions). Three consequences for the test suite:
    negative assertion is only meaningful when the cache **and** a region ID
    are both passed to `check()` — with `$regionId === null` the handler cannot
    invalidate anything and the expectation would be vacuous.
+
+Since #665 `phpunit.xml` sets `failOnRisky="true"`, so a risky test fails the
+run instead of being reported and staying green. A runner that passes
+`--do-not-fail-on-risky` overrides the attribute;
+`TestSuiteSelectorGuardTest::testRiskyTestsFailTheRun()` fails when the
+attribute disappears or a runner opts out (the mutation run in
+`infection.json` is the deliberate exception).
+
+`$this->fail()` in a `catch` block is **not** an assertion. It only runs when
+the expected exception does not fire, so a test whose body is
+`try { ... } catch (ClientClosedException) { /* expected */ }` passes with zero
+assertions and is reported risky. The pattern that counts is to bind the
+exception and assert something about it —
+`catch (ClientClosedException $e) { $this->assertSame('Client is closed', $e->getMessage()); }`
+— which is what #665 applied to
+`RawKvE2ETest::testMultiplePostCloseOperationsAllThrow()` (after the
+`failOnRisky` flag exposed it), mirroring the `TxnKvE2ETest` sibling.
 
 ## A TTL array shorter than the pair list breaks the `int[]` contract — the count check belongs in the public helper
 
@@ -2103,9 +2848,9 @@ so a new request path that builds its context by hand, or that forgets the
 `priority:` argument, silently drops the transaction's priority again. The
 transaction's *read* path was missing for a long time: the write path has
 carried the priority since #441, the read path only since #336 (issue
-#336). Pinned by `TransactionTest::testPriorityIsCarriedOnEveryRequestContext()`
+#336). Pinned by `TransactionTest::testPriorityIsCarriedOnGetPrewriteAndCommitContexts()`
 (the `KvGet`, `KvPrewrite` and `KvCommit` contexts),
-`::testPriorityIsCarriedOnEveryReadRequestContext()` (the `KvBatchGet` and
+`::testPriorityIsCarriedOnBatchGetAndScanContexts()` (the `KvBatchGet` and
 `KvScan` contexts — the read path has three independent context-building
 call sites, and pinning only one of them would leave the other two free to
 drop the priority again) and
@@ -2130,8 +2875,10 @@ phase then read the response against a destroyed channel. Rule (issue #278,
 GRPC-19): every cache entry counts the calls dispatched on its channel, and
 the LRU eviction, the idle eviction and `closeChannel()` skip busy channels.
 `closeChannel()` (which `RetryExecutor` calls to force a reconnect) removes the
-entry from the cache right away — the next call gets a fresh channel — but
-defers the actual `close()` until the last in-flight call settles.
+entry from the cache right away — the next call gets a fresh channel on a new
+connection, because the replacement is built with `'force_new' => true` and
+`'grpc.use_local_subchannel_pool' => 1` (both pools bypassed, issue #717) —
+but defers the actual `close()` until the last in-flight call settles.
 `maxChannels` is therefore a **soft** cap: when every cached channel is busy
 the cache grows past it, and the overshoot is logged at warning level.
 
@@ -2157,11 +2904,9 @@ Two implementation traps:
   `spl_object_id()`: an object id is reused once the channel it belonged to is
   gone, and a late settle must not release a slot of a different channel.
 
-Caveat: the protection only covers calls issued through
-`GrpcClient::callAsync()`. `RawKvBatch`'s V1 path still builds
-`\Grpc\Call` itself on a raw `getChannel()` handle, so its calls are not
-counted — that path is routed through `callAsync()` by GRPC-14 (#273), which
-is still open.
+Since #273 the V1 batch fan-out also goes through `callAsync()`, so every
+unary call is counted. `callAsync()` also emits `rpcStarted()` and, when the
+future settles (exactly once, also on cancellation), `rpcCompleted()`.
 
 ## A PD mock that ignores the `ScanRegions` limit breaks the batched region loader (issue #282)
 
@@ -2239,8 +2984,8 @@ an **unexpected throwable** escaping the wait phase (anything that is not a
 "the un-awaited futures are cancelled after a batch failure" must therefore
 drive one of those two paths — the deadline, or a non-`TiKvException` from a
 region's wait — and not a plain region error. Note that the batch deadline
-is off by default (`TimeoutConfig::$batchDeadlineMs = 0`), so the
-throwable-escape path is the only one a default client can reach.
+was off by default until #275 (`TimeoutConfig::$batchDeadlineMs` is now 60000), so on
+older code the throwable-escape path was the only one a default client could reach.
 
 ## An audit issue's premise can expire: the slow-log wrapper has kept the inner future since #183
 
@@ -2298,12 +3043,13 @@ label. Four lessons:
    Overstating a guard in the docs is a docs bug of the same kind as
    understating it.
 4. **A deprecated API can behave differently per call shape.** `withCaCert()`
-   guesses per value, but `withClientCert()` ORs the two guesses
-   (`resolveWithGuess($cert) || resolveWithGuess($key)`), so the client pair is
-   decided for both values together and a mixed pair (inline PEM certificate
-   with a file key) dies with `TLS file has disallowed extension ""`. Copying
-   the single-value description to the pair is wrong — read the whole method,
-   not its helper.
+   guesses per value, but `withClientCert()` requires both values in the same
+   form: it compares the two guesses and rejects a mixed pair (inline PEM
+   certificate with a file key, or the other way round) with one message,
+   `TLS client certificate and key must be given in the same form, both file
+   paths or both inline PEM`, whether or not the path half exists (issue #688).
+   Copying the single-value description to the pair is wrong — read the whole
+   method, not its helper.
 
 ## An audit issue's "this loop is sequential" premise expires — read the tree before re-implementing
 
@@ -2334,33 +3080,41 @@ builds such a layout — it is the cheapest possible check that the layout is a
 layout. This bit `benchmarks/TxnCommitLatencyBenchmark.php` while it was being
 written (issue #431).
 
-## The `slowLog` option is RawKV-only, and its warning is written out five times
+## The `slowLog` option is RawKV-only
 
 `options['slowLog']` (shipped in #31, documented in #396) is parsed by
 `ConnectionFactory::buildSlowLogConfig()` for **both** clients, but only the
 RawKV path is instrumented: nothing under `src/Client/TxnKv/` takes a
 `SlowLogConfig`, so `TxnKvClient::create(['slowLog' => …])` accepts the option
-and never emits a warning. There is also no threshold for SST ingest —
-`SlowLogConfig::getThreshold('ingest')` falls into the `default => 0` arm, and
-`RawKvClient::OP_INGEST` is not wired to any measurement.
+and never emits a warning. There is also no threshold for SST ingest:
+`ingest()` is not measured and has no `SlowLogOperation` case.
 
 The warning itself (`Slow TiKV operation`, context `operation`, `key`,
-`duration_ms`, `threshold_ms`) is written out **five times**: four identical
-`measure()` copies (`RawKvCrud`, `RawKvAtomic`, `RawKvScanner`,
-`RawKvRangeOps`) plus one `wrapWithLogging()` (`RawKvBatch`). Rewording the
-message or the context keys therefore means editing five places — and the
-documentation quotes the message verbatim. The `key` in the context is the
-operation's anchor key: the key itself for a single-key read or write, the
-**first key of the batch** for a batch operation, and the range anchor
-otherwise (the scan cursor, the exclusive upper bound of a reverse scan, the
-per-region sub-range start of a range operation).
+`duration_ms`, `threshold_ms`) used to be written out **five times** — four
+identical `measure()` copies (`RawKvCrud`, `RawKvAtomic`, `RawKvScanner`,
+`RawKvRangeOps`) plus one `wrapWithLogging()` (`RawKvBatch`). Issue #701
+consolidated it into `Grpc\SlowLog`: `measure()` owns the `hrtime()` pair and
+the threshold check, `threshold()` and `warning()` serve the batch wait path,
+and `SlowLog::MESSAGE` is the one copy of the documented message. The
+operation vocabulary is the `Grpc\SlowLogOperation` enum, and
+`SlowLogConfig::getThreshold()` matches over its cases with **no `default`
+arm**, so a new case fails PHPStan until it is classified. The unreferenced
+`RawKvClient::OP_*` constants were removed with it; `OP_INGEST` went too
+because ingest is not measured.
 
-A threshold of `0` disables that operation type — the guard is
-`if ($threshold <= 0)`, so a *negative* threshold silently disables the
-warning as well. `ConnectionFactory::buildSlowLogConfig()` never throws: a
-non-array `slowLog` value, or a non-int threshold, is silently ignored (the
-default wins), unlike `options['tls']` and `options['grpc']`, which fail
-closed.
+The `key` in the context is the operation's anchor key: the key itself for a
+single-key read or write, the **first key of the batch** for a batch
+operation, and the range anchor otherwise (the scan cursor, the exclusive
+upper bound of a reverse scan, the per-region sub-range start of a range
+operation).
+
+A threshold of `0` disables that operation type. A *negative* threshold is a
+configuration error (`InvalidArgumentException`), and so is an unknown key or
+a non-int value inside `options['slowLog']` (issue #272) — a non-array
+`slowLog` value fails closed too, like `options['tls']`. The guard itself is
+`SlowLog::threshold()`, which returns `null` for anything `<= 0`, so the
+negative case would have disabled the warning silently; the constructor now
+rejects it first.
 
 ## Infection forces `stopOnDefect="true"` — one PHP warning truncates the whole mutation score
 
@@ -2395,10 +3149,33 @@ Two ways out, in order of preference:
 The same mechanism applies to a *failing* test: `stopOnDefect` stops the run
 at the first failure too, and a truncated run does not fail — it reports a
 lower score. So a flaky test makes the mutation score unstable in exactly the
-same way. `tests/Unit/TxnKv/TxnKvFanoutTest.php` asserts a wall-clock bound
-(`assertLessThan(12, $elapsedMs)`) and fails intermittently on a loaded
+same way. `tests/Unit/TxnKv/TxnKvFanoutTest.php` used to assert a wall-clock
+bound (`assertLessThan(12, $elapsedMs)`) and failed intermittently on a loaded
 machine; that is a test-suite defect to fix on its own, not something the
-mutation configuration can absorb.
+mutation configuration can absorb. It now compares the batched path with a
+sequential control measured in the same run (issue #676) — see the next entry
+for the warmup that comparison needs.
+
+## A relative timing control in a unit test needs a warmup, or protobuf autoload lands in the first measured phase
+
+`tests/Unit/TxnKv/TxnKvFanoutTest.php` proves the batchGet fan-out by timing a
+batched call against a sequential control on the same fake, with the same
+latency, in the same test (issue #676). The first version of that control
+measured ~345 ms for three 20 ms calls, so the batched path (correctly fanned
+out) looked fast by comparison and the test would have passed even with the
+fan-out removed.
+
+The cause is one-time class loading: the first `new BatchGetRequest()` /
+`BatchGetResponse()` pulls in the generated protobuf classes and their
+`GPBMetadata`, which costs hundreds of milliseconds on a cold process. Whichever
+phase runs first absorbs it, and with a fake latency of a few tens of
+milliseconds the autoload cost dominates that phase's measurement.
+
+Warm the code path before measuring either phase — one throwaway `batchGet()`
+on a separate fake with `latencyMs: 0.0` is enough — so both measurements pay
+only the fake latency and the comparison stays a true ratio. Do not "fix" it by
+measuring the batched path first: that moves the autoload cost into the phase
+under test and makes a correct implementation fail.
 
 ## A token-scanning guard test must recognise how `token_get_all()` spells a property, an operator and a keyword
 
@@ -2498,3 +3275,178 @@ what the user has to do: configure the logger's level and handlers before
 the client is built, and build a new client after changing them. A
 limitation that is only described in the commit message is a limitation
 that the next integrator re-discovers the hard way.
+
+## `0` means "disabled" in one knob and "invalid" in another — the knob decides
+
+`0` is overloaded across the configuration surface, and the two meanings
+contradict each other:
+
+- **A gRPC timeout** (`TimeoutConfig`, `options['timeout']`) — `0` is a
+  configuration error and throws `InvalidArgumentException`. It used to mean
+  "no deadline at all", but that is exactly what an unset environment
+  variable coerces to: `(int) getenv('TIKV_READ_TIMEOUT_MS')` yields `0` when
+  the variable is missing, so the "opt-out" turned a typo into a call that
+  never expires (issue #276, GRPC-17).
+- **`batchDeadlineMs`** — `0` disables the overall wall-clock budget of the
+  batch fan-out. It is not a gRPC deadline: it bounds the dispatch and the
+  wait, and it never reaches `Timeval`.
+- **The slow-log thresholds** — `0` disables the warning for that operation
+  type. A *negative* value is a configuration error.
+
+So the rule is not "0 is never allowed" and not "0 always disables": each
+config class states and enforces its own contract, and the error message
+names the offending field or option key. When you read a `0` in a
+configuration file, ask which knob it belongs to before assuming what it
+does — and prefer a large finite value for anything that bounds a call.
+
+## An `options['timeout']` / `options['slowLog']` entry the client cannot apply is a startup error, not a no-op
+
+A configuration key the client does not know used to be **silently
+dropped**: the option had no effect, the built-in default applied, and
+nothing said so. The worst case is a key that is nearly right —
+`options['timeout'] => ['ingestTimeout' => 300000]` instead of
+`ingestTimeoutMs` — where the operator believes a five-minute SST ingest
+deadline was configured and the client runs with the 60-second default.
+
+Both groups are now mapped from the config class's own constructor
+(`TimeoutConfig`, `SlowLogConfig`), so a field is configurable under its own
+name as soon as it exists, and an unknown key — or a value of the wrong type
+— is reported with an `InvalidArgumentException` naming the key instead of
+being ignored. The same fail-closed rule the TLS options have always had.
+
+The general rule: **an option that cannot be applied must not be silently
+ignored.** Either it is applied, or the client refuses to start. Two things
+count as "absent" and keep the default: the option group is not there at all,
+or it is explicitly `null`. Everything else — an unknown key, a value of the
+wrong type, a group that is a string instead of a map — is an error.
+
+## MCE marker for a key is 0xFF - pad, not a fixed value (issue #252)
+
+The issue text quotes `6162630000000000f9` for `abc`. That is wrong: `abc`
+has 3 bytes, pad = 5, so the marker is `fa`. `f9` is the marker of a
+2-byte key. `MemComparableCodec` already follows TiDB `EncodeBytes`
+(since #415). Compute a vector from `0xFF - pad`, do not copy it from an
+issue.
+
+## A test double for `PdClient::getRegion()` must contain the key (#253)
+
+`RegionResolver::getRegionInfo()` rejects a PD answer whose range does
+not contain the requested key. It throws a retryable `RegionException`
+with `ErrorKind::RegionNotFound` and does not cache the region. A test
+that mocks `getRegion()` with an arbitrary region now fails with
+`RetryBudgetExhaustedException` after 30 attempts.
+
+To simulate a split in a committer test (for example "region no longer
+covers the whole key group"), return a region that contains the first
+key but not the others. Use a group of at least two keys.
+
+## GrpcClient: every RPC must be metered through `startRpc()` / `completeRpc()`, never `rpcStarted()` / `rpcCompleted()` directly
+
+`call()`, `callStreaming()` and `callAsync()` call `rpcStarted()` and then
+must call `rpcCompleted()` exactly once on every path (issue #274). The
+`try`/`finally` opens right after `rpcStarted()`, so channel acquisition,
+`new Call()` and the send phase are covered. Record the start through
+`GrpcClient::startRpc()` and the end through `GrpcClient::completeRpc()`:
+both swallow (and log) a throwing metrics backend, because a throw from
+the emission would replace the transport exception — from `finally` for the
+completion, and before the call for the start (issue #759). A backend that
+throws from `rpcStarted()` alone breaks the
+`rpcStarted == rpcSucceeded + rpcFailed` invariant: its own counters are not
+trustworthy in that case.
+A protobuf message cannot be mocked or subclassed in a test (the
+descriptor lookup fails), so to fail a call early use
+`new GrpcClient(allowInsecure: false)`: `getChannel()` throws right after
+`rpcStarted()`.
+
+## Why does `composer update` not install the newest packages? (#311)
+
+`composer.json` pins `config.platform.php` to `8.2.0`, so Composer
+resolves for the lowest supported PHP, whatever PHP the host runs.
+Commit the changed `composer.lock` with the change that needs it. Use
+`composer update <package>` to move one package. Run `composer audit`
+after each update.
+
+## Why is the `PdClient` store cache not nullable? (#298)
+
+`PdClient` used to accept `?StoreCacheInterface $storeCache = null`. A
+`PdClient` built with three arguments then sent one `GetStore` RPC to PD
+for every store lookup. The parameter is now `StoreCacheInterface` with
+the default `new StoreCache()` (PHP 8.2 allows `new` in an initializer).
+`PdClient::close()` always clears the cache. A test that needs "no cache"
+must pass a mock of `StoreCacheInterface` whose `get()` returns `null`.
+
+## The idle sweep of `GrpcClient` must run on the cache-hit path too, and tests age channels with the injected clock (#277)
+
+`GrpcClient::evictIdleChannels()` used to run only on a cache **miss**, just
+before a new channel was created. A long-lived client that only reuses cached
+channels never reached it, so the handle of a store that left the cluster
+stayed in the cache for ever. `getChannel()` now also sweeps on a cache hit,
+at most once per interval (`idleTtlMs / 10`, clamped to 1 s .. `idleTtlMs`),
+because the sweep walks every cached channel. The hit path touches `lastUsed`
+of the returned channel **before** it sweeps, so the returned channel is never
+reaped. The sweep already skips channels with in-flight calls.
+`reapIdleChannels()` runs the same sweep on demand (a no-op after `close()`).
+
+The sweep drops the cached **handle** and frees the cache slot. It does not
+promise that the connection closes: `Channel::close()` is a reference-count
+decrement and the ext-grpc persistent channel can outlive the handle (see the
+entry "ext-grpc's persistent channels are shared and reference-counted
+(#283)").
+
+Test pitfalls:
+
+- Do not `sleep()` to age a channel. Pass the `clock` closure to the
+  `GrpcClient` constructor and advance your own variable
+  (`tests/Unit/Grpc/GrpcClientIdleSweepTest.php`). Add the file to the `Grpc`
+  suite and to the `Unit` exclude list in `phpunit.xml`.
+- ext-grpc shares one channel per target in the whole process. An address that
+  another test used for a failed RPC reports `TRANSIENT_FAILURE`, so
+  `getChannel()` reconnects and takes the cache-**miss** path, which hides the
+  cache-hit path under test. Use a unique, unused port per channel-cache test.
+
+Open limitation (#658): the experimental BatchCommands transport
+(`GrpcBatchCommandsTransport::forClient()`, flag `batchCommands`, off by
+default) gets its channel once and never marks it in flight or touches
+`lastUsed`. The idle sweep, like the LRU eviction, can drop that channel while
+its stream is open. The pool discards the broken stream and the caller falls
+back to the unary path, so the failure heals itself.
+
+## The batch deadline is finite by default, and checked only between waits (#275)
+
+`TimeoutConfig::$batchDeadlineMs` defaults to 60000. An explicit `0` still disables it.
+The constructor rejects a deadline below any per-call timeout of a batch fan-out, because a
+deadline below one call cannot cut that call short.
+
+`BatchAsyncExecutor` checks the deadline before each dispatch and before each wait. It never
+interrupts one blocking wait. Most fan-out callables use
+`CheckedGrpcFuture::fromRetryableDispatch()`, and its wait runs the whole `RetryExecutor` loop of
+one region (up to `RetryExecutor::DEFAULT_RETRY_DEADLINE_MS`, 30000 ms). The worst case is
+therefore `batchDeadlineMs` plus one region's full retry loop, not plus one per-call timeout.
+The constructor check does not use `readTimeoutMs`: only synchronous point reads use it.
+
+Before #275, `executeParallelCapped()` gave the full deadline to every window, so N windows
+could run N times longer than the deadline. All windows now share one budget. A test of this
+must make the pre-window check the only way to fail: a test that trips inside one window's
+wait does not prove the shared budget.
+
+The experimental BatchCommands multiplex path (`RawKvBatch::tryMultiplex`) is bounded per call
+only. It does not use the batch deadline.
+
+## Destructors log best-effort and skip rollback during shutdown (#287)
+
+PHP runs `register_shutdown_function()` callbacks before it destroys the
+remaining objects, so `Util\ShutdownState` flips a process-wide flag from one
+of them and the destructors that do network I/O consult it. `TxnKvClient` and
+`Transaction` register the callback when they are constructed. During
+shutdown `Transaction::__destruct()` and `TxnKvClient::close()` skip the
+rollback RPC — ext-grpc may already be in or past module shutdown — and the
+transaction's locks expire with the lock TTL. An explicit `close()` before
+shutdown still rolls the live transactions back.
+
+Every record on a close or destructor path goes through
+`Observability\SafeLogging::log()`, which swallows any `Throwable` from the
+logger. Do not add a direct `$this->logger->...()` call to `close()`,
+`closeChannel()`, `closeChannelObject()` or `Transaction::__destruct()`: a
+Monolog `StreamHandler` whose stream is already closed throws on `write()`,
+and that throw would escape the destructor as a fatal error and hide the real
+failure. The regression tests use `tests/Unit/Support/ThrowingLogger.php`.

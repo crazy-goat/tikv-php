@@ -12,16 +12,17 @@ use CrazyGoat\Proto\Kvrpcpb\RawBatchGetResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchPutRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchPutResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
+use CrazyGoat\TiKV\Client\Batch\BatchCallId;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsEntry;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsMultiplexer;
 use CrazyGoat\TiKV\Client\Batch\CheckedGrpcFuture;
 use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
-use CrazyGoat\TiKV\Client\Grpc\ApiV2GrpcClient;
-use CrazyGoat\TiKV\Client\Grpc\GrpcClient;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
@@ -29,11 +30,12 @@ use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionGrouper;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use Google\Protobuf\Internal\Message;
-use Grpc\Call;
-use Grpc\Timeval;
 use Psr\Log\LoggerInterface;
 
 final readonly class RawKvBatch
@@ -67,6 +69,10 @@ final readonly class RawKvBatch
          * unary path. Null (the default) keeps the pure unary fan-out.
          */
         private ?BatchCommandsMultiplexer $batchCommands = null,
+        /** Optional Context control fields applied to every request (issue #426). */
+        private ?RequestContextOptions $requestContext = null,
+        /** Resource-control metadata carried on every request (issue #427). */
+        private ResourceControl $resourceControl = new ResourceControl(),
     ) {
     }
 
@@ -89,26 +95,35 @@ final readonly class RawKvBatch
             return [];
         }
 
+        // One batchGet() call is one logical operation: every region and
+        // sub-batch shares one retry budget (issue #223).
+        $retryExecutor = $retryExecutor->beginOperation();
+
         $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
         $regionCalls = [];
+        /** @var array<int, BatchCallId> $labels */
+        $labels = [];
         /** @var array<int, BatchCommandsEntry> $entries */
         $entries = [];
         foreach ($keysByRegion as $regionData) {
+            $regionId = $regionData['region']->regionId;
             $subBatches = RawKvSplitter::splitIntoBatches(
                 $regionData['keys'],
                 self::MAX_BATCH_LIMIT,
                 self::MAX_BATCH_GET_SIZE,
                 strlen(...),
             );
-            foreach ($subBatches as $subBatch) {
+            foreach ($subBatches as $subBatchIndex => $subBatch) {
+                $slot = count($regionCalls);
                 $regionCalls[] = fn(): CheckedGrpcFuture => $this->batchGetWithRetry(
                     $subBatch,
                     $retryExecutor,
                     $columnFamily,
                 );
+                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
                 if ($this->batchCommands instanceof BatchCommandsMultiplexer) {
                     $entries[] = $this->batchGetEntry($regionData['region'], $subBatch, $columnFamily);
                 }
@@ -118,25 +133,30 @@ final readonly class RawKvBatch
         $multiplexed = [];
         $fallbackCalls = $this->tryMultiplex($entries, $regionCalls, $multiplexed, 'batch_read');
 
+        // The per-pair error check and the key => value collection share one
+        // traversal of each response (issue #303). The unary path already
+        // collected inside the per-region waiter; the multiplexed path defers
+        // the pair check to collectBatchGetPairs() below.
         $results = [];
         foreach ($multiplexed as $response) {
             assert($response instanceof RawBatchGetResponse);
-            foreach ($response->getPairs() as $pair) {
-                $results[$pair->getKey()] = $pair->getValue();
+            foreach (RegionErrorHandler::collectBatchGetPairs($response) as $collectedKey => $collectedValue) {
+                $results[$collectedKey] = $collectedValue;
             }
         }
 
         if ($fallbackCalls !== []) {
+            /** @var array<int, array<array-key, ?string>> $regionResults */
             $regionResults = $batchExecutor->executeParallelCapped(
                 $fallbackCalls,
                 $this->maxConcurrency,
                 $this->timeoutConfig->batchDeadlineMs,
+                array_intersect_key($labels, $fallbackCalls),
             );
 
-            foreach ($regionResults as $response) {
-                assert($response instanceof RawBatchGetResponse);
-                foreach ($response->getPairs() as $pair) {
-                    $results[$pair->getKey()] = $pair->getValue();
+            foreach ($regionResults as $collected) {
+                foreach ($collected as $collectedKey => $collectedValue) {
+                    $results[$collectedKey] = $collectedValue;
                 }
             }
         }
@@ -164,17 +184,35 @@ final readonly class RawKvBatch
             return;
         }
 
+        // One batchPut() call is one logical operation: every region and
+        // sub-batch shares one retry budget (issue #223).
+        $retryExecutor = $retryExecutor->beginOperation();
+
         if (is_array($ttl)) {
             $count = count($keyValuePairs);
             if (count($ttl) !== $count) {
                 throw new InvalidArgumentException(sprintf(
-                    'TTL array count (%d) must match key-value pairs count (%d)',
+                    'TTL array count (%d) must match pair count (%d)',
                     count($ttl),
                     $count,
                 ));
             }
             if (array_is_list($ttl)) {
                 $ttl = array_combine(array_keys($keyValuePairs), $ttl);
+            } else {
+                // An associative TTL map must name every pair. PHP canonicalises
+                // array keys identically on both sides, so a mismatched key
+                // shows up as a pair key absent from $ttl (issue #200). Reject
+                // it here instead of letting the lookup below emit a warning
+                // and a null TTL that fails later inside setTtls().
+                $missing = array_diff_key($keyValuePairs, $ttl);
+                if ($missing !== []) {
+                    throw new InvalidArgumentException(sprintf(
+                        'TTL array is missing entries for %d key(s), first: %s',
+                        count($missing),
+                        KeyRedactor::redact(strval(array_key_first($missing))),
+                    ));
+                }
             }
         }
 
@@ -209,9 +247,12 @@ final readonly class RawKvBatch
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
         $regionCalls = [];
+        /** @var array<int, BatchCallId> $labels */
+        $labels = [];
         /** @var array<int, BatchCommandsEntry> $entries */
         $entries = [];
         foreach ($pairsByRegion as $regionData) {
+            $regionId = $regionData['region']->regionId;
             $regionPairs = $regionData['pairs'];
             $regionTtls = $regionData['ttls'] ?? [];
 
@@ -222,9 +263,10 @@ final readonly class RawKvBatch
                 $regionTtls,
             );
 
-            foreach ($subBatches as $subBatch) {
+            foreach ($subBatches as $subBatchIndex => $subBatch) {
                 $batchTtls = $subBatch['ttls'];
                 $batchTtl = $batchTtls !== [] ? $batchTtls : (is_int($ttl) ? $ttl : 0);
+                $slot = count($regionCalls);
                 $regionCalls[] = fn(): CheckedGrpcFuture => $this->batchPutWithRetry(
                     $subBatch['pairs'],
                     $batchTtl,
@@ -232,6 +274,7 @@ final readonly class RawKvBatch
                     $forCas,
                     $columnFamily,
                 );
+                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
                 if ($this->batchCommands instanceof BatchCommandsMultiplexer) {
                     $entries[] = $this->batchPutEntry(
                         $regionData['region'],
@@ -252,6 +295,7 @@ final readonly class RawKvBatch
                 $fallbackCalls,
                 $this->maxConcurrency,
                 $this->timeoutConfig->batchDeadlineMs,
+                array_intersect_key($labels, $fallbackCalls),
             );
         }
     }
@@ -269,27 +313,36 @@ final readonly class RawKvBatch
             return;
         }
 
+        // One batchDelete() call is one logical operation: every region and
+        // sub-batch shares one retry budget (issue #223).
+        $retryExecutor = $retryExecutor->beginOperation();
+
         $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
         $regionCalls = [];
+        /** @var array<int, BatchCallId> $labels */
+        $labels = [];
         /** @var array<int, BatchCommandsEntry> $entries */
         $entries = [];
         foreach ($keysByRegion as $regionData) {
+            $regionId = $regionData['region']->regionId;
             $subBatches = RawKvSplitter::splitIntoBatches(
                 $regionData['keys'],
                 self::MAX_BATCH_LIMIT,
                 self::MAX_BATCH_DELETE_SIZE,
                 strlen(...),
             );
-            foreach ($subBatches as $subBatch) {
+            foreach ($subBatches as $subBatchIndex => $subBatch) {
+                $slot = count($regionCalls);
                 $regionCalls[] = fn(): CheckedGrpcFuture => $this->batchDeleteWithRetry(
                     $subBatch,
                     $retryExecutor,
                     $forCas,
                     $columnFamily,
                 );
+                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
                 if ($this->batchCommands instanceof BatchCommandsMultiplexer) {
                     $entries[] = $this->batchDeleteEntry($regionData['region'], $subBatch, $forCas, $columnFamily);
                 }
@@ -304,6 +357,7 @@ final readonly class RawKvBatch
                 $fallbackCalls,
                 $this->maxConcurrency,
                 $this->timeoutConfig->batchDeadlineMs,
+                array_intersect_key($labels, $fallbackCalls),
             );
         }
     }
@@ -319,6 +373,7 @@ final readonly class RawKvBatch
         RegionInfo $region,
         array $keys,
         string $columnFamily = '',
+        int &$targetStoreId = 0,
     ): GrpcFuture {
         // Replica-read policy applies to batchGet only; batchPut/batchDelete
         // are writes and always target the leader (issue #421).
@@ -326,7 +381,11 @@ final readonly class RawKvBatch
             $region,
             $this->replicaReadPolicy,
             $this->regionResolver->getStore(...),
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+            storeAvailable: $this->regionResolver->isStoreAvailable(...),
         );
+        $targetStoreId = $target->storeId;
         $address = $this->regionResolver->resolveStoreAddress($target->storeId);
 
         $request = new RawBatchGetRequest();
@@ -337,32 +396,15 @@ final readonly class RawKvBatch
         }
 
         $batchReadTimeout = $this->timeoutMs('batch_read');
-        $deadline = $this->deadlineFor($batchReadTimeout);
 
-        if ($this->grpc instanceof ApiV2GrpcClient && $this->grpc->isApiV2Enabled()) {
-            return $this->grpc->callAsync(
-                $address,
-                'tikvpb.Tikv',
-                'RawBatchGet',
-                $request,
-                RawBatchGetResponse::class,
-                $batchReadTimeout,
-            );
-        }
-
-        $call = new Call(
-            $this->grpc->getChannel($address),
-            '/tikvpb.Tikv/RawBatchGet',
-            $deadline,
+        return $this->grpc->callAsync(
+            $address,
+            'tikvpb.Tikv',
+            'RawBatchGet',
+            $request,
+            RawBatchGetResponse::class,
+            $batchReadTimeout,
         );
-
-        $call->startBatch([
-            \Grpc\OP_SEND_INITIAL_METADATA => [],
-            \Grpc\OP_SEND_MESSAGE => ['message' => $request->serializeToString()],
-            \Grpc\OP_SEND_CLOSE_FROM_CLIENT => true,
-        ]);
-
-        return new GrpcFuture($call, RawBatchGetResponse::class);
     }
 
     /**
@@ -375,11 +417,17 @@ final readonly class RawKvBatch
         int|array $ttl,
         bool $forCas = false,
         string $columnFamily = '',
+        int &$targetStoreId = 0,
     ): GrpcFuture {
+        $targetStoreId = $region->leaderStoreId;
         $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
         $request = new RawBatchPutRequest();
-        $request->setContext(RegionContextFactory::fromRegionInfo($region));
+        $request->setContext(RegionContextFactory::fromRegionInfo(
+            $region,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+        ));
         $request->setPairs($pairs);
         if (is_array($ttl)) {
             $request->setTtls($ttl);
@@ -394,32 +442,15 @@ final readonly class RawKvBatch
         }
 
         $batchWriteTimeout = $this->timeoutMs('batch_write');
-        $deadline = $this->deadlineFor($batchWriteTimeout);
 
-        if ($this->grpc instanceof ApiV2GrpcClient && $this->grpc->isApiV2Enabled()) {
-            return $this->grpc->callAsync(
-                $address,
-                'tikvpb.Tikv',
-                'RawBatchPut',
-                $request,
-                RawBatchPutResponse::class,
-                $batchWriteTimeout,
-            );
-        }
-
-        $call = new Call(
-            $this->grpc->getChannel($address),
-            '/tikvpb.Tikv/RawBatchPut',
-            $deadline,
+        return $this->grpc->callAsync(
+            $address,
+            'tikvpb.Tikv',
+            'RawBatchPut',
+            $request,
+            RawBatchPutResponse::class,
+            $batchWriteTimeout,
         );
-
-        $call->startBatch([
-            \Grpc\OP_SEND_INITIAL_METADATA => [],
-            \Grpc\OP_SEND_MESSAGE => ['message' => $request->serializeToString()],
-            \Grpc\OP_SEND_CLOSE_FROM_CLIENT => true,
-        ]);
-
-        return new GrpcFuture($call, RawBatchPutResponse::class);
     }
 
     /**
@@ -430,11 +461,17 @@ final readonly class RawKvBatch
         array $keys,
         bool $forCas = false,
         string $columnFamily = '',
+        int &$targetStoreId = 0,
     ): GrpcFuture {
+        $targetStoreId = $region->leaderStoreId;
         $address = $this->regionResolver->resolveStoreAddress($region->leaderStoreId);
 
         $request = new RawBatchDeleteRequest();
-        $request->setContext(RegionContextFactory::fromRegionInfo($region));
+        $request->setContext(RegionContextFactory::fromRegionInfo(
+            $region,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+        ));
         $request->setKeys($keys);
         if ($forCas) {
             $request->setForCas(true);
@@ -444,62 +481,38 @@ final readonly class RawKvBatch
         }
 
         $batchWriteTimeout = $this->timeoutMs('batch_write');
-        $deadline = $this->deadlineFor($batchWriteTimeout);
 
-        if ($this->grpc instanceof ApiV2GrpcClient && $this->grpc->isApiV2Enabled()) {
-            return $this->grpc->callAsync(
-                $address,
-                'tikvpb.Tikv',
-                'RawBatchDelete',
-                $request,
-                RawBatchDeleteResponse::class,
-                $batchWriteTimeout,
-            );
-        }
-
-        $call = new Call(
-            $this->grpc->getChannel($address),
-            '/tikvpb.Tikv/RawBatchDelete',
-            $deadline,
+        return $this->grpc->callAsync(
+            $address,
+            'tikvpb.Tikv',
+            'RawBatchDelete',
+            $request,
+            RawBatchDeleteResponse::class,
+            $batchWriteTimeout,
         );
-
-        $call->startBatch([
-            \Grpc\OP_SEND_INITIAL_METADATA => [],
-            \Grpc\OP_SEND_MESSAGE => ['message' => $request->serializeToString()],
-            \Grpc\OP_SEND_CLOSE_FROM_CLIENT => true,
-        ]);
-
-        return new GrpcFuture($call, RawBatchDeleteResponse::class);
     }
 
     /**
      * The batch deadline in milliseconds, always strictly positive.
      *
-     * `TimeoutConfig` documents `0` as "no deadline" for the store fields, and
-     * `GrpcClient` honours that sentinel — which is exactly why this method
-     * must not hand its value on unchanged: the batch fan-out does NOT go
-     * through `GrpcClient::call()`, it hand-rolls `new Call(...)` (the three
-     * `execute*ForRegionAsync()` methods) and forwards the value to
-     * `callAsync()` on the API V2 path, so a configured `0` reached
-     * `Timeval::infFuture()` on one path and an already-expired
-     * `new Timeval(0)` on the other. A non-positive configuration therefore
-     * resolves to the same conservative library default `GrpcClient` applies
-     * to a call site with no opinion (`null`), so no batch sub-request can
-     * arm a deadline that never expires (issue #184).
+     * `TimeoutConfig` rejects a non-positive value outright (issue #276,
+     * GRPC-17), so this method can only ever see a positive one — the
+     * configuration is the single source of truth. The fan-out forwards the
+     * value to `GrpcClient::callAsync()`, which derives the deadline and
+     * rejects a non-positive timeout again (issue #273).
      *
      * The return type is `int`, not `?int`: the previous `?:` over a nullable
      * helper was one `match` arm away from arming an unbounded deadline in
      * this class, and nothing in the type system objected. The `default` arm
      * throws for the same reason — a new operation type has to be classified
-     * rather than silently inheriting "no deadline". Note the sibling helpers
-     * in `TxnReader` and `TwoPhaseCommitter` still answer `?int`, but their
-     * values reach `GrpcClient::call()` (which resolves `null` to the 30 s
-     * backstop) and never a `Timeval`; do not copy this shape to them, and do
-     * not copy theirs here.
+     * rather than silently inheriting "no deadline". The sibling helpers
+     * in `TxnReader` and `TwoPhaseCommitter` still answer `?int` (`null`
+     * resolves to `GrpcClient`'s 30 s default); do not copy either shape to
+     * the other.
      */
     private function timeoutMs(string $operationType): int
     {
-        $configured = match ($operationType) {
+        return match ($operationType) {
             'batch_read' => $this->timeoutConfig->batchReadTimeoutMs,
             'batch_write' => $this->timeoutConfig->batchWriteTimeoutMs,
             default => throw new InvalidArgumentException(sprintf(
@@ -507,25 +520,6 @@ final readonly class RawKvBatch
                 $operationType,
             )),
         };
-
-        return $configured > 0 ? $configured : GrpcClient::DEFAULT_TIMEOUT_MS;
-    }
-
-    /**
-     * The one place in this class where a gRPC deadline is derived.
-     *
-     * Always finite by construction: it takes the strictly positive value
-     * {@see self::timeoutMs()} returns, so the three hand-rolled
-     * `new Call(...)` sites of the batch fan-out — which bypass
-     * `GrpcClient::deadline()` and therefore its 30 s backstop (issue #260) —
-     * cannot arm an unbounded deadline (issue #184).
-     * `tests/Unit/Grpc/RawKvBatchTimevalDeadlineTest` pins the produced
-     * `Timeval` object with ext-grpc loaded; `NoInfiniteDeadlineGuardTest`
-     * keeps `Timeval::infFuture()` out of every other site in `src/Client`.
-     */
-    private function deadlineFor(int $timeoutMs): Timeval
-    {
-        return Timeval::now()->add(new Timeval($timeoutMs * 1000));
     }
 
     // ========================================================================
@@ -589,7 +583,10 @@ final readonly class RawKvBatch
             }
 
             try {
-                RegionErrorHandler::check($response);
+                // Pair errors are left to the caller's collection loop, so a
+                // batch-get response is traversed once (issue #303). Write
+                // responses carry no pairs, so the flag changes nothing there.
+                RegionErrorHandler::check($response, checkPairErrors: false);
             } catch (RegionException) {
                 // Region error on the multiplexed response: recover on the
                 // unary path, whose retry wrapper invalidates the region
@@ -616,6 +613,9 @@ final readonly class RawKvBatch
             $region,
             $this->replicaReadPolicy,
             $this->regionResolver->getStore(...),
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+            storeAvailable: $this->regionResolver->isStoreAvailable(...),
         );
 
         $request = new RawBatchGetRequest();
@@ -643,7 +643,11 @@ final readonly class RawKvBatch
         string $columnFamily,
     ): BatchCommandsEntry {
         $request = new RawBatchPutRequest();
-        $request->setContext(RegionContextFactory::fromRegionInfo($region));
+        $request->setContext(RegionContextFactory::fromRegionInfo(
+            $region,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+        ));
         $request->setPairs($pairs);
         if (is_array($ttl)) {
             $request->setTtls($ttl);
@@ -673,7 +677,11 @@ final readonly class RawKvBatch
         string $columnFamily,
     ): BatchCommandsEntry {
         $request = new RawBatchDeleteRequest();
-        $request->setContext(RegionContextFactory::fromRegionInfo($region));
+        $request->setContext(RegionContextFactory::fromRegionInfo(
+            $region,
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+        ));
         $request->setKeys($keys);
         if ($forCas) {
             $request->setForCas(true);
@@ -708,12 +716,14 @@ final readonly class RawKvBatch
         string $columnFamily = '',
     ): CheckedGrpcFuture {
         $key = $keys[0] ?? '';
+        $targetStoreId = 0;
 
         return CheckedGrpcFuture::fromRetryableDispatch(
             function () use (
                 $keys,
                 $key,
                 $columnFamily,
+                &$targetStoreId,
             ): CheckedGrpcFuture {
                 $fresh = $this->resolveRegion($key);
 
@@ -727,9 +737,22 @@ final readonly class RawKvBatch
                 }
 
                 if ($allInRegion) {
-                    $inner = $this->executeBatchGetForRegionAsync($fresh, $keys, $columnFamily);
-                    return $this->wrapWithLogging(CheckedGrpcFuture::fromGrpcFuture($inner), 'batch_read', $key);
+                    $inner = $this->executeBatchGetForRegionAsync($fresh, $keys, $columnFamily, $targetStoreId);
+                    // Resolves to the collected key => value map: the per-pair
+                    // error check and the collection share one traversal
+                    // (issue #303).
+                    return $this->wrapWithLogging(
+                        CheckedGrpcFuture::fromBatchGetFuture($inner),
+                        SlowLogOperation::BatchRead,
+                        $key,
+                    );
                 }
+
+                // Multi-region recovery has several targets; a single
+                // target cannot describe the failed attempt, so leave it
+                // unknown and let the executor fall back to the cached
+                // leader.
+                $targetStoreId = 0;
 
                 // Multi-region path (rare error-recovery case after a split/merge):
                 // dispatch every sub-region's send up-front, then merge their
@@ -747,12 +770,16 @@ final readonly class RawKvBatch
                 }
 
                 $innerFutures = [];
+                $innerTargets = [];
                 foreach ($groups as $group) {
+                    $subTarget = 0;
                     $innerFutures[] = $this->executeBatchGetForRegionAsync(
                         $group['region'],
                         $group['keys'],
                         $columnFamily,
+                        $subTarget,
                     );
+                    $innerTargets[] = $subTarget;
                 }
 
                 // Cancellation limitation (pre-existing, tracked separately
@@ -762,28 +789,40 @@ final readonly class RawKvBatch
                 // by one sub-response's region error therefore leaves the
                 // other sub-futures in flight. Rare (multi-region recovery
                 // path only); do not restructure here.
-                $waiter = function () use ($innerFutures): Message {
-                    $allPairs = [];
-                    foreach ($innerFutures as $future) {
+                $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): array {
+                    $collected = [];
+                    foreach ($innerFutures as $index => $future) {
+                        // Report the sub-future's own store before awaiting it
+                        // so a transport failure closes that channel, not the
+                        // first key's region leader (issue #248).
+                        $targetStoreId = $innerTargets[$index];
                         /** @var RawBatchGetResponse $response */
                         $response = $future->wait();
-                        RegionErrorHandler::check($response);
-                        foreach ($response->getPairs() as $pair) {
-                            $allPairs[] = $pair;
+                        // Error check and value collection in one pass
+                        // (issue #303): the merged result is the map itself,
+                        // not a rebuilt RawBatchGetResponse the caller would
+                        // have to walk again. Merge with a plain assignment
+                        // (not array_replace) so the fold stays O(N) instead
+                        // of copying the accumulated map per sub-response.
+                        $partial = RegionErrorHandler::checkAndCollectBatchGet($response);
+                        foreach ($partial as $collectedKey => $collectedValue) {
+                            $collected[$collectedKey] = $collectedValue;
                         }
                     }
-                    $merged = new RawBatchGetResponse();
-                    $merged->setPairs($allPairs);
-                    return $merged;
+                    $targetStoreId = 0;
+                    return $collected;
                 };
                 return $this->wrapWithLogging(
                     CheckedGrpcFuture::fromCallable($waiter),
-                    'batch_read',
+                    SlowLogOperation::BatchRead,
                     $key,
                 );
             },
             $retryExecutor,
             $key,
+            targetStoreId: static function () use (&$targetStoreId): int {
+                return $targetStoreId;
+            },
         );
     }
 
@@ -799,6 +838,7 @@ final readonly class RawKvBatch
         string $columnFamily = '',
     ): CheckedGrpcFuture {
         $firstKey = $pairs !== [] ? $pairs[0]->getKey() : '';
+        $targetStoreId = 0;
 
         return CheckedGrpcFuture::fromRetryableDispatch(
             function () use (
@@ -807,6 +847,7 @@ final readonly class RawKvBatch
                 $firstKey,
                 $forCas,
                 $columnFamily,
+                &$targetStoreId,
             ): CheckedGrpcFuture {
                 $fresh = $this->resolveRegion($firstKey);
 
@@ -820,11 +861,25 @@ final readonly class RawKvBatch
                 }
 
                 if ($allInRegion) {
-                    $inner = $this->executeBatchPutForRegionAsync($fresh, $pairs, $ttl, $forCas, $columnFamily);
-                    return $this->wrapWithLogging(CheckedGrpcFuture::fromGrpcFuture($inner), 'batch_write', $firstKey);
+                    $inner = $this->executeBatchPutForRegionAsync(
+                        $fresh,
+                        $pairs,
+                        $ttl,
+                        $forCas,
+                        $columnFamily,
+                        $targetStoreId,
+                    );
+                    return $this->wrapWithLogging(
+                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        SlowLogOperation::BatchWrite,
+                        $firstKey,
+                    );
                 }
 
                 // Multi-region path: dispatch every sub-region's send up-front.
+                // A single target cannot describe the failed attempt; the
+                // executor falls back to the cached leader in that case.
+                $targetStoreId = 0;
                 $keys = array_map(fn(KvPair $p): string => $p->getKey(), $pairs);
                 $resolved = $this->regionResolver->batchResolveRegions($keys);
 
@@ -843,37 +898,47 @@ final readonly class RawKvBatch
                 }
 
                 $innerFutures = [];
+                $innerTargets = [];
                 foreach ($groups as $group) {
                     $batchTtls = $group['ttls'];
                     $batchTtl = $batchTtls !== [] ? $batchTtls : (is_int($ttl) ? $ttl : 0);
+                    $subTarget = 0;
                     $innerFutures[] = $this->executeBatchPutForRegionAsync(
                         $group['region'],
                         $group['pairs'],
                         $batchTtl,
                         $forCas,
                         $columnFamily,
+                        $subTarget,
                     );
+                    $innerTargets[] = $subTarget;
                 }
 
                 // Cancellation limitation (pre-existing, tracked separately
                 // from #183): cancelAll() cannot reach the per-sub-region
                 // GrpcFutures merged by this synthetic waiter — see batchGet.
-                $waiter = function () use ($innerFutures): Message {
-                    foreach ($innerFutures as $future) {
+                $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): Message {
+                    foreach ($innerFutures as $index => $future) {
+                        // See batchGet: report the failing sub-future's store.
+                        $targetStoreId = $innerTargets[$index];
                         /** @var RawBatchPutResponse $response */
                         $response = $future->wait();
                         RegionErrorHandler::check($response);
                     }
+                    $targetStoreId = 0;
                     return new RawBatchPutResponse();
                 };
                 return $this->wrapWithLogging(
                     CheckedGrpcFuture::fromCallable($waiter),
-                    'batch_write',
+                    SlowLogOperation::BatchWrite,
                     $firstKey,
                 );
             },
             $retryExecutor,
             $firstKey,
+            targetStoreId: static function () use (&$targetStoreId): int {
+                return $targetStoreId;
+            },
         );
     }
 
@@ -887,6 +952,7 @@ final readonly class RawKvBatch
         string $columnFamily = '',
     ): CheckedGrpcFuture {
         $key = $keys[0] ?? '';
+        $targetStoreId = 0;
 
         return CheckedGrpcFuture::fromRetryableDispatch(
             function () use (
@@ -894,6 +960,7 @@ final readonly class RawKvBatch
                 $key,
                 $forCas,
                 $columnFamily,
+                &$targetStoreId,
             ): CheckedGrpcFuture {
                 $fresh = $this->resolveRegion($key);
 
@@ -907,11 +974,24 @@ final readonly class RawKvBatch
                 }
 
                 if ($allInRegion) {
-                    $inner = $this->executeBatchDeleteForRegionAsync($fresh, $keys, $forCas, $columnFamily);
-                    return $this->wrapWithLogging(CheckedGrpcFuture::fromGrpcFuture($inner), 'batch_write', $key);
+                    $inner = $this->executeBatchDeleteForRegionAsync(
+                        $fresh,
+                        $keys,
+                        $forCas,
+                        $columnFamily,
+                        $targetStoreId,
+                    );
+                    return $this->wrapWithLogging(
+                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        SlowLogOperation::BatchWrite,
+                        $key,
+                    );
                 }
 
                 // Multi-region path: dispatch every sub-region's send up-front.
+                // A single target cannot describe the failed attempt; the
+                // executor falls back to the cached leader in that case.
+                $targetStoreId = 0;
                 $resolved = $this->regionResolver->batchResolveRegions($keys);
 
                 $groups = [];
@@ -924,34 +1004,44 @@ final readonly class RawKvBatch
                 }
 
                 $innerFutures = [];
+                $innerTargets = [];
                 foreach ($groups as $group) {
+                    $subTarget = 0;
                     $innerFutures[] = $this->executeBatchDeleteForRegionAsync(
                         $group['region'],
                         $group['keys'],
                         $forCas,
                         $columnFamily,
+                        $subTarget,
                     );
+                    $innerTargets[] = $subTarget;
                 }
 
                 // Cancellation limitation (pre-existing, tracked separately
                 // from #183): cancelAll() cannot reach the per-sub-region
                 // GrpcFutures merged by this synthetic waiter — see batchGet.
-                $waiter = function () use ($innerFutures): Message {
-                    foreach ($innerFutures as $future) {
+                $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): Message {
+                    foreach ($innerFutures as $index => $future) {
+                        // See batchGet: report the failing sub-future's store.
+                        $targetStoreId = $innerTargets[$index];
                         /** @var RawBatchDeleteResponse $response */
                         $response = $future->wait();
                         RegionErrorHandler::check($response);
                     }
+                    $targetStoreId = 0;
                     return new RawBatchDeleteResponse();
                 };
                 return $this->wrapWithLogging(
                     CheckedGrpcFuture::fromCallable($waiter),
-                    'batch_write',
+                    SlowLogOperation::BatchWrite,
                     $key,
                 );
             },
             $retryExecutor,
             $key,
+            targetStoreId: static function () use (&$targetStoreId): int {
+                return $targetStoreId;
+            },
         );
     }
 
@@ -964,24 +1054,16 @@ final readonly class RawKvBatch
      */
     private function wrapWithLogging(
         CheckedGrpcFuture $inner,
-        string $operation,
+        SlowLogOperation $operation,
         string $key,
     ): CheckedGrpcFuture {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $inner;
-        }
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
+        $threshold = SlowLog::threshold($this->slowLogConfig, $operation);
+        if ($threshold === null) {
             return $inner;
         }
         $logger = $this->logger;
         $logCallback = function (float $durationMs) use ($threshold, $operation, $key, $logger): void {
-            $logger->warning('Slow TiKV operation', [
-                'operation' => $operation,
-                'key' => \CrazyGoat\TiKV\Client\Util\KeyRedactor::redact($key),
-                'duration_ms' => round($durationMs, 2),
-                'threshold_ms' => $threshold,
-            ]);
+            SlowLog::warning($logger, $operation, $key, $durationMs, $threshold);
         };
         return CheckedGrpcFuture::fromCallable(
             function () use ($inner, $threshold, $logCallback): mixed {

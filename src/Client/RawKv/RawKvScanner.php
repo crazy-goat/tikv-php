@@ -4,18 +4,27 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\RawKv;
 
+use Closure;
+use CrazyGoat\Proto\Kvrpcpb\KeyRange;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchScanRequest;
+use CrazyGoat\Proto\Kvrpcpb\RawBatchScanResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawScanRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
+use CrazyGoat\TiKV\Client\Batch\BatchCallId;
 use CrazyGoat\TiKV\Client\Batch\CheckedGrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
+use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
@@ -25,8 +34,12 @@ use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionRangeClipper;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\RegionScanBatch;
+use CrazyGoat\TiKV\Client\Region\RegionScanSource;
 use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
+use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
+use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
+use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use Google\Protobuf\Internal\Message;
@@ -78,6 +91,17 @@ final readonly class RawKvScanner
          */
         private int $scanPageSize = self::MAX_SCAN_LIMIT,
         private MetricsInterface $metrics = new NoOpMetrics(),
+        /** Optional Context control fields applied to every request (issue #426). */
+        private ?RequestContextOptions $requestContext = null,
+        /** Resource-control metadata carried on every request (issue #427). */
+        private ResourceControl $resourceControl = new ResourceControl(),
+        /**
+         * Client-level retry classifier (issue #719); null keeps the
+         * built-in classification.
+         *
+         * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
+         */
+        private ?Closure $retryClassifier = null,
     ) {
         if ($this->maxScanRows < 1) {
             throw new InvalidArgumentException('maxScanRows must be >= 1');
@@ -94,10 +118,10 @@ final readonly class RawKvScanner
      * Range scan over [startKey, endKey).
      *
      * `limit = 0` means "the whole range": the scan pages internally at
-     * {@see self::$scanPageSize} rows per RPC and buffers every row, so the
+     * {@see RawKvScanner::$scanPageSize} rows per RPC and buffers every row, so the
      * documented unbounded contract holds for ranges larger than one TiKV
      * page (issue #191). The accumulated buffer is capped by
-     * {@see self::$maxScanRows}; once the buffered rows exceed it a
+     * {@see RawKvScanner::$maxScanRows}; once the buffered rows exceed it a
      * {@see ScanLimitExceededException} is thrown instead of silently
      * truncating. The cap is checked per fetched page (page-granular), not per
      * row, so a page may be buffered in full before the throw.
@@ -106,17 +130,29 @@ final readonly class RawKvScanner
      * whose count equals the limit may be truncated (issue #440). The
      * unbounded, constant-memory alternative is {@see self::scanIterator()}.
      *
+     * A reversed range (`startKey` sorts after a non-empty `endKey`) is
+     * rejected before any RPC.
+     *
      * @return array<array{key: string, value: ?string}>
+     *
+     * @throws InvalidArgumentException When the range is reversed
+     * @throws RetryBudgetExhaustedException When the shared retry budget is
+     *         exhausted
+     * @throws TiKvException When a region lookup fails closed or the scan RPC
+     *         fails
      */
     public function scan(string $startKey, string $endKey, int $limit, bool $keyOnly, string $columnFamily = ''): array
     {
+        RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'scan');
         $limit = $this->validateScanLimit($limit);
 
-        if ($limit === 0) {
-            return $this->scanUnbounded($startKey, $endKey, $keyOnly, $columnFamily);
-        }
+        // One logical scan shares one retry budget across its pages and
+        // regions; a later scan() call starts a fresh one (issue #223).
+        $executor = $this->createRetryExecutor()->beginOperation();
 
-        $executor = $this->createRetryExecutor();
+        if ($limit === 0) {
+            return $this->scanUnbounded($executor, $startKey, $endKey, $keyOnly, $columnFamily);
+        }
 
         return $this->scanRangeSequentially($executor, $startKey, $endKey, $limit, $keyOnly, $columnFamily);
     }
@@ -126,17 +162,21 @@ final readonly class RawKvScanner
      * the last key of each full page (mirroring {@see ScanIterator}'s
      * {@see KeyOrder::successor()} continuation) and stopping on the first
      * short or empty page. Rows are buffered and guarded by
-     * {@see self::$maxScanRows}.
+     * {@see RawKvScanner::$maxScanRows}.
      *
      * @return array<array{key: string, value: ?string}>
      */
-    private function scanUnbounded(string $startKey, string $endKey, bool $keyOnly, string $columnFamily): array
-    {
+    private function scanUnbounded(
+        RetryExecutor $executor,
+        string $startKey,
+        string $endKey,
+        bool $keyOnly,
+        string $columnFamily,
+    ): array {
         $results = [];
         $cursor = $startKey;
 
         while (true) {
-            $executor = $this->createRetryExecutor();
             $page = $this->scanPage($executor, $cursor, $endKey, $this->scanPageSize, $keyOnly, $columnFamily);
 
             if ($page === []) {
@@ -278,68 +318,19 @@ final readonly class RawKvScanner
      * Enumerate the regions covering the key range [startKey, endKey) in
      * bounded batches.
      *
-     * The region cache is consulted first: when it already holds the
-     * complete chain the range is served locally, so a paginated scan issues
-     * no PD RPC per page (issue #293). Only an incomplete chain — a cold or
-     * partially warm cache, or a gap — falls back to PD, and then only for
-     * $batchSize regions at a time (issue #282): asking PD for the whole
-     * range answers with every region of the keyspace, which is tens of
-     * megabytes for a query that reads one region.
-     *
-     * The batches are yielded lazily, so a consumer that is satisfied by the
-     * first batch never triggers the next PD call. The next batch starts at
-     * the last region's end key, compared bytewise (issue #186).
+     * Delegates to {@see RegionScanSource}, which serves contiguous cached
+     * runs locally and asks PD only for the uncovered gap at the cursor
+     * (issue #425). The batches are yielded lazily, so a consumer satisfied
+     * by the first batch never triggers the next PD call (issue #282/#293).
      *
      * @param int $batchSize number of regions to request per PD call
      * @return \Generator<int, list<RegionInfo>>
      */
     private function regionBatches(string $startKey, string $endKey, int $batchSize): \Generator
     {
-        $cursor = $startKey;
+        $source = new RegionScanSource($this->pdClient, $this->regionCache, $this->metrics);
 
-        while (true) {
-            $cached = $this->regionCache->getRegionsInRange($cursor, $endKey);
-            if ($cached !== []) {
-                // The cache holds the complete chain for the range, so this is
-                // the last batch and PD is not consulted at all.
-                yield RegionScanBatch::trimToCursor($cached, $cursor);
-
-                return;
-            }
-
-            $batch = array_values($this->pdClient->scanRegions($cursor, $endKey, $batchSize));
-            if ($batch === []) {
-                return;
-            }
-
-            foreach ($batch as $region) {
-                $this->regionCache->put($region);
-            }
-
-            yield RegionScanBatch::trimToCursor($batch, $cursor);
-
-            $lastEndKey = $batch[count($batch) - 1]->endKey;
-            if ($lastEndKey === '') {
-                // The last region of the keyspace: nothing follows it.
-                return;
-            }
-            if ($endKey !== '' && KeyOrder::gte($lastEndKey, $endKey)) {
-                // The requested range is covered.
-                return;
-            }
-            if (KeyOrder::lte($lastEndKey, $cursor)) {
-                // No forward progress: stop instead of asking PD for the same
-                // page again.
-                return;
-            }
-            if (count($batch) < $batchSize) {
-                // PD answered with fewer regions than requested, so the range
-                // holds no more.
-                return;
-            }
-
-            $cursor = $lastEndKey;
-        }
+        yield from $source->batches($startKey, $endKey, $batchSize);
     }
 
     /**
@@ -347,9 +338,9 @@ final readonly class RawKvScanner
      * order (`startKey` is the exclusive upper bound, `endKey` the lower).
      *
      * `limit = 0` means "the whole range": the scan pages internally at
-     * {@see self::$scanPageSize} rows per RPC, moving the descending upper
+     * {@see RawKvScanner::$scanPageSize} rows per RPC, moving the descending upper
      * bound down to the lowest key of each full page, and buffers every row
-     * (issue #191). The buffer is capped by {@see self::$maxScanRows}; once
+     * (issue #191). The buffer is capped by {@see RawKvScanner::$maxScanRows}; once
      * the buffered rows exceed it a {@see ScanLimitExceededException} is
      * thrown instead of silently truncating. Like the forward path, the cap
      * is checked per fetched page (page-granular), not per row.
@@ -359,7 +350,26 @@ final readonly class RawKvScanner
      * no reverse iterator; the unbounded, constant-memory alternative for a
      * forward range is {@see self::scanIterator()}.
      *
+     * An unbounded reverse scan fans the per-region reads of a page out
+     * concurrently, in windows of at most {@see RawKvScanner::$maxConcurrency}
+     * regions (issue #555); a bounded scan stays sequential.
+     *
+     * Regions are resolved from the upper bound downwards in bounded batches
+     * (issue #198): a scan satisfied by the first batch never asks PD for the
+     * rest of the range.
+     *
+     * A reversed range (`startKey` sorts before a non-empty `endKey`) is
+     * rejected before any RPC. Reverse scan has no +infinity sentinel: an
+     * empty `startKey` is not an unbounded upper bound, so
+     * `reverseScan('', $lower)` with a non-empty lower bound throws
+     * `InvalidArgumentException` instead of issuing a `RawScan` whose empty
+     * `start_key` would return nothing (RAW-09, #194). An empty `endKey` is
+     * the start of the keyspace (not +infinity), so `reverseScan('', '')` is
+     * the empty range.
+     *
      * @return array<array{key: string, value: ?string}>
+     *
+     * @throws InvalidArgumentException When the range is reversed
      */
     public function reverseScan(
         string $startKey,
@@ -368,13 +378,31 @@ final readonly class RawKvScanner
         bool $keyOnly,
         string $columnFamily = '',
     ): array {
+        RegionRangeClipper::assertReverseRangeOrder($startKey, $endKey, 'reverseScan');
         $limit = $this->validateScanLimit($limit);
 
-        if ($limit === 0) {
-            return $this->reverseScanUnbounded($startKey, $endKey, $keyOnly, $columnFamily);
+        // [end, start) == ['', '') is empty: an empty start key is the
+        // keyspace minimum, not an unbounded upper bound. Return before the
+        // region enumeration — the clipper cannot skip this case because its
+        // empty-end sentinel also marks a region whose end is unbounded.
+        // A non-empty end key with an empty start key is a reversed range and
+        // was rejected by assertReverseRangeOrder() above. Equal non-empty
+        // bounds are the same empty range: skip the region lookup entirely
+        // instead of resolving a region that cannot yield a row.
+        if ($startKey === $endKey) {
+            return [];
         }
 
-        return $this->reverseScanPage($startKey, $endKey, $limit, $keyOnly, $columnFamily);
+        // One logical reverse scan shares one retry budget across its pages
+        // and regions; a later reverseScan() call starts a fresh one
+        // (issue #223).
+        $executor = $this->createRetryExecutor()->beginOperation();
+
+        if ($limit === 0) {
+            return $this->reverseScanUnbounded($executor, $startKey, $endKey, $keyOnly, $columnFamily);
+        }
+
+        return $this->reverseScanPage($executor, $startKey, $endKey, $limit, $keyOnly, $columnFamily);
     }
 
     /**
@@ -384,13 +412,26 @@ final readonly class RawKvScanner
      *
      * @return array<array{key: string, value: ?string}>
      */
-    private function reverseScanUnbounded(string $startKey, string $endKey, bool $keyOnly, string $columnFamily): array
-    {
+    private function reverseScanUnbounded(
+        RetryExecutor $executor,
+        string $startKey,
+        string $endKey,
+        bool $keyOnly,
+        string $columnFamily,
+    ): array {
         $results = [];
         $upper = $startKey;
 
         while (true) {
-            $page = $this->reverseScanPage($upper, $endKey, $this->scanPageSize, $keyOnly, $columnFamily);
+            $page = $this->reverseScanPage(
+                $executor,
+                $upper,
+                $endKey,
+                $this->scanPageSize,
+                $keyOnly,
+                $columnFamily,
+                parallel: true,
+            );
 
             if ($page === []) {
                 break;
@@ -417,60 +458,86 @@ final readonly class RawKvScanner
     }
 
     /**
-     * Scan one bounded reverse page over the clipped regions. The wire range
-     * is [endKey, startKey); enumerate it through the region cache like the
-     * forward scan, then walk it in reverse.
+     * Scan one reverse page over the clipped regions. The wire range is
+     * [endKey, startKey); enumerate it from the upper bound downwards, then
+     * walk the regions in descending order.
      *
-     * PD's `ScanRegions` enumerates a range from its **lower** bound only,
-     * while the reverse scan consumes the regions from the **upper** bound
-     * down, so the chain cannot be consumed as it arrives: it is collected
-     * first and then walked downwards. The batch bound still caps every PD
-     * response (issue #282) — an unlimited request answers with every
-     * region of the keyspace at once, which can exceed the gRPC receive
-     * limit outright.
+     * PD's `ScanRegions` enumerates a range from its **lower** bound only, so
+     * the reverse scan used to collect the whole chain before walking it from
+     * the top. The regions are now loaded lazily from the top in bounded
+     * batches (issue #198): a page satisfied by its first batch never asks
+     * for the next one, and a narrow reverse scan touches only the regions it
+     * can consume instead of every region of the remaining range.
+     *
+     * A bounded reverse scan walks the clipped segments one after another.
+     * An unbounded page (`$parallel`) fans them out like the forward
+     * {@see self::scanSegmentsInParallel()} (issue #555): the sends of one
+     * window are all issued before any response is awaited, and the
+     * descending segment order is restored before the rows are concatenated.
      *
      * @param int $limit positive page budget (never the `0` "unbounded"
      *                   sentinel: the public API routes `limit: 0` to
      *                   {@see self::reverseScanUnbounded()}). Passing `0`
      *                   here would set no request limit and silently read an
      *                   unbounded region.
+     * @param bool $parallel fan the page's segments out concurrently; only
+     *                       the unbounded page loop sets this, the bounded
+     *                       path stays sequential
      *
      * @return array<array{key: string, value: ?string}>
      */
     private function reverseScanPage(
+        RetryExecutor $executor,
         string $startKey,
         string $endKey,
         int $limit,
         bool $keyOnly,
         string $columnFamily,
+        bool $parallel = false,
     ): array {
         assert($limit > 0, 'reverseScanPage() requires a positive page budget; use reverseScanUnbounded() for limit 0');
 
-        $executor = $this->createRetryExecutor();
-
-        $regions = array_reverse(
-            $this->resolveScanRegions($endKey, $startKey, RegionScanBatch::MAX_REGIONS),
-        );
+        if ($startKey === $endKey) {
+            // An empty page: the unbounded loop can land exactly on the lower
+            // bound after a full page, and there is nothing left to resolve.
+            return [];
+        }
 
         $results = [];
         $remaining = $limit;
-
         $clipper = new RegionRangeClipper();
-        foreach ($clipper->clipReverse($regions, $startKey, $endKey) as [, $scanStart, $scanEnd]) {
-            $regionResults = $this->executeScanForRegion(
-                $executor,
-                $scanStart,
-                $scanEnd,
-                $remaining,
-                $keyOnly,
-                true,
-                $columnFamily,
-            );
-            foreach ($regionResults as $row) {
+
+        foreach ($this->reverseRegionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
+            /** @var list<array{RegionInfo, string, string}> $segments */
+            $segments = iterator_to_array($clipper->clipReverse($batch, $startKey, $endKey), false);
+            if ($segments === []) {
+                continue;
+            }
+
+            $batchResults = $parallel && count($segments) > 1
+                ? $this->scanSegmentsInParallel(
+                    $executor,
+                    $segments,
+                    $endKey,
+                    $remaining,
+                    $keyOnly,
+                    $columnFamily,
+                    true,
+                )
+                : $this->scanSegmentsSequentially(
+                    $executor,
+                    $segments,
+                    $remaining,
+                    $keyOnly,
+                    $columnFamily,
+                    true,
+                );
+
+            foreach ($batchResults as $row) {
                 $results[] = $row;
             }
 
-            $remaining -= count($regionResults);
+            $remaining -= count($batchResults);
             if ($remaining <= 0) {
                 break;
             }
@@ -480,8 +547,62 @@ final readonly class RawKvScanner
     }
 
     /**
+     * Enumerate the regions covering the reverse range [endKey, startKey) in
+     * bounded batches, from the upper bound downwards (issue #198).
+     *
+     * A reverse scan consumes a range from its upper bound, so the regions
+     * are resolved from the top: the cache answers the common case and a miss
+     * asks PD for the region containing the cursor, or — when the cursor sits
+     * on a region boundary — for the adjacent region below through
+     * `GetPrevRegion`. A batch is fetched only when the previous one did not
+     * spend the row budget, so a scan that fits in the first batch never
+     * enumerates the rest of the range.
+     *
+     * @param string $startKey exclusive upper bound
+     * @param string $endKey lower bound ('' = the start of the keyspace)
+     * @param int $batchSize maximum number of regions per batch
+     * @return \Generator<int, list<RegionInfo>>
+     */
+    private function reverseRegionBatches(string $startKey, string $endKey, int $batchSize): \Generator
+    {
+        $cursor = $startKey;
+        $batch = [];
+
+        while ($cursor !== '') {
+            $region = $this->regionResolver->getRegionBelow($cursor);
+            if (!$region instanceof RegionInfo) {
+                break;
+            }
+
+            // A merge after the previous batch can produce a region that
+            // extends above the cursor already read; clamp it to the cursor.
+            $batch[] = RegionScanBatch::trimEndToCursor($region, $cursor);
+
+            $nextCursor = $region->startKey;
+            $done = $nextCursor === ''
+                || !KeyOrder::lt($nextCursor, $cursor)
+                || ($endKey !== '' && KeyOrder::lte($nextCursor, $endKey));
+
+            if (count($batch) >= $batchSize || $done) {
+                yield $batch;
+                $batch = [];
+            }
+
+            if ($done) {
+                return;
+            }
+
+            $cursor = $nextCursor;
+        }
+
+        if ($batch !== []) {
+            yield $batch;
+        }
+    }
+
+    /**
      * Fail closed after a fetched page pushes the accumulated row count past
-     * the configured {@see self::$maxScanRows} maximum (issue #191). Because
+     * the configured {@see RawKvScanner::$maxScanRows} maximum (issue #191). Because
      * a page is fetched (and may be fanned out across regions) before this
      * runs, the observed `$rows` can exceed `maxScanRows` by up to one page.
      *
@@ -499,10 +620,12 @@ final readonly class RawKvScanner
      *
      * A convenience wrapper around {@see self::scan()}, so it shares that
      * method's caps: `limit = 0` returns the whole prefix (paginated
-     * internally, guarded by {@see self::$maxScanRows}, which throws
+     * internally, guarded by {@see RawKvScanner::$maxScanRows}, which throws
      * {@see ScanLimitExceededException} instead of truncating), and a bounded
-     * scan returns at most `limit` rows (issue #440). The unbounded,
-     * constant-memory alternative is {@see self::scanPrefixIterator()}.
+     * scan returns at most `limit` rows (issue #440). A negative `limit` is
+     * rejected before any RPC (see {@see self::validateScanLimit()}). The
+     * unbounded, constant-memory alternative is
+     * {@see self::scanPrefixIterator()}.
      *
      * @return array<array{key: string, value: ?string}>
      */
@@ -520,8 +643,10 @@ final readonly class RawKvScanner
      * warm cache, or a gap — falls back to PD, and then only $batchSize
      * regions at a time (issue #282).
      *
-     * The list itself is complete: the reverse scan walks it from the top
-     * down and the concurrent batch scan dispatches one send per region.
+     * The list itself is complete: the concurrent batch scan dispatches one
+     * send per region. The reverse scan no longer uses this method — it walks
+     * the range from the top down through {@see self::reverseRegionBatches()}
+     * (issue #198).
      *
      * @param int $batchSize number of regions to request per PD call
      * @return list<RegionInfo>
@@ -542,8 +667,13 @@ final readonly class RawKvScanner
      * Scan the given clipped sub-ranges one after another, subtracting each
      * region's yield from the remaining limit.
      *
+     * This is the bounded forward and reverse path, and the fallback of the
+     * concurrent page fan-out when a region error, a transport error or a
+     * split after enumeration makes the dispatched sends untrustworthy.
+     *
      * @param list<array{RegionInfo, string, string}> $segments
      * @param int $limit positive row budget
+     * @param bool $reverse true scans each segment [start, end) descending
      * @return array<array{key: string, value: ?string}>
      */
     private function scanSegmentsSequentially(
@@ -552,6 +682,7 @@ final readonly class RawKvScanner
         int $limit,
         bool $keyOnly,
         string $columnFamily,
+        bool $reverse = false,
     ): array {
         assert($limit > 0, 'scanSegmentsSequentially() requires a positive row budget');
 
@@ -565,7 +696,7 @@ final readonly class RawKvScanner
                 $scanEnd,
                 $remaining,
                 $keyOnly,
-                false,
+                $reverse,
                 $columnFamily,
             );
             foreach ($regionResults as $row) {
@@ -583,14 +714,16 @@ final readonly class RawKvScanner
 
     /**
      * Scan the clipped regions of an unbounded page concurrently, in bounded
-     * windows of at most {@see self::$maxConcurrency} regions (issue #293).
+     * windows of at most {@see RawKvScanner::$maxConcurrency} regions (issues #293
+     * and #555).
      *
      * Within a window every region's RawScan send is issued before any
      * response is awaited, so the regions' server-side latencies overlap;
-     * the window's responses are concatenated in region order and charged
-     * against the page budget. A further window is never dispatched once the
-     * budget is spent (the loop is gated on the remaining budget) and every
-     * region is given the *remaining* budget, so the fan-out holds at most
+     * the window's responses are concatenated in region order (descending
+     * for a reverse scan) and charged against the page budget. A further
+     * window is never dispatched once the budget is spent (the loop is
+     * gated on the remaining budget) and every region is given the
+     * *remaining* budget, so the fan-out holds at most
      * `maxConcurrency x limit` rows. Dispatch is still windowed by
      * {@see BatchAsyncExecutor}, so the previous unbounded "every region
      * with the full limit" behaviour is gone. Region ranges are disjoint, so
@@ -600,36 +733,72 @@ final readonly class RawKvScanner
      * are awaited outside a per-region retry loop): the whole page falls back
      * to {@see self::scanSegmentsSequentially()} — which re-resolves and
      * retries properly — on any failure, on a response that is not a
-     * {@see RawScanResponse}, or on a non-final region that shrank after
-     * enumeration (which would leave a hole before the next segment). Reads
-     * are idempotent, so discarding a partial concurrent result is safe.
+     * {@see RawScanResponse}, or on a region that shrank after enumeration
+     * (which would leave a hole in the page). Reads are idempotent, so
+     * discarding a partial concurrent result is safe. A forward scan detects
+     * a shrink on every segment but the final one (the final one has a
+     * continuation below); a reverse scan detects it on every segment,
+     * because the missing part lies above the segment and only the
+     * sequential reverse path can splice it back in order.
+     *
+     * The batch deadline spans all windows. A {@see BatchDeadlineExceededException}
+     * is never a reason to fall back (the sequential path has no deadline): it
+     * is rethrown with the configured deadline.
      *
      * @param list<array{RegionInfo, string, string}> $segments
-     * @param string $scanEnd exclusive end of the range the segments cover
+     *        clipped sub-ranges in scan order (ascending for forward,
+     *        descending for reverse)
+     * @param string $rangeEnd exclusive end of the forward range the segments
+     *        cover; unused by a reverse scan, whose split continuation lives
+     *        in {@see self::executeReverseScanForSubRange()}
+     * @param bool $reverse true scans each segment [start, end) descending
      * @return array<array{key: string, value: ?string}>
      */
     private function scanSegmentsInParallel(
         RetryExecutor $executor,
         array $segments,
-        string $scanEnd,
+        string $rangeEnd,
         int $limit,
         bool $keyOnly,
         string $columnFamily,
+        bool $reverse = false,
     ): array {
         $results = [];
         $remaining = $limit;
         $segmentCount = count($segments);
         $lastIndex = -1;
         $lastFreshEnd = '';
+        $deadlineMs = $this->timeoutConfig->batchDeadlineMs;
+        $startTimeMs = (int) (microtime(true) * 1000);
 
         for ($offset = 0; $offset < $segmentCount && $remaining > 0; $offset += $this->maxConcurrency) {
+            // One batch deadline for ALL windows (issue #275): each window gets
+            // what is left of it, so N windows cannot take N times the deadline.
+            $windowDeadlineMs = $deadlineMs;
+            if ($deadlineMs > 0) {
+                $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
+                if ($elapsedMs >= $deadlineMs) {
+                    $dispatched = array_slice($segments, 0, $offset, true);
+                    $pending = array_slice($segments, $offset, null, true);
+                    throw new BatchDeadlineExceededException($deadlineMs, $elapsedMs, [
+                        'dispatchedRegions' => array_keys($dispatched),
+                        'pendingRegions' => array_keys($pending),
+                        'dispatchedRegionIds' => $this->segmentRegionIds($dispatched),
+                        'pendingRegionIds' => $this->segmentRegionIds($pending),
+                    ]);
+                }
+                $windowDeadlineMs = $deadlineMs - $elapsedMs;
+            }
+
             /** @var array<int, array{RegionInfo, string, string}> $window */
             $window = array_slice($segments, $offset, $this->maxConcurrency, true);
 
             /** @var array<int, string> $freshEnds */
             $freshEnds = [];
             $calls = [];
-            foreach ($window as $index => [, $scanStart, $scanEnd]) {
+            /** @var array<int, BatchCallId> $labels */
+            $labels = [];
+            foreach ($window as $index => [$region, $scanStart, $scanEnd]) {
                 $freshEnds[$index] = '';
                 $calls[$index] = function () use (
                     $executor,
@@ -638,6 +807,7 @@ final readonly class RawKvScanner
                     $remaining,
                     $keyOnly,
                     $columnFamily,
+                    $reverse,
                     &$freshEnds,
                     $index,
                 ): CheckedGrpcFuture {
@@ -648,44 +818,104 @@ final readonly class RawKvScanner
                         $remaining,
                         $keyOnly,
                         $columnFamily,
-                        false,
+                        $reverse,
                         $freshEnds[$index],
                     );
                 };
+                $labels[$index] = new BatchCallId($region->regionId);
             }
 
             try {
                 $responses = $this->createBatchExecutor()->executeParallelCapped(
                     $calls,
                     $this->maxConcurrency,
-                    $this->timeoutConfig->batchDeadlineMs,
+                    $windowDeadlineMs,
+                    $labels,
+                );
+            } catch (BatchDeadlineExceededException) {
+                // An exhausted deadline is not a reason to fall back: the
+                // sequential path has no deadline at all. Report the
+                // configured deadline and the segments without a result.
+                $dispatched = array_slice($segments, 0, $offset + count($window), true);
+                $pending = array_slice($segments, $offset, null, true);
+                throw new BatchDeadlineExceededException(
+                    $deadlineMs,
+                    (int) (microtime(true) * 1000) - $startTimeMs,
+                    [
+                        'dispatchedRegions' => array_keys($dispatched),
+                        'pendingRegions' => array_keys($pending),
+                        'dispatchedRegionIds' => $this->segmentRegionIds($dispatched),
+                        'pendingRegionIds' => $this->segmentRegionIds($pending),
+                    ],
                 );
             } catch (TiKvException) {
-                return $this->scanSegmentsSequentially($executor, $segments, $limit, $keyOnly, $columnFamily);
+                return $this->scanSegmentsSequentially(
+                    $executor,
+                    $segments,
+                    $limit,
+                    $keyOnly,
+                    $columnFamily,
+                    $reverse,
+                );
             }
 
             ksort($responses);
 
             foreach ($responses as $index => $response) {
                 if (!$response instanceof RawScanResponse || $response->getRegionError() !== null) {
-                    return $this->scanSegmentsSequentially($executor, $segments, $limit, $keyOnly, $columnFamily);
+                    return $this->scanSegmentsSequentially(
+                        $executor,
+                        $segments,
+                        $limit,
+                        $keyOnly,
+                        $columnFamily,
+                        $reverse,
+                    );
                 }
 
                 $freshEnd = $freshEnds[$index] ?? '';
-                $segmentEnd = $segments[$index][2];
+                $currentSegmentEnd = $segments[$index][2];
 
-                // A non-final region that shrank after enumeration (split)
-                // leaves a hole [freshEnd, segmentEnd): the next dispatched
-                // segment starts at segmentEnd, not at the fresh end key.
-                // Fall back to the sequential path, which re-resolves the
-                // region and continues past the split. The final segment is
-                // handled by the continuation below.
-                if (
+                if ($reverse) {
+                    // A reverse segment shrank when the fresh region's end
+                    // key dropped below the segment's upper bound: the send
+                    // was clipped to [scanEnd, freshEnd), so the part above
+                    // it would be dropped. Only the sequential reverse path
+                    // can splice the missing part back in descending order
+                    // (executeReverseScanForSubRange() continues past the
+                    // split), so re-run the whole page through it.
+                    if (
+                        $freshEnd !== ''
+                        && KeyOrder::lt($freshEnd, $segments[$index][1])
+                    ) {
+                        return $this->scanSegmentsSequentially(
+                            $executor,
+                            $segments,
+                            $limit,
+                            $keyOnly,
+                            $columnFamily,
+                            true,
+                        );
+                    }
+                } elseif (
                     $index !== $segmentCount - 1
                     && $freshEnd !== ''
-                    && KeyOrder::lt($freshEnd, $segmentEnd)
+                    && KeyOrder::lt($freshEnd, $currentSegmentEnd)
                 ) {
-                    return $this->scanSegmentsSequentially($executor, $segments, $limit, $keyOnly, $columnFamily);
+                    // A non-final forward region that shrank after enumeration
+                    // (split) leaves a hole [freshEnd, segmentEnd): the next
+                    // dispatched segment starts at segmentEnd, not at the
+                    // fresh end key. Fall back to the sequential path, which
+                    // re-resolves the region and continues past the split.
+                    // The final segment is handled by the continuation below.
+                    return $this->scanSegmentsSequentially(
+                        $executor,
+                        $segments,
+                        $limit,
+                        $keyOnly,
+                        $columnFamily,
+                        false,
+                    );
                 }
 
                 $batch = $this->parseScanPairs($response, $keyOnly);
@@ -702,23 +932,26 @@ final readonly class RawKvScanner
             }
         }
 
-        // Rare split-after-enumeration of the final region: it shrank, so
-        // continue from its fresh end key instead of dropping the remainder.
-        // Only when the final segment was actually consumed and the budget is
-        // not spent; passing the real remaining budget (never 0, which the
+        // Rare split-after-enumeration of the final forward region: it shrank,
+        // so continue from its fresh end key instead of dropping the
+        // remainder. A reverse shrink is handled by the fallback above (its
+        // missing part is above the segment, not below the range). Only when
+        // the final segment was actually consumed and the budget is not
+        // spent; passing the real remaining budget (never 0, which the
         // downstream executeScanForRegion() would read as "unbounded") bounds
         // the continuation wire read.
         if (
-            $lastIndex === $segmentCount - 1
+            !$reverse
+            && $lastIndex === $segmentCount - 1
             && $remaining > 0
             && $lastFreshEnd !== ''
             && KeyOrder::gt($lastFreshEnd, $segments[$lastIndex][1])
-            && ($scanEnd === '' || KeyOrder::lt($lastFreshEnd, $scanEnd))
+            && ($rangeEnd === '' || KeyOrder::lt($lastFreshEnd, $rangeEnd))
         ) {
             $rest = $this->executeScanForRegion(
                 $executor,
                 $lastFreshEnd,
-                $scanEnd,
+                $rangeEnd,
                 $remaining,
                 $keyOnly,
                 false,
@@ -737,23 +970,91 @@ final readonly class RawKvScanner
     }
 
     /**
-     * Scan multiple ranges concurrently.
+     * Real TiKV region IDs covered by the given segment list, unique and
+     * ascending (issue #285, GRPC-26). Segments are one per region, so the
+     * IDs name the parts of the scan that were or were not dispatched.
      *
-     * Each range's first RawScan send is issued at the wire layer before any
-     * wait begins, so the ranges' server-side latencies overlap instead of
-     * accumulating serially (issue #295). Ranges whose region enumeration
-     * yields more than one sub-range fan out all of those sends too; after
-     * the waits, a sub-range whose region returned a region error or shrank
-     * after enumeration is re-run through the sequential retrying path, and
-     * a split of the final sub-range continues from its fresh end key, so no
-     * part of the range is dropped (issue #267 semantics).
+     * @param array<int, array{RegionInfo, string, string}> $segments
+     * @return list<int>
+     */
+    private function segmentRegionIds(array $segments): array
+    {
+        $regionIds = [];
+        foreach ($segments as [$region]) {
+            $regionIds[$region->regionId] = true;
+        }
+
+        $regionIds = array_keys($regionIds);
+        sort($regionIds);
+
+        return $regionIds;
+    }
+
+    /**
+     * Scan multiple non-contiguous ranges with one `RawBatchScan` request per
+     * region (issue #433, GAP-19).
      *
-     * At most {@see self::$maxConcurrency} requests are in flight at any
-     * moment, and the returned outer array preserves input range order.
+     * The client groups the requested ranges by the regions that own them,
+     * clips every range to each region's bounds, and sends one
+     * `RawBatchScan` per region with all of that region's clipped ranges.
+     * Requests to distinct regions are dispatched concurrently, bounded by
+     * {@see RawKvScanner::$maxConcurrency} (issue #295), and share one batch deadline
+     * ({@see TimeoutConfig::$batchDeadlineMs}). For a range list that spans
+     * N regions the call therefore costs N store round trips instead of one
+     * `RawScan` per range per region, which is the point of the RPC.
+     *
+     * `RawBatchScan` carries one `context` (one region), so a range that
+     * spans several regions is split across those regions' requests. The
+     * response is a flat `kvs` list without per-range boundaries; the client
+     * restores the per-range grouping from the clipped bounds. That is only
+     * unambiguous when the requested ranges are pairwise disjoint, so a call
+     * with overlapping ranges keeps the per-range `RawScan` path
+     * ({@see self::batchScanPerRange()}). The same fallback runs when a
+     * region error, a transport failure or a missing store makes the
+     * un-retried region fan-out untrustworthy: reads are idempotent, so the
+     * whole call is re-run through the per-range path, which re-resolves and
+     * retries each range with a fresh retry budget (issue #267 semantics).
+     * This is a deliberate deviation from a strict regroup-and-retry: the
+     * successful region responses are discarded and re-read.
+     *
+     * The batch deadline ({@see TimeoutConfig::$batchDeadlineMs}) covers
+     * region enumeration as well as the store fan-out. The fallback shares
+     * the remaining budget rather than starting a second full one, and an
+     * exhausted budget is rethrown as
+     * {@see BatchDeadlineExceededException}. A PD failure during region
+     * enumeration is wrapped in
+     * {@see \CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException},
+     * matching the pre-#433 surface.
+     *
+     * `eachLimit` is required and must be in `1..MAX_SCAN_LIMIT`. Unlike
+     * {@see self::scan()}, `0` is rejected instead of meaning "the whole
+     * range", so one `batchScan()` call cannot omit the per-range cap or
+     * request an unbounded result set. Empty bounds are still allowed:
+     * `batchScan([['', '']], eachLimit: 100)` scans the whole keyspace and
+     * returns at most 100 rows. Each range returns at most `eachLimit` rows;
+     * a returned count equal to the limit may mean the range holds more rows
+     * (issue #440). TiKV applies `each_limit` per region and per range, so a
+     * range that spans several regions is trimmed to `eachLimit` after the
+     * per-region responses are merged.
+     *
+     * Every range is validated before the first send: a reversed range
+     * rejects the whole call with {@see InvalidArgumentException}.
+     *
+     * The result is one entry per range, in input order for a list; with
+     * non-sequential input keys the outer array is re-indexed in ascending
+     * key order. The shape is
+     * `[[['key' => ..., 'value' => ...], ...], ...]`. Each inner list holds
+     * at most `eachLimit` rows in ascending key order, and `value` is `null`
+     * when `$keyOnly` is true. An empty `$ranges` list returns `[]`; a range
+     * that matches no rows contributes an empty inner list.
      *
      * @param array<array{0: string, 1: string}> $ranges
      * @return array<array<array{key: string, value: ?string}>>
+     * @throws InvalidArgumentException When `eachLimit` is invalid, or a range
+     *         is malformed or reversed
      * @throws \CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException When any range fails
+     * @throws BatchDeadlineExceededException When the fan-out exceeds
+     *         `options['timeout']['batchDeadlineMs']`
      */
     public function batchScan(array $ranges, int $eachLimit, bool $keyOnly, string $columnFamily = ''): array
     {
@@ -773,12 +1074,470 @@ final readonly class RawKvScanner
             ));
         }
 
-        $executor = $this->createRetryExecutor();
+        // Validate every range before the first RPC and keep the caller's
+        // index => [startKey, endKey] mapping for the result shape.
+        /** @var array<array-key, array{0: string, 1: string}> $normalized */
+        $normalized = [];
+        foreach ($ranges as $index => $range) {
+            [$startKey, $endKey] = $this->assertBatchRange($range, $index);
+            RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'batchScan');
+            $normalized[$index] = [$startKey, $endKey];
+        }
+
+        // The batch deadline is one wall-clock budget for the whole call: it
+        // covers region enumeration as well as the store fan-out, and the
+        // fallback only gets what is left (issue #433 review).
+        $batchDeadlineMs = $this->timeoutConfig->batchDeadlineMs;
+        $startedAtMs = $batchDeadlineMs > 0 ? (int) (microtime(true) * 1000) : 0;
+
+        // A flat RawBatchScan response carries no per-range boundaries, so
+        // the grouping can only be restored when the ranges are disjoint.
+        if (!$this->rangesAreDisjoint($normalized)) {
+            return $this->batchScanPerRange(
+                $normalized,
+                $eachLimit,
+                $keyOnly,
+                $columnFamily,
+                $this->remainingBatchDeadlineMs($startedAtMs, $batchDeadlineMs),
+            );
+        }
+
+        try {
+            $groups = $this->groupBatchScanRangesByRegion($normalized, $startedAtMs, $batchDeadlineMs);
+        } catch (BatchDeadlineExceededException $e) {
+            throw $e;
+        } catch (TiKvException $e) {
+            // Region enumeration used to run inside the per-range callables,
+            // where BatchAsyncExecutor wrapped a PD failure in
+            // BatchPartialFailureException. Keep that documented surface
+            // instead of leaking the base exception (issue #433 review).
+            throw new BatchPartialFailureException([0 => $e], count($normalized));
+        }
+
+        if ($groups === []) {
+            return $this->emptyBatchScanResult($normalized);
+        }
+
+        try {
+            return $this->batchScanByRegion(
+                $groups,
+                $normalized,
+                $eachLimit,
+                $keyOnly,
+                $columnFamily,
+                $this->remainingBatchDeadlineMs($startedAtMs, $batchDeadlineMs),
+            );
+        } catch (BatchPartialFailureException) {
+            // BatchDeadlineExceededException is deliberately not caught here:
+            // the remaining budget is exhausted, so a fallback would throw
+            // immediately; it propagates instead of starting a second budget.
+            //
+            // Deliberate deviation from a strict regroup-and-retry: instead
+            // of regrouping only the failed regions and re-dispatching
+            // RawBatchScan, re-run the whole call through the per-range
+            // path. It re-resolves and retries every range with a fresh
+            // retry budget and the remaining batch deadline. Reads are
+            // idempotent, so discarding the successful region responses is
+            // safe.
+            return $this->batchScanPerRange(
+                $normalized,
+                $eachLimit,
+                $keyOnly,
+                $columnFamily,
+                $this->remainingBatchDeadlineMs($startedAtMs, $batchDeadlineMs),
+            );
+        }
+    }
+
+    /**
+     * Whether every non-empty range is pairwise disjoint.
+     *
+     * The `RawBatchScan` response is a flat `kvs` list, so a key that belongs
+     * to two overlapping ranges cannot be attributed to one of them. Empty
+     * ranges (`startKey === endKey` with a non-empty end) match no key and
+     * are ignored.
+     *
+     * @param array<array-key, array{0: string, 1: string}> $ranges
+     */
+    private function rangesAreDisjoint(array $ranges): bool
+    {
+        /** @var list<array{0: string, 1: string}> $intervals */
+        $intervals = [];
+        foreach ($ranges as [$startKey, $endKey]) {
+            if ($endKey !== '' && KeyOrder::eq($startKey, $endKey)) {
+                continue;
+            }
+            $intervals[] = [$startKey, $endKey];
+        }
+
+        $count = count($intervals);
+        if ($count < 2) {
+            return true;
+        }
+
+        usort(
+            $intervals,
+            static fn(array $a, array $b): int => KeyOrder::cmp($a[0], $b[0]),
+        );
+
+        $maxEnd = $intervals[0][1];
+        for ($i = 1; $i < $count; ++$i) {
+            [$startKey, $endKey] = $intervals[$i];
+            if ($maxEnd === '' || KeyOrder::gt($maxEnd, $startKey)) {
+                return false;
+            }
+            if ($endKey === '' || KeyOrder::gt($endKey, $maxEnd)) {
+                $maxEnd = $endKey;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Group every range's clipped sub-ranges by the region that owns them.
+     *
+     * Within a region the entries are sorted by start key. That keeps each
+     * range's keys contiguous in the flat response and, crucially, puts a
+     * clipped range with an empty end key (+infinity) last: TiKV reads an
+     * empty end key on a non-final range as "up to the next range's start".
+     *
+     * The batch deadline is checked before every range's region enumeration,
+     * so a cold cache cannot spend an unbounded number of PD round trips
+     * before the store fan-out starts.
+     *
+     * @param array<array-key, array{0: string, 1: string}> $ranges
+     * @return array<int, array{
+     *     region: RegionInfo,
+     *     ranges: list<array{index: int|string, start: string, end: string}>
+     * }>
+     */
+    private function groupBatchScanRangesByRegion(array $ranges, int $startedAtMs, int $batchDeadlineMs): array
+    {
+        $clipper = new RegionRangeClipper();
+        /** @var array<int, array{
+         *     region: RegionInfo,
+         *     ranges: list<array{index: int|string, start: string, end: string}>
+         * }> $groups
+         */
+        $groups = [];
+
+        foreach ($ranges as $index => [$startKey, $endKey]) {
+            $this->assertBatchDeadlineNotExceeded($startedAtMs, $batchDeadlineMs);
+            $regions = $this->resolveScanRegions($startKey, $endKey, RegionScanBatch::MAX_REGIONS);
+            foreach ($clipper->clipForward($regions, $startKey, $endKey) as [$region, $scanStart, $scanEnd]) {
+                $regionId = $region->regionId;
+                $groups[$regionId] ??= ['region' => $region, 'ranges' => []];
+                $groups[$regionId]['ranges'][] = [
+                    'index' => $index,
+                    'start' => $scanStart,
+                    'end' => $scanEnd,
+                ];
+            }
+        }
+
+        foreach ($groups as $regionId => $group) {
+            usort(
+                $group['ranges'],
+                static fn(array $a, array $b): int => KeyOrder::cmp($a['start'], $b['start']),
+            );
+            $groups[$regionId]['ranges'] = $group['ranges'];
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Dispatch one `RawBatchScan` per region and merge the flat responses
+     * back into the caller's per-range result shape.
+     *
+     * Regions are dispatched in ascending start-key order, so merging their
+     * responses in slot order yields ascending rows per range without a
+     * sort. A range that spans several regions can return up to
+     * `eachLimit` rows from each region (TiKV applies `each_limit` per
+     * region), so each range is trimmed to `eachLimit` after the merge.
+     *
+     * @param array<int, array{
+     *     region: RegionInfo,
+     *     ranges: list<array{index: int|string, start: string, end: string}>
+     * }> $groups
+     * @param array<array-key, array{0: string, 1: string}> $ranges
+     * @return array<array<array{key: string, value: ?string}>>
+     *
+     * @throws BatchPartialFailureException When a region send fails
+     * @throws BatchDeadlineExceededException When the batch deadline expires
+     */
+    private function batchScanByRegion(
+        array $groups,
+        array $ranges,
+        int $eachLimit,
+        bool $keyOnly,
+        string $columnFamily,
+        int $batchDeadlineMs,
+    ): array {
+        $regionIds = array_keys($groups);
+        usort(
+            $regionIds,
+            fn(int $a, int $b): int => KeyOrder::cmp(
+                $groups[$a]['region']->startKey,
+                $groups[$b]['region']->startKey,
+            ),
+        );
+
+        $calls = [];
+        /** @var array<int, BatchCallId> $labels */
+        $labels = [];
+        /** @var array<int, int> $slotToRegionId */
+        $slotToRegionId = [];
+        foreach ($regionIds as $regionId) {
+            $slot = count($calls);
+            $group = $groups[$regionId];
+            $calls[$slot] = fn(): CheckedGrpcFuture => $this->sendBatchScanAsync(
+                $group['region'],
+                $group['ranges'],
+                $eachLimit,
+                $keyOnly,
+                $columnFamily,
+            );
+            $labels[$slot] = new BatchCallId($regionId);
+            $slotToRegionId[$slot] = $regionId;
+        }
+
+        $responses = $this->createBatchExecutor()->executeParallelCapped(
+            $calls,
+            $this->maxConcurrency,
+            $batchDeadlineMs,
+            $labels,
+        );
+
+        /** @var array<array-key, list<array{key: string, value: ?string}>> $results */
+        $results = [];
+        foreach ($ranges as $index => $_) {
+            $results[$index] = [];
+        }
+
+        foreach ($responses as $slot => $response) {
+            if (!$response instanceof RawBatchScanResponse) {
+                throw new TiKvException('RawBatchScan returned an unexpected response type');
+            }
+            $this->collectBatchScanRows(
+                $response,
+                $groups[$slotToRegionId[$slot]]['ranges'],
+                $eachLimit,
+                $keyOnly,
+                $results,
+            );
+        }
+
+        // TiKV's each_limit is per region and per range; the documented
+        // contract is a per-range cap, so trim the ascending merge.
+        foreach ($results as $index => $rows) {
+            if (count($rows) > $eachLimit) {
+                $results[$index] = array_slice($rows, 0, $eachLimit);
+            }
+        }
+
+        ksort($results);
+
+        return array_values($results);
+    }
+
+    /**
+     * Issue one `RawBatchScan` for a region's clipped ranges.
+     *
+     * @param list<array{index: int|string, start: string, end: string}> $groupRanges
+     */
+    private function sendBatchScanAsync(
+        RegionInfo $region,
+        array $groupRanges,
+        int $eachLimit,
+        bool $keyOnly,
+        string $columnFamily,
+    ): CheckedGrpcFuture {
+        $target = RegionContextFactory::resolveTarget(
+            $region,
+            $this->replicaReadPolicy,
+            $this->regionResolver->getStore(...),
+            requestContext: $this->requestContext,
+            resourceControl: $this->resourceControl,
+            storeAvailable: $this->regionResolver->isStoreAvailable(...),
+        );
+        $address = $this->regionResolver->resolveStoreAddress($target->storeId);
+
+        $request = new RawBatchScanRequest();
+        $request->setContext($target->context);
+
+        $protoRanges = [];
+        foreach ($groupRanges as $entry) {
+            $keyRange = new KeyRange();
+            $keyRange->setStartKey($entry['start']);
+            if ($entry['end'] !== '') {
+                $keyRange->setEndKey($entry['end']);
+            }
+            $protoRanges[] = $keyRange;
+        }
+        $request->setRanges($protoRanges);
+        $request->setEachLimit($eachLimit);
+        $request->setKeyOnly($keyOnly);
+        if ($columnFamily !== '') {
+            $request->setCf($columnFamily);
+        }
+
+        $future = $this->grpc->callAsync(
+            $address,
+            'tikvpb.Tikv',
+            'RawBatchScan',
+            $request,
+            RawBatchScanResponse::class,
+            $this->timeoutConfig->scanTimeoutMs,
+        );
+
+        $regionId = $region->regionId;
+        $firstKey = $groupRanges[0]['start'];
+
+        return CheckedGrpcFuture::fromCallable(
+            fn(): Message => $this->measure(
+                SlowLogOperation::Scan,
+                $firstKey,
+                function () use ($future, $regionId): Message {
+                    $response = $future->wait();
+                    // No RetryExecutor owns this send, so NotLeader must
+                    // invalidate the cached entry itself; the fallback path
+                    // then re-resolves from PD.
+                    RegionErrorHandler::check(
+                        $response,
+                        $this->regionCache,
+                        $regionId,
+                        notLeaderOwnedByRetryExecutor: false,
+                    );
+
+                    return $response;
+                },
+            ),
+            $future,
+        );
+    }
+
+    /**
+     * Split one region's flat `RawBatchScan` response back into the caller's
+     * per-range lists.
+     *
+     * The response concatenates the requested ranges' results in request
+     * order, and the group entries are sorted by start key, so a simple
+     * membership walk restores the grouping. A range yields at most
+     * `$eachLimit` rows from this region (TiKV's per-region cap); the
+     * caller trims the cross-region merge afterwards.
+     *
+     * @param list<array{index: int|string, start: string, end: string}> $groupRanges
+     * @param array<array-key, list<array{key: string, value: ?string}>> $results
+     */
+    private function collectBatchScanRows(
+        RawBatchScanResponse $response,
+        array $groupRanges,
+        int $eachLimit,
+        bool $keyOnly,
+        array &$results,
+    ): void {
+        $kvs = $response->getKvs();
+        $count = count($kvs);
+        $position = 0;
+
+        foreach ($groupRanges as $entry) {
+            $consumed = 0;
+            while ($position < $count && $consumed < $eachLimit) {
+                $pair = $kvs[$position];
+                $key = $pair->getKey();
+                if (!KeyOrder::inRange($key, $entry['start'], $entry['end'])) {
+                    break;
+                }
+
+                $results[$entry['index']][] = [
+                    'key' => $key,
+                    'value' => $keyOnly ? null : $pair->getValue(),
+                ];
+                ++$position;
+                ++$consumed;
+            }
+        }
+    }
+
+    /**
+     * Milliseconds elapsed since a batch-deadline start stamp.
+     */
+    private function elapsedMs(int $startedAtMs): int
+    {
+        return (int) (microtime(true) * 1000) - $startedAtMs;
+    }
+
+    /**
+     * Throw when the batch deadline is enabled and already exhausted.
+     *
+     * @throws BatchDeadlineExceededException
+     */
+    private function assertBatchDeadlineNotExceeded(int $startedAtMs, int $batchDeadlineMs): void
+    {
+        if ($batchDeadlineMs <= 0) {
+            return;
+        }
+
+        $elapsedMs = $this->elapsedMs($startedAtMs);
+        if ($elapsedMs >= $batchDeadlineMs) {
+            throw new BatchDeadlineExceededException($batchDeadlineMs, $elapsedMs);
+        }
+    }
+
+    /**
+     * The part of the batch deadline still available to the next phase, or
+     * `0` when the deadline is disabled.
+     *
+     * @throws BatchDeadlineExceededException When the budget is exhausted
+     */
+    private function remainingBatchDeadlineMs(int $startedAtMs, int $batchDeadlineMs): int
+    {
+        if ($batchDeadlineMs <= 0) {
+            return 0;
+        }
+
+        $elapsedMs = $this->elapsedMs($startedAtMs);
+        $remainingMs = $batchDeadlineMs - $elapsedMs;
+        if ($remainingMs <= 0) {
+            throw new BatchDeadlineExceededException($batchDeadlineMs, $elapsedMs);
+        }
+
+        return $remainingMs;
+    }
+
+    /**
+     * The per-range `RawScan` path: one scan per range, fanned out
+     * concurrently (issue #295).
+     *
+     * Used for overlapping ranges, where a flat `RawBatchScan` response
+     * cannot be split unambiguously, and as the recovery path when the
+     * region-grouped fan-out fails. Every range independently resolves and
+     * retries its own regions (issue #267).
+     *
+     * The retry budget starts here, not before the region-grouped path, so
+     * a slow `RawBatchScan` fan-out cannot leave the fallback with an
+     * already-exhausted budget (issue #433 review). The caller passes the
+     * batch deadline that is still available to this path.
+     *
+     * @param array<array-key, array{0: string, 1: string}> $ranges
+     * @return array<array<array{key: string, value: ?string}>>
+     */
+    private function batchScanPerRange(
+        array $ranges,
+        int $eachLimit,
+        bool $keyOnly,
+        string $columnFamily,
+        int $batchDeadlineMs,
+    ): array {
+        // One per-range fallback is one logical operation: all ranges share
+        // one retry budget (issue #223).
+        $executor = $this->createRetryExecutor()->beginOperation();
         $clipper = new RegionRangeClipper();
 
         $calls = [];
-        foreach ($ranges as $index => $range) {
-            [$startKey, $endKey] = $range;
+        foreach ($ranges as $index => [$startKey, $endKey]) {
             $calls[$index] = fn(): CheckedGrpcFuture => $this->scanRangeAsync(
                 $executor,
                 $clipper,
@@ -793,7 +1552,7 @@ final readonly class RawKvScanner
         $executed = $this->createBatchExecutor()->executeParallelCapped(
             $calls,
             $this->maxConcurrency,
-            $this->timeoutConfig->batchDeadlineMs,
+            $batchDeadlineMs,
         );
 
         ksort($executed);
@@ -808,13 +1567,70 @@ final readonly class RawKvScanner
         return $results;
     }
 
+    /**
+     * One empty list per requested range, preserving the historical result
+     * order (input order for a list, ascending key order for associative
+     * input).
+     *
+     * @param array<array-key, array{0: string, 1: string}> $ranges
+     * @return array<array<array{key: string, value: ?string}>>
+     */
+    private function emptyBatchScanResult(array $ranges): array
+    {
+        $results = [];
+        foreach ($ranges as $index => $_) {
+            $results[$index] = [];
+        }
+
+        ksort($results);
+
+        return array_values($results);
+    }
+
+    /**
+     * Validate one `[startKey, endKey]` pair of a batchScan() call before it
+     * is destructured. Destructuring a malformed range would raise an
+     * "Undefined array key 1" warning and then a TypeError; rejecting it
+     * here gives the caller a descriptive exception instead (issue #516).
+     *
+     * @return array{0: string, 1: string}
+     *
+     * @throws InvalidArgumentException When the range is not a two-element
+     *         array of strings
+     */
+    private function assertBatchRange(mixed $range, int|string $index): array
+    {
+        if (
+            !is_array($range)
+            || count($range) !== 2
+            || !array_key_exists(0, $range)
+            || !array_key_exists(1, $range)
+            || !is_string($range[0])
+            || !is_string($range[1])
+        ) {
+            throw new InvalidArgumentException(sprintf(
+                'Invalid range in batchScan at index %s: expected a [startKey, endKey] pair of strings',
+                (string) $index,
+            ));
+        }
+
+        return [$range[0], $range[1]];
+    }
+
+    /**
+     * @param (callable(): void)|null $guard Invoked before every page fetch
+     *        (see {@see ScanIterator::__construct()})
+     */
     public function scanIterator(
         string $startKey,
         string $endKey,
         int $batchSize,
         bool $keyOnly,
         string $columnFamily = '',
+        ?callable $guard = null,
     ): ScanIterator {
+        RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'scanIterator');
+
         return new ScanIterator(
             $this->scan(...),
             $startKey,
@@ -822,14 +1638,20 @@ final readonly class RawKvScanner
             $batchSize,
             $keyOnly,
             $columnFamily,
+            $guard,
         );
     }
 
+    /**
+     * @param (callable(): void)|null $guard Invoked before every page fetch
+     *        (see {@see ScanIterator::__construct()})
+     */
     public function scanPrefixIterator(
         string $prefix,
         int $batchSize,
         bool $keyOnly,
         string $columnFamily = '',
+        ?callable $guard = null,
     ): ScanIterator {
         return new ScanIterator(
             $this->scan(...),
@@ -838,6 +1660,7 @@ final readonly class RawKvScanner
             $batchSize,
             $keyOnly,
             $columnFamily,
+            $guard,
         );
     }
 
@@ -880,6 +1703,7 @@ final readonly class RawKvScanner
         while (true) {
             $freshEndKey = '';
             $excludedStore = null;
+            $targetStoreId = null;
             $batch = $executor->execute($cursorStart, function () use (
                 $cursorStart,
                 $endKey,
@@ -888,6 +1712,7 @@ final readonly class RawKvScanner
                 $columnFamily,
                 &$excludedStore,
                 &$freshEndKey,
+                &$targetStoreId,
             ): array {
                 // Resolve the region on every attempt: a stale captured
                 // region would otherwise reproduce the original error on
@@ -898,8 +1723,12 @@ final readonly class RawKvScanner
                     $this->replicaReadPolicy,
                     $this->regionResolver->getStore(...),
                     excludedStoreId: $excludedStore,
+                    requestContext: $this->requestContext,
+                    resourceControl: $this->resourceControl,
+                    storeAvailable: $this->regionResolver->isStoreAvailable(...),
                 );
                 $excludedStore = null;
+                $targetStoreId = $target->storeId;
                 $address = $this->regionResolver->resolveStoreAddress($target->storeId);
                 $freshEndKey = $fresh->endKey;
 
@@ -926,14 +1755,18 @@ final readonly class RawKvScanner
                 }
 
                 try {
-                    $response = $this->measure('scan', $cursorStart, fn(): RawScanResponse => $this->grpc->call(
-                        $address,
-                        'tikvpb.Tikv',
-                        'RawScan',
-                        $request,
-                        RawScanResponse::class,
-                        $this->timeoutConfig->scanTimeoutMs,
-                    ));
+                    $response = $this->measure(
+                        SlowLogOperation::Scan,
+                        $cursorStart,
+                        fn(): RawScanResponse => $this->grpc->call(
+                            $address,
+                            'tikvpb.Tikv',
+                            'RawScan',
+                            $request,
+                            RawScanResponse::class,
+                            $this->timeoutConfig->scanTimeoutMs,
+                        ),
+                    );
                     /** @var RawScanResponse $response */
                     RegionErrorHandler::check($response);
                 } catch (RegionException $e) {
@@ -955,6 +1788,8 @@ final readonly class RawKvScanner
                 }
 
                 return $subResults;
+            }, targetStoreId: static function () use (&$targetStoreId): ?int {
+                return $targetStoreId;
             });
 
             foreach ($batch as $row) {
@@ -1007,6 +1842,7 @@ final readonly class RawKvScanner
         $resolutionKey = $endKey;
         $freshEndKey = '';
         $excludedStore = null;
+        $targetStoreId = null;
         $batch = $executor->execute($resolutionKey, function () use (
             $startKey,
             $endKey,
@@ -1016,6 +1852,7 @@ final readonly class RawKvScanner
             $columnFamily,
             &$excludedStore,
             &$freshEndKey,
+            &$targetStoreId,
         ): array {
             // Resolve the region on every attempt: a stale captured region
             // would otherwise reproduce the original error on each retry.
@@ -1025,8 +1862,12 @@ final readonly class RawKvScanner
                 $this->replicaReadPolicy,
                 $this->regionResolver->getStore(...),
                 excludedStoreId: $excludedStore,
+                requestContext: $this->requestContext,
+                resourceControl: $this->resourceControl,
+                storeAvailable: $this->regionResolver->isStoreAvailable(...),
             );
             $excludedStore = null;
+            $targetStoreId = $target->storeId;
             $address = $this->regionResolver->resolveStoreAddress($target->storeId);
             $freshEndKey = $fresh->endKey;
 
@@ -1053,14 +1894,18 @@ final readonly class RawKvScanner
             }
 
             try {
-                $response = $this->measure('scan', $startKey, fn(): RawScanResponse => $this->grpc->call(
-                    $address,
-                    'tikvpb.Tikv',
-                    'RawScan',
-                    $request,
-                    RawScanResponse::class,
-                    $this->timeoutConfig->scanTimeoutMs,
-                ));
+                $response = $this->measure(
+                    SlowLogOperation::Scan,
+                    $startKey,
+                    fn(): RawScanResponse => $this->grpc->call(
+                        $address,
+                        'tikvpb.Tikv',
+                        'RawScan',
+                        $request,
+                        RawScanResponse::class,
+                        $this->timeoutConfig->scanTimeoutMs,
+                    ),
+                );
                 /** @var RawScanResponse $response */
                 RegionErrorHandler::check($response);
             } catch (RegionException $e) {
@@ -1079,6 +1924,8 @@ final readonly class RawKvScanner
             }
 
             return $subResults;
+        }, targetStoreId: static function () use (&$targetStoreId): ?int {
+            return $targetStoreId;
         });
 
         // If the fresh region covers only [endKey, freshEndKey), the higher
@@ -1165,7 +2012,7 @@ final readonly class RawKvScanner
                 $lastIndex = -1;
                 foreach ($segments as $index => $segment) {
                     $response = $this->measure(
-                        'scan',
+                        SlowLogOperation::Scan,
                         $segment['start'],
                         fn(): mixed => $segment['future']->waitForExecutor(),
                     );
@@ -1276,6 +2123,7 @@ final readonly class RawKvScanner
         ?string &$freshEndKey,
     ): CheckedGrpcFuture {
         $freshEndKey = '';
+        $targetStoreId = null;
         // The resolution key mirrors the sequential paths: forward scans
         // resolve on the sub-range start, reverse scans on its end (the
         // lower bound), see executeReverseScanForSubRange().
@@ -1291,6 +2139,7 @@ final readonly class RawKvScanner
             $reverse,
             $resolutionKey,
             &$freshEndKey,
+            &$targetStoreId,
         ): CheckedGrpcFuture {
             // Resolve the region on every attempt so retries pick up cache
             // invalidation and leader switching (issue #267).
@@ -1299,7 +2148,11 @@ final readonly class RawKvScanner
                 $fresh,
                 $this->replicaReadPolicy,
                 $this->regionResolver->getStore(...),
+                requestContext: $this->requestContext,
+                resourceControl: $this->resourceControl,
+                storeAvailable: $this->regionResolver->isStoreAvailable(...),
             );
+            $targetStoreId = $target->storeId;
             $address = $this->regionResolver->resolveStoreAddress($target->storeId);
             $freshEndKey = $fresh->endKey;
 
@@ -1352,11 +2205,13 @@ final readonly class RawKvScanner
 
             return CheckedGrpcFuture::fromCallable(
                 fn(): Message => $this->measure(
-                    'scan',
+                    SlowLogOperation::Scan,
                     $resolutionKey,
                     fn(): Message => $response->wait(),
                 ),
             );
+        }, targetStoreId: static function () use (&$targetStoreId): ?int {
+            return $targetStoreId;
         });
 
         return $future;
@@ -1397,6 +2252,11 @@ final readonly class RawKvScanner
      * internally — issue #191), while an explicit limit above the per-RPC
      * {@see self::MAX_SCAN_LIMIT} is rejected because one RawScan RPC cannot
      * exceed it.
+     *
+     * A negative limit is rejected before it can reach
+     * {@see RawScanRequest::setLimit()}, a `uint32` protobuf field where
+     * `-1` serialises to `4294967295` and turns the scan effectively
+     * unbounded (issue #332).
      */
     private function validateScanLimit(int $limit): int
     {
@@ -1426,6 +2286,7 @@ final readonly class RawKvScanner
             $this->logger,
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
+            classifier: $this->retryClassifier,
         );
     }
 
@@ -1437,30 +2298,8 @@ final readonly class RawKvScanner
      * @param callable(): T $fn
      * @return T
      */
-    private function measure(string $operation, string $key, callable $fn): mixed
+    private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $fn();
-        }
-
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
-            return $fn();
-        }
-
-        $start = hrtime(true);
-        try {
-            return $fn();
-        } finally {
-            $durationMs = (hrtime(true) - $start) / 1_000_000;
-            if ($durationMs > $threshold) {
-                $this->logger->warning('Slow TiKV operation', [
-                    'operation' => $operation,
-                    'key' => \CrazyGoat\TiKV\Client\Util\KeyRedactor::redact($key),
-                    'duration_ms' => round($durationMs, 2),
-                    'threshold_ms' => $threshold,
-                ]);
-            }
-        }
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
     }
 }

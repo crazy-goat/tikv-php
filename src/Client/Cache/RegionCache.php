@@ -38,14 +38,14 @@ class RegionCache implements RegionCacheInterface
      * Whether this cache emits its debug records at all.
      *
      * The debug lines of the lookup paths carry a redacted key, and
-     * building that redaction costs a `substr` + `bin2hex` + `sprintf` per
-     * lookup — work the cache used to do on every hit even when the logger
-     * discarded the record (issue #300). The decision is taken once, at
-     * construction: {@see DebugLogging} asks the logger whether it handles
-     * the debug level at all, so neither a `NullLogger` nor a
-     * level-filtered logger (a Monolog logger at `INFO`, the "production"
-     * recipe in `docs/configuration.md`) pays for a context that is
-     * discarded.
+     * building that redaction costs a `hash_hmac` + `substr` + `sprintf` per
+     * lookup (plus the lazy salt on first use) — work the cache used to do on
+     * every hit even when the logger discarded the record (issue #300). The
+     * decision is taken once, at construction: {@see DebugLogging} asks the
+     * logger whether it handles the debug level at all, so neither a
+     * `NullLogger` nor a level-filtered logger (a Monolog logger at `INFO`,
+     * the "production" recipe in `docs/configuration.md`) pays for a context
+     * that is discarded.
      *
      * The answer is frozen with the flag: the logger is `readonly`, so it
      * cannot be swapped, but its *level* can change at runtime and the
@@ -135,6 +135,68 @@ class RegionCache implements RegionCacheInterface
     }
 
     /**
+     * The cached region that holds the greatest key strictly less than
+     * $endKey (issue #198).
+     *
+     * The descending counterpart of {@see self::getByKey()}: the boundary
+     * index already finds the greatest start key below $endKey, which is the
+     * region a reverse scan must read next — the region containing $endKey
+     * when the key is interior, or the adjacent region below when $endKey is
+     * a region boundary. Empty ranges are skipped, an expired entry is
+     * dropped rather than reported, and a hit counts as a use for LRU, all
+     * exactly as in `getByKey()`.
+     *
+     * A region that ends below $endKey is a **gap**, not an answer: the keys
+     * immediately below the cursor belong to a region the cache does not
+     * hold, so the lookup misses and the caller resolves the gap through PD.
+     * This is the mirror of `getByKey()`'s `endKey >= key` guard; returning
+     * the region below the gap would make a reverse scan skip the uncached
+     * region silently.
+     */
+    public function getRegionBelow(string $endKey): ?RegionInfo
+    {
+        $node = $this->strictPredecessor($endKey);
+        while ($node instanceof RegionBoundaryNode) {
+            $entry = $this->entriesById[$node->regionId] ?? null;
+            if ($entry instanceof RegionEntry && !$this->isEmptyRange($entry->region)) {
+                break;
+            }
+            $node = $this->strictPredecessor($node->startKey);
+        }
+        if (!$node instanceof RegionBoundaryNode) {
+            $this->debugMiss($endKey);
+            return null;
+        }
+
+        $entry = $this->entriesById[$node->regionId] ?? null;
+        if (!$entry instanceof RegionEntry) {
+            $this->debugMiss($endKey);
+            return null;
+        }
+
+        if ($this->isExpired($entry)) {
+            $this->removeById($entry->region->regionId);
+            $this->debugMiss($endKey);
+            return null;
+        }
+
+        if ($entry->region->endKey !== '' && KeyOrder::lt($entry->region->endKey, $endKey)) {
+            $this->debugMiss($endKey);
+            return null;
+        }
+
+        $this->touch($entry->region->regionId);
+        if ($this->debugEnabled) {
+            $this->logger->debug('Region cache hit', [
+                'key' => KeyRedactor::redact($endKey),
+                'regionId' => $entry->region->regionId,
+            ]);
+        }
+
+        return $this->resolveRegionInfo($entry);
+    }
+
+    /**
      * The cached region with this ID, or null when the cache does not hold
      * it (issue #288).
      *
@@ -179,15 +241,32 @@ class RegionCache implements RegionCacheInterface
 
     public function getRegionsInRange(string $startKey, string $endKey): array
     {
+        $regions = $this->getCachedChain($startKey, $endKey);
+        $last = $regions === [] ? null : $regions[count($regions) - 1];
+        if (
+            $last instanceof RegionInfo
+            && ($last->endKey === '' || ($endKey !== '' && KeyOrder::gte($last->endKey, $endKey)))
+        ) {
+            return $regions;
+        }
+
+        // A partial chain is not a complete answer: the caller falls back to
+        // PD for the range (the gap-aware scanner uses getCachedChain()
+        // instead, so it scans only the uncovered window).
+        return [];
+    }
+
+    public function getCachedChain(string $startKey, string $endKey): array
+    {
         $regions = [];
         $cursor = $startKey;
 
         while (true) {
             $region = $this->getByKey($cursor);
             if (!$region instanceof RegionInfo) {
-                // A gap (or an expired/cold start region): let the caller
-                // fall back to a single PD scanRegions() call.
-                return [];
+                // A gap (or an expired/cold start region): the chain ends
+                // here and the consumer scans the remainder from PD.
+                return $regions;
             }
 
             $regions[] = $region;
@@ -202,13 +281,34 @@ class RegionCache implements RegionCacheInterface
             }
 
             // Require strictly forward progress: a non-advancing end key
-            // means the cached layout is inconsistent, so defer to PD.
+            // means the cached layout is inconsistent, so stop the chain and
+            // let PD answer for the remainder.
             if (KeyOrder::lte($region->endKey, $cursor)) {
-                return [];
+                return $regions;
             }
 
             $cursor = $region->endKey;
         }
+    }
+
+    /**
+     * Snapshot of every held entry, keyed by region ID (issue #425).
+     *
+     * Deliberately does not touch LRU recency or drop expired entries: the
+     * refresher is the component that decides whether an entry is still
+     * usable, and including an expired entry is what makes a tick able to
+     * revive a cache that sat idle past its TTL.
+     *
+     * @return array<int, RegionInfo>
+     */
+    public function getCachedRegions(): array
+    {
+        $regions = [];
+        foreach ($this->entriesById as $regionId => $entry) {
+            $regions[$regionId] = $this->resolveRegionInfo($entry);
+        }
+
+        return $regions;
     }
 
     /**
@@ -236,6 +336,25 @@ class RegionCache implements RegionCacheInterface
         }
 
         $existing = $this->entriesById[$region->regionId] ?? null;
+        if ($existing instanceof RegionEntry) {
+            // Never move backwards in time: a region whose epoch is strictly
+            // older than the cached one (same ID) is stale and must not
+            // overwrite the fresher entry (issue #249, REG-18).
+            $existingRegion = $existing->region;
+            if (
+                $region->epochVersion < $existingRegion->epochVersion
+                || ($region->epochVersion === $existingRegion->epochVersion
+                    && $region->epochConfVer < $existingRegion->epochConfVer)
+            ) {
+                if ($this->debugEnabled) {
+                    $this->logger->debug('Region cache ignored stale epoch', [
+                        'regionId' => $region->regionId,
+                    ]);
+                }
+                return;
+            }
+        }
+
         if (
             $existing instanceof RegionEntry
             && $existing->region->startKey === $region->startKey
@@ -406,6 +525,10 @@ class RegionCache implements RegionCacheInterface
 
     /**
      * Evict the least recently used entry from the cache.
+     *
+     * O(1): `touch()` keeps `$lruOrder` in recency order (it removes the key
+     * before appending it), so the first key is the least recently used one
+     * and eviction never scans the cache (issue #255, REG-24).
      */
     private function evictLru(): void
     {
@@ -539,6 +662,14 @@ class RegionCache implements RegionCacheInterface
         return $this->now() >= $entry->expiresAt;
     }
 
+    /**
+     * Mark a region as the most recently used one.
+     *
+     * The recency order is the insertion order of `$lruOrder`, so the key
+     * must be removed before it is appended; a plain assignment to an
+     * existing key would leave it at its old position and force
+     * {@see self::evictLru()} to scan for the smallest counter value.
+     */
     private function touch(int $regionId): void
     {
         unset($this->lruOrder[$regionId]);

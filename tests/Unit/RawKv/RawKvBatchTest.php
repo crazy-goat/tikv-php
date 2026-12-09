@@ -22,14 +22,17 @@ use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvBatch;
+use CrazyGoat\TiKV\Client\RawKv\RawKvSplitter;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use CrazyGoat\TiKV\Tests\Unit\Grpc\GrpcExtensionGate;
+use CrazyGoat\TiKV\Tests\Unit\Support\DeadEndpointGrpcFuture;
 use Google\Protobuf\Internal\Message;
 use Grpc\Call;
 use Monolog\Handler\TestHandler;
@@ -88,10 +91,53 @@ class RawKvBatchTest extends TestCase
     public function testBatchPutThrowsOnTtlCountMismatch(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('TTL array count (1) must match key-value pairs count (2)');
+        $this->expectExceptionMessage('TTL array count (1) must match pair count (2)');
 
         $retryExecutor = $this->createRetryExecutor();
         $this->batch->batchPut(['k1' => 'v1', 'k2' => 'v2'], [60], $retryExecutor);
+    }
+
+    public function testBatchPutAndSplitterShareTheTtlCountMismatchMessage(): void
+    {
+        // Issue #683: batchPut() validates the count before the splitter sees
+        // the batch, so the same invariant can be reported from two places.
+        // Pin one wording instead of letting the two paths drift apart.
+        $batchMessage = $this->exceptionMessage(fn() => $this->batch->batchPut(
+            ['k1' => 'v1', 'k2' => 'v2'],
+            [60],
+            $this->createRetryExecutor(),
+        ));
+
+        $splitterMessage = $this->exceptionMessage(fn(): array => RawKvSplitter::splitPairsIntoBatches(
+            [$this->kvPair('k1', 'v1'), $this->kvPair('k2', 'v2')],
+            10,
+            100,
+            [60],
+        ));
+
+        $this->assertSame('TTL array count (1) must match pair count (2)', $batchMessage);
+        $this->assertSame($splitterMessage, $batchMessage);
+    }
+
+    public function testBatchPutThrowsWhenAssociativeTtlKeysDoNotMatchPairs(): void
+    {
+        // Issue #200: a same-sized TTL map with different keys must fail before
+        // any region lookup or RPC instead of warning and sending a null TTL.
+        $this->grpc->expects($this->never())->method('callAsync');
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->regionCache->expects($this->never())->method('getByKey');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(sprintf(
+            'TTL array is missing entries for 1 key(s), first: %s',
+            KeyRedactor::redact('b'),
+        ));
+
+        $this->batch->batchPut(
+            ['a' => '1', 'b' => '2'],
+            ['a' => 60, 'c' => 120],
+            $this->createRetryExecutor(),
+        );
     }
 
     public function testBatchGetEmptyReturnsEmpty(): void
@@ -103,15 +149,42 @@ class RawKvBatchTest extends TestCase
     public function testBatchPutEmptyReturnsEarly(): void
     {
         $retryExecutor = $this->createRetryExecutor();
-        $this->grpc->expects($this->never())->method('getChannel');
+        $this->grpc->expects($this->never())->method('callAsync');
         $this->batch->batchPut([], 0, $retryExecutor);
     }
 
     public function testBatchDeleteEmptyReturnsEarly(): void
     {
         $retryExecutor = $this->createRetryExecutor();
-        $this->grpc->expects($this->never())->method('getChannel');
+        $this->grpc->expects($this->never())->method('callAsync');
         $this->batch->batchDelete([], $retryExecutor);
+    }
+
+    /**
+     * Issue #273: the fan-out must dispatch through `callAsync()` — the one
+     * entry point that counts a call as in-flight — and never take the raw
+     * channel from `getChannel()`.
+     */
+    public function testBatchPutDispatchesThroughCallAsyncNotGetChannel(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+        $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
+        $this->grpc->expects($this->never())->method('getChannel');
+        $this->grpc->expects($this->once())->method('callAsync')->with(
+            $this->anything(),
+            'tikvpb.Tikv',
+            'RawBatchPut',
+            $this->isInstanceOf(RawBatchPutRequest::class),
+            RawBatchPutResponse::class,
+            $this->greaterThan(0),
+        )->willReturn(GrpcFuture::fromWaiter(
+            static fn(): Message => new RawBatchPutResponse(),
+            static function (): void {
+            },
+        ));
+
+        $this->batch->batchPut(['k1' => 'v1'], 0, $this->createRetryExecutor(1));
     }
 
     public function testBatchPutWithIntTtl(): void
@@ -121,9 +194,7 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // No TiKV server in unit tests: the request reaches the transport layer
         // and fails at connection time (issue #322 pattern).
@@ -141,9 +212,7 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // No TiKV server in unit tests: the request reaches the transport layer
         // and fails at connection time (issue #322 pattern).
@@ -152,6 +221,36 @@ class RawKvBatchTest extends TestCase
         $retryExecutor = $this->createRetryExecutor(1);
         $this->batch->batchPut(['k1' => 'v1', 'k2' => 'v2'], ['k1' => 60, 'k2' => 120], $retryExecutor);
         $this->addToAssertionCount(1);
+    }
+
+    public function testBatchPutAcceptsAssociativeTtlArrayWithNumericKeys(): void
+    {
+        // Issue #200 (RAW-07): PHP coerces a numeric-string key to int in both
+        // arrays, so a TTL map keyed by "12345" must keep lining up with the
+        // pair key instead of being rejected as missing.
+        $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+        $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
+        $this->grpc->expects($this->once())->method('callAsync')->with(
+            $this->anything(),
+            'tikvpb.Tikv',
+            'RawBatchPut',
+            $this->callback(static fn(RawBatchPutRequest $request): bool => count($request->getTtls()) === 2
+                && $request->getTtls()[0] === 60
+                && $request->getTtls()[1] === 120),
+            RawBatchPutResponse::class,
+            $this->greaterThan(0),
+        )->willReturn(GrpcFuture::fromWaiter(
+            static fn(): Message => new RawBatchPutResponse(),
+            static function (): void {
+            },
+        ));
+
+        $this->batch->batchPut(
+            $this->stringKeyedPairs('12345', 'v1') + $this->stringKeyedPairs('k2', 'v2'),
+            ['12345' => 60, 'k2' => 120],
+            $this->createRetryExecutor(1),
+        );
     }
 
     public function testScalarTtlExpandsToMatchPairCountOnRequest(): void
@@ -208,9 +307,7 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // No TiKV server in unit tests: the request reaches the transport layer
         // and fails at connection time (issue #322 pattern).
@@ -229,9 +326,7 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
-        $this->grpc->method('getChannel')->willReturn(new \Grpc\Channel('127.0.0.1:1', [
-            'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-        ]));
+        $this->grpc->method('callAsync')->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         // Pre-fix: PHP coerces the "12345"/"0" array keys to int, so
         // KvPair::setKey(string) throws a TypeError while building the wire
@@ -344,19 +439,17 @@ class RawKvBatchTest extends TestCase
     {
         // 600 keys in one region → exactly 2 RawBatchGet RPCs
         // (MAX_BATCH_LIMIT = 512). The wait phase fails against the dead
-        // channel, which is what pins the *dispatch count*. maxAttempts=1
-        // disables the wait-phase retry introduced by #183 so getChannel()
+        // endpoint, which is what pins the *dispatch count*. maxAttempts=1
+        // disables the wait-phase retry introduced by #183 so callAsync()
         // is not called again for each retry.
         $keys = array_map(static fn(int $i): string => 'k' . $i, range(0, 599));
 
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
-        $this->grpc->expects($this->exactly(2))->method('getChannel')->willReturnCallback(
-            fn(): \Grpc\Channel => new \Grpc\Channel('127.0.0.1:1', [
-                'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-            ]),
-        );
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         $this->expectException(BatchPartialFailureException::class);
         $this->batch->batchGet($keys, $this->createRetryExecutor(1));
@@ -375,11 +468,9 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
-        $this->grpc->expects($this->exactly(2))->method('getChannel')->willReturnCallback(
-            fn(): \Grpc\Channel => new \Grpc\Channel('127.0.0.1:1', [
-                'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-            ]),
-        );
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         $this->expectException(BatchPartialFailureException::class);
         $this->batch->batchPut($pairs, 60, $this->createRetryExecutor(1));
@@ -394,11 +485,9 @@ class RawKvBatchTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->pdClient->method('scanRegions')->willReturn([$this->defaultRegion()]);
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
-        $this->grpc->expects($this->exactly(1))->method('getChannel')->willReturnCallback(
-            fn(): \Grpc\Channel => new \Grpc\Channel('127.0.0.1:1', [
-                'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-            ]),
-        );
+        $this->grpc->expects($this->exactly(1))
+            ->method('callAsync')
+            ->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         $this->expectException(BatchPartialFailureException::class);
         $this->batch->batchGet(['a', 'a', 'b'], $this->createRetryExecutor(1));
@@ -414,7 +503,7 @@ class RawKvBatchTest extends TestCase
     // (ReflectionMethod) against a dead endpoint: each attempt fails with a
     // retryable gRPC UNAVAILABLE, and with maxAttempts = 2 exactly two
     // region resolutions (pdClient->getRegion) and two gRPC sends
-    // (grpc->getChannel) must happen. The region cache is forced to miss so
+    // (grpc->callAsync) must happen. The region cache is forced to miss so
     // the re-resolution count is observable without cache-hit masking.
     // ========================================================================
 
@@ -460,7 +549,7 @@ class RawKvBatchTest extends TestCase
     // leak exactly when the process is under stress.
     //
     // The composition is driven the way RawKvBatch builds it (see
-    // docs/helpers/faq.md, "RawKvBatch hardcodes `new Call(...)`"): the
+    // docs/helpers/faq.md, "RawKvBatch dispatches through `callAsync()`"): the
     // futures are handed to BatchAsyncExecutor::executeParallel(), which
     // is where the cancellation happens.
     // ========================================================================
@@ -514,7 +603,7 @@ class RawKvBatchTest extends TestCase
             3 => fn(): CheckedGrpcFuture => $this->wrapWithLogging(
                 $batch,
                 CheckedGrpcFuture::fromGrpcFuture($region3),
-                'batch_read',
+                SlowLogOperation::BatchRead,
                 'k3',
             ),
         ];
@@ -549,7 +638,7 @@ class RawKvBatchTest extends TestCase
 
                 return new RawBatchGetResponse();
             }),
-            'batch_read',
+            SlowLogOperation::BatchRead,
             'k1',
         );
 
@@ -576,7 +665,7 @@ class RawKvBatchTest extends TestCase
         $future = $this->wrapWithLogging(
             $batch,
             CheckedGrpcFuture::fromCallable(static fn(): RawBatchGetResponse => new RawBatchGetResponse()),
-            'batch_read',
+            SlowLogOperation::BatchRead,
             'k1',
         );
 
@@ -602,7 +691,7 @@ class RawKvBatchTest extends TestCase
 
                 return new RawBatchGetResponse();
             }),
-            'batch_read',
+            SlowLogOperation::BatchRead,
             $rawKey,
         );
 
@@ -648,7 +737,7 @@ class RawKvBatchTest extends TestCase
     private function wrapWithLogging(
         RawKvBatch $batch,
         CheckedGrpcFuture $inner,
-        string $operation,
+        SlowLogOperation $operation,
         string $key,
     ): CheckedGrpcFuture {
         $method = new \ReflectionMethod(RawKvBatch::class, 'wrapWithLogging');
@@ -703,6 +792,23 @@ class RawKvBatchTest extends TestCase
         };
     }
 
+    /**
+     * Run an operation that is expected to fail and return its exception
+     * message, so two paths of the same invariant can be compared.
+     *
+     * @param callable(): mixed $operation
+     */
+    private function exceptionMessage(callable $operation): string
+    {
+        try {
+            $operation();
+        } catch (InvalidArgumentException $e) {
+            return $e->getMessage();
+        }
+
+        $this->fail('The operation did not throw InvalidArgumentException.');
+    }
+
     private function kvPair(string $key, string $value): KvPair
     {
         $pair = new KvPair();
@@ -713,8 +819,8 @@ class RawKvBatchTest extends TestCase
     }
 
     /**
-     * Set up a cluster mock whose region cache always misses and whose gRPC
-     * channel points at a dead endpoint, then invoke the requested private
+     * Set up a cluster mock whose region cache always misses and whose callAsync()
+     * returns a future against a dead endpoint, then invoke the requested private
      * wrapper. The caller must include the RetryExecutor sized with
      * maxAttempts = 2 so exactly two dispatch attempts occur.
      *
@@ -729,11 +835,9 @@ class RawKvBatchTest extends TestCase
             ->method('getRegion')
             ->willReturn($this->defaultRegion());
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
-        $this->grpc->expects($this->exactly(2))->method('getChannel')->willReturnCallback(
-            fn(): \Grpc\Channel => new \Grpc\Channel('127.0.0.1:1', [
-                'credentials' => \Grpc\ChannelCredentials::createInsecure(),
-            ]),
-        );
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(DeadEndpointGrpcFuture::callback());
 
         $reflection = new \ReflectionMethod(RawKvBatch::class, $method);
         /** @var CheckedGrpcFuture $future */
@@ -764,6 +868,56 @@ class RawKvBatchTest extends TestCase
     private function stringKeyedPairs(string $key, string $value): array
     {
         return [$key => $value];
+    }
+
+    /**
+     * Regression (issue #248, P2): a multi-region recovery fan-out must report
+     * the sub-future's own store before awaiting it, so a transport failure
+     * closes that store's channel rather than the first key's region leader.
+     */
+    public function testMultiRegionBatchGetClosesTheFailingSubRegionsStore(): void
+    {
+        // Grouping sees one broad region; by the time the wrapper re-resolves,
+        // the first key's region has shrunk and the keys span two regions.
+        $broad = new RegionInfo(1, 1, 1, 1, 1, '', '');
+        $narrow = new RegionInfo(1, 1, 1, 1, 1, '', 'm');
+        $second = new RegionInfo(2, 2, 2, 1, 1, 'm', '');
+        $this->regionCache->method('getByKey')
+            ->willReturnOnConsecutiveCalls($broad, $broad, $narrow, $narrow, $second, $narrow);
+
+        $this->pdClient->method('getStore')->willReturnCallback(static function (int $storeId): Store {
+            $store = new Store();
+            $store->setId($storeId);
+            $store->setAddress($storeId === 2 ? 'store2:20160' : 'store1:20160');
+
+            return $store;
+        });
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            static function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+                string $responseClass,
+                ?int $timeoutMs = null,
+            ): GrpcFuture {
+                if ($address === 'store2:20160') {
+                    return GrpcFuture::fromWaiter(static function (): Message {
+                        throw new GrpcException('connection reset', 14);
+                    });
+                }
+
+                return GrpcFuture::completed(new RawBatchGetResponse());
+            },
+        );
+
+        $this->grpc->expects($this->once())
+            ->method('closeChannel')
+            ->with('store2:20160');
+
+        $this->expectException(BatchPartialFailureException::class);
+        $this->batch->batchGet(['a', 'z'], $this->createRetryExecutor(1));
     }
 
     private function createRetryExecutor(int $maxAttempts = RetryExecutor::DEFAULT_MAX_ATTEMPTS): RetryExecutor
