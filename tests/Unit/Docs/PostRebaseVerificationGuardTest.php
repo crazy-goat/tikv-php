@@ -40,7 +40,7 @@ final class PostRebaseVerificationGuardTest extends TestCase
 
     private const REVIEW_HEADING = '## 4. Review (review subagent)';
 
-    private const PUSH_HEADING = '## 5. Push, open the pull request, wait for CI';
+    private const PUSH_HEADING = '## 5. Rebase, push, open the pull request, wait for CI';
 
     private const MERGE_HEADING = '## 6. Merge';
 
