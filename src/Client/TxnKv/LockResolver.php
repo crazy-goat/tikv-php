@@ -71,12 +71,6 @@ final readonly class LockResolver
         private int $callerStartTs,
         private TimeoutConfig $timeoutConfig = new TimeoutConfig(),
         private LoggerInterface $logger = new NullLogger(),
-        /**
-         * CommandPri carried on every lock-resolution Context (issue #668).
-         * Defaults to Normal so lock resolution triggered outside a
-         * transaction keeps the historical behaviour.
-         */
-        private int $priority = CommandPri::Normal,
         private ResolvedTxnStatusCache $statusCache = new ResolvedTxnStatusCache(),
         /** Optional Context control fields applied to lock-resolution RPCs (issue #426). */
         private ?RequestContextOptions $requestContext = null,
@@ -99,6 +93,12 @@ final readonly class LockResolver
          * Context.
          */
         private ResolvedLockTracker $resolvedLocks = new ResolvedLockTracker(),
+        /**
+         * CommandPri carried on every lock-resolution Context (issue #668).
+         * Defaults to Normal so lock resolution triggered outside a
+         * transaction keeps the historical behaviour.
+         */
+        private int $priority = CommandPri::Normal,
     ) {
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
     }
