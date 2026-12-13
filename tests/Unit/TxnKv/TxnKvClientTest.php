@@ -958,7 +958,7 @@ class TxnKvClientTest extends TestCase
         yield 'High' => [2];
     }
 
-    #[DataProvider('acceptedPriorityProvider')]
+    #[\PHPUnit\Framework\Attributes\DataProvider('acceptedPriorityProvider')]
     public function testBeginAcceptsEveryCommandPriValue(int $priority): void
     {
         $client = new TxnKvClient(
