@@ -1932,7 +1932,7 @@ write request the transaction sends — its reads (`get`, `batchGet`, `scan`)
 and its prewrite, pessimistic-lock, commit, heartbeat and rollback RPCs — so
 TiKV's scheduler can separate the transaction from other traffic. The
 lock-resolution RPCs (`KvCheckTxnStatus`, `KvCheckSecondaryLocks`,
-`KvResolveLock`) carry it too, even though they resolve locks of *other*
+`KvResolveLock`, `KvBatchResolveLock`) carry it too, even though they resolve locks of *other*
 transactions (issue #668).
 
 ```php

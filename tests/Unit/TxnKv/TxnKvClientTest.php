@@ -920,6 +920,27 @@ class TxnKvClientTest extends TestCase
         $client->begin(['lockWaitTimeMs' => -1]);
     }
 
+    public function testBeginPassesPriorityToTheLockResolver(): void
+    {
+        // Issue #668: begin() must wire the validated priority into the
+        // LockResolver it builds for the transaction, or every
+        // lock-resolution RPC keeps CommandPri::Normal.
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(7000);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+
+        $client = new TxnKvClient($pdClient, $grpc);
+        $txn = $client->begin(['priority' => \CrazyGoat\Proto\Kvrpcpb\CommandPri::High]);
+
+        $resolverProperty = new \ReflectionProperty(Transaction::class, 'lockResolver');
+        $lockResolver = $resolverProperty->getValue($txn);
+        $priorityProperty = new \ReflectionProperty($lockResolver, 'priority');
+
+        $this->assertSame(
+            \CrazyGoat\Proto\Kvrpcpb\CommandPri::High,
+            $priorityProperty->getValue($lockResolver),
+        );
+    }
     public function testClientWideLockWaitTimeIsInheritedByBegin(): void
     {
         $pdClient = $this->createMock(PdClientInterface::class);
