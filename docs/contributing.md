@@ -172,7 +172,7 @@ composer run phpstan
 # Run every check: PHP-CS-Fixer, Rector (dry run), PHPStan, shellcheck and hadolint
 composer run lint
 
-# Apply the automatic fixes (Rector and phpcbf) first, then run every check
+# Apply the automatic fixes (Rector and php-cs-fixer) first, then run every check
 composer run lint:fix
 
 # Rector only: check, or rewrite the files in place

@@ -36,7 +36,7 @@ composer install
 
 # Lint: PHP-CS-Fixer + Rector (dry run) + PHPStan level 9 + shellcheck + hadolint (needs both installed)
 bin/lint.sh                # check only; runs every step; `composer lint` calls it
-bin/lint.sh --fix          # Rector + phpcbf first, then the checks; `composer lint:fix`
+bin/lint.sh --fix          # Rector + php-cs-fixer first, then the checks; `composer lint:fix`
 composer cs | cs-fix | phpstan | rector | rector:fix   # single tools
 
 # Tests

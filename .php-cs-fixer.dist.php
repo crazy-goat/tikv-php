@@ -12,6 +12,11 @@ $finder = PhpCsFixer\Finder::create()
     ])
     ->name('*.php');
 
+// Rule set mirrors the org PHP template (ladybug-php): @PER-CS2x0 is the
+// PSR-12 successor @PER-CS, @PHP8x2Migration keeps the code on supported
+// constructs for the lowest supported PHP (8.2). The old Slevomat
+// RequireNullCoalesceOperator rule has no php-cs-fixer equivalent and is
+// dropped (issue #624).
 return (new PhpCsFixer\Config())
     ->setRiskyAllowed(true)
     ->setRules([
