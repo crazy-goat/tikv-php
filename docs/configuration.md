@@ -1212,17 +1212,25 @@ shape only: the actual digest depends on the process salt, so do not copy
 them as literal values.
 
 Configure a fixed salt when tokens must be comparable across processes or
-restarts. Use a high-entropy secret, for example 32 random bytes encoded as
-hex:
+restarts. It must be at least 16 bytes (128 bits); 32 random bytes are
+recommended. `KeyRedactor::generateSalt()` returns 64 hex characters (32
+random bytes), suitable for storing in an environment variable or a secret
+store:
 
 ```php
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 
+// Once: echo KeyRedactor::generateSalt(); and store the value securely.
 KeyRedactor::setSalt(getenv('TIKV_LOG_REDACTION_SALT') ?: null);
 ```
 
-`setSalt(null)` restores the default (a fresh random salt per process); an empty
-string is rejected. Call it before the first redaction: `setSalt()` throws
+A non-`null` salt shorter than 16 bytes is rejected with
+`InvalidArgumentException` naming the minimum; the empty string is rejected the
+same way, because a short salt is cheap to brute-force and an empty one would
+turn the keyed hash into an unkeyed one. A placeholder such as
+`TIKV_LOG_REDACTION_SALT=1` therefore fails at bootstrap instead of silently
+weakening the digest. `setSalt(null)` restores the default (a fresh random salt
+per process). Call it before the first redaction: `setSalt()` throws
 `LogicException` once a key has been redacted, because changing the salt
 afterwards would break the in-process correlation the token exists for.
 
@@ -1688,7 +1696,7 @@ Guidance:
   `writeTimeoutMs`. `pessimisticLockTtlMs` defaults to `30000`, which already
   covers the default write timeout.
 - **Make each request small.** `maxTxnBatchSize` and `maxTxnBatchCount` split
-  a region's prewrite into smaller requests (see
+  a region's prewrite, pessimistic-lock, commit and rollback requests (see
   [Transaction Size Limits and Request Batching](#transaction-size-limits-and-request-batching-txnkv)).
   A smaller request finishes sooner and is less likely to outlive the TTL.
   Batching does **not** create extra heartbeat points: the secondary batches
@@ -1770,7 +1778,7 @@ $txn = $client->begin([
     'trackReadSet'     => true,    // opt in to the read set (default false)
     'maxReadSetEntries' => 100000, // read-set entries, 0 = unlimited
     'maxReadSetTotalSize' => 8388608, // whole read set, 0 = unlimited
-    'maxTxnBatchSize'  => 16384,   // bytes per prewrite/commit request
+    'maxTxnBatchSize'  => 16384,   // bytes per prewrite/lock/commit/rollback request
     'maxTxnBatchCount' => 512,     // mutations/keys per request
 ]);
 ```
@@ -1783,8 +1791,8 @@ $txn = $client->begin([
 | `trackReadSet` | `false` | Opt in to the read set populated by `get()`/`batchGet()`/`getForUpdate()` and by `scan()`/`reverseScan()`. Disabled by default because nothing in the commit path consumes it. Must be a bool. |
 | `maxReadSetEntries` | `0` (unlimited) | Maximum number of tracked read-set entries. Has no effect unless `trackReadSet` is true. |
 | `maxReadSetTotalSize` | `0` (unlimited) | Maximum bytes of the whole tracked read set: key length plus value length per entry. A not-found read contributes the key length only. Has no effect unless `trackReadSet` is true. |
-| `maxTxnBatchSize` | `16384` | Maximum **payload** bytes of one prewrite, pessimistic-lock or commit request per region: key plus value length for a prewrite mutation, key length for a pessimistic-lock mutation or a commit key. Excludes request framing, `Context`, `primary_lock` and the async `secondaries` list; a single mutation larger than this still forms its own batch. Matches client-go's `DefTxnCommitBatchSize`. |
-| `maxTxnBatchCount` | `512` | Maximum payload items — mutations (prewrite or pessimistic lock) or keys (commit) — of one request per region. Matches RawKV's `MAX_BATCH_LIMIT`. |
+| `maxTxnBatchSize` | `16384` | Maximum **payload** bytes of one prewrite, pessimistic-lock, commit or rollback request per region: key plus value length for a prewrite mutation, key length for a pessimistic-lock mutation, a commit key, or a `KvBatchRollback` / `KVPessimisticRollback` key. Excludes request framing, `Context`, `primary_lock` and the async `secondaries` list; a single mutation larger than this still forms its own batch. Matches client-go's `DefTxnCommitBatchSize`. |
+| `maxTxnBatchCount` | `512` | Maximum payload items — mutations (prewrite or pessimistic lock) or keys (commit, `KvBatchRollback` or `KVPessimisticRollback`) — of one request per region. Matches RawKV's `MAX_BATCH_LIMIT`. |
 
 The size limits are **opt-in** (`0` = unlimited) because there is no single
 correct value for every application; set them for untrusted or unbounded
@@ -1826,11 +1834,11 @@ long-lived worker that opts in and performs many large reads, set
 transaction to grow until `memory_limit` is exhausted.
 
 Batching is always on. `TwoPhaseCommitter` splits each region's prewrite
-mutations, pessimistic-lock keys and commit keys with
+mutations, pessimistic-lock keys, commit keys and rollback keys with
 `RawKvSplitter::splitIntoBatches()` into requests bounded by both
 `maxTxnBatchSize` and `maxTxnBatchCount` **in payload terms**: key plus value
-bytes for a prewrite mutation, key bytes for a pessimistic-lock mutation or a
-commit key, and item count. The bound does not cover request framing,
+bytes for a prewrite mutation, key bytes for a pessimistic-lock mutation, a
+commit key or a rollback key, and item count. The bound does not cover request framing,
 `Context`, `primary_lock` or the async `secondaries` list, so an async primary
 prewrite can exceed `maxTxnBatchSize`; a single mutation larger than the budget
 still forms its own batch. The primary key's batch is still committed first;
@@ -1838,6 +1846,11 @@ the remaining batches — including other batches of the primary's region — ar
 secondary commits and are fanned out in parallel. Pessimistic-lock requests
 use the same split, and `is_first_lock` is set only on the batch whose
 mutations contain the primary key, not on the first region batch (issue #225).
+Both rollback RPCs use the same split (issue #791): `KvBatchRollback` and
+`KVPessimisticRollback` carry only keys, so each batch is bounded by the key
+bytes and the item count, and the rollback of a transaction that the limits
+allow cannot fail with `RaftEntryTooLarge` because a single request gathered
+a whole region's key list.
 One-phase commit remains limited to a single batch (a transaction split across
 several 1PC prewrites would be partially committed), and async commit carries
 its decision on the batch that holds the primary key. A batch that fails before
@@ -2724,9 +2737,9 @@ The library emits the following counter tags:
 | `rpcStarted()`                 | `'tikvpb.Tikv/KvGet'`      | One outbound gRPC call was dispatched             |
 | `rpcCompleted()`               | `'tikvpb.Tikv/KvGet'`      | gRPC call returned (success or error); carries duration (ms) |
 | `retryAttempted()`             | `'NotLeader'`, `'ServerBusy'`, … | A retryable error triggered the next attempt |
-| `regionCacheHit()`             | `'region_resolution'`, `'scan'`, `'txn_scan'` | Region was found in the cache. `region_resolution` is the per-lookup label (point reads and the RawKV/TxnKV reverse scans' top-down resolver); the scan labels are emitted once per cache-served run of regions |
+| `regionCacheHit()`             | `'region_resolution'`, `'scan'`, `'txn_scan'`, `'epoch_not_match_refresh'` | Region was found in the cache. `region_resolution` is the per-lookup label (point reads and the RawKV/TxnKV reverse scans' top-down resolver); the scan labels are emitted once per cache-served run of regions; `epoch_not_match_refresh` is emitted exactly once per successful `EpochNotMatch` `current_regions` cache refresh in the retry executor (issue #858), so a dashboard can tell "refreshed from the payload" from "fell back to PD" — the fallback emits no hit under that label |
 | `regionCacheMiss()`            | `'region_resolution'`, `'scan'`, `'txn_scan'` | Region was not in the cache, had to query PD. `region_resolution` is the per-lookup label; the scan labels are emitted once per `ScanRegions` call |
-| `regionInvalidated()`          | `'region_error:epoch_not_match'`, `'region_error'`, `'not_leader'`, `'retry_region_error:epoch_not_match'`, `'retry_region_error'`, `'fatal_region_error'`, `'lock_resolve'`, `'refresh'` | A region was actually removed from the cache — exactly once per actual drop, emitted from `RegionCache::invalidate()` with the caller's reason: top-level non-NotLeader **routing** region error handled by `RegionErrorHandler::check()`, tagged with its kind (`region_error:<kind>`; plain `region_error` for an unclassified error), NotLeader handling in the retry loop (hint peer unknown / no hint), pre-retry invalidation on a retryable **routing** error tagged with its kind (`retry_region_error:<kind>`), pre-retry invalidation on an unclassified retryable error (`retry_region_error`), a fatal routing error (e.g. `KeyNotInRegion`) dropped before the exception is rethrown (#233), post-resolve cleanup in `LockResolver`, or a `refreshRegionCache()` tick that found PD no longer maps the entry's start key to its cached range (a refresh that supersedes the entry with a newer answer is a `put()` and emits nothing). Both `RegionErrorHandler::check()` and the retry executor keep the cached region for non-routing errors (`ServerIsBusy`, `DiskFull`, `IsWitness`, `RecoveryInProgress`, …) and emit nothing for them. A successful `EpochNotMatch` `current_regions` refresh by the retry executor is a superseding `put()` and emits no `regionInvalidated()`; `RegionErrorHandler::check()`'s earlier drop at TxnKV call sites keeps its own `region_error:epoch_not_match`, and the executor's empty/unusable-payload fallback keeps `retry_region_error:epoch_not_match` only where the stale entry is still cached (e.g. RawKV; at TxnKV sites `check()` already dropped it) (issue #246). Invalidating an ID that is not cached emits nothing. |
+| `regionInvalidated()`          | `'region_error:epoch_not_match'`, `'region_error'`, `'not_leader'`, `'retry_region_error:epoch_not_match'`, `'retry_region_error'`, `'fatal_region_error'`, `'lock_resolve'`, `'refresh'` | A region was actually removed from the cache — exactly once per actual drop, emitted from `RegionCache::invalidate()` with the caller's reason: top-level non-NotLeader **routing** region error handled by `RegionErrorHandler::check()`, tagged with its kind (`region_error:<kind>`; plain `region_error` for an unclassified error), NotLeader handling in the retry loop (hint peer unknown / no hint), pre-retry invalidation on a retryable **routing** error tagged with its kind (`retry_region_error:<kind>`), pre-retry invalidation on an unclassified retryable error (`retry_region_error`), a fatal routing error (e.g. `KeyNotInRegion`) dropped before the exception is rethrown (#233), post-resolve cleanup in `LockResolver`, or a `refreshRegionCache()` tick that found PD no longer maps the entry's start key to its cached range (a refresh that supersedes the entry with a newer answer is a `put()` and emits nothing). Both `RegionErrorHandler::check()` and the retry executor keep the cached region for non-routing errors (`ServerIsBusy`, `DiskFull`, `IsWitness`, `RecoveryInProgress`, …) and emit nothing for them. A successful `EpochNotMatch` `current_regions` refresh by the retry executor is a superseding `put()` and emits no `regionInvalidated()` — it is counted by `regionCacheHit('epoch_not_match_refresh')` instead (issue #858); `RegionErrorHandler::check()`'s earlier drop at TxnKV call sites keeps its own `region_error:epoch_not_match`, and the executor's empty/unusable-payload fallback keeps `retry_region_error:epoch_not_match` only where the stale entry is still cached (e.g. RawKV; at TxnKV sites `check()` already dropped it) (issue #246). Invalidating an ID that is not cached emits nothing. |
 
 #### Extended metrics and tracing
 
