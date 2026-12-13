@@ -5653,6 +5653,7 @@ class TransactionTest extends TestCase
         $this->assertNotNull($context);
         $this->assertSame(CommandPri::High, $context->getPriority(), 'priority missing on TxnHeartBeat');
     }
+
     public function testRollbackWithNumericPrimaryKeySendsStringKeys(): void
     {
         // The first written key becomes the primary key; a numeric-string

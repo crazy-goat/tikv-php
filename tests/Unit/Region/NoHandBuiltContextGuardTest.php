@@ -24,9 +24,18 @@ final class NoHandBuiltContextGuardTest extends TestCase
 {
     private const SRC_DIR = __DIR__ . '/../../../src/Client';
 
-    /** @var list<string> Files allowed to construct a Context directly. */
+    /**
+     * @var list<string> Files allowed to construct a Context directly.
+     *
+     * ApiV2MessageTransformer is allowlisted with a reason: its fallback
+     * Context (for messages that arrive without one) carries only the API
+     * version and keyspace fields and cannot go through
+     * RegionContextFactory, which needs a RegionInfo the transformer does
+     * not have (issue #669).
+     */
     private const ALLOWLIST = [
         'Region/RegionContextFactory.php',
+        'Grpc/ApiV2MessageTransformer.php',
     ];
 
     public function testNoHandBuiltContextOutsideRegionContextFactory(): void
@@ -41,7 +50,7 @@ final class NoHandBuiltContextGuardTest extends TestCase
 
             $source = file_get_contents($file);
             self::assertNotFalse($source, 'Unable to read ' . $file);
-            if (preg_match('/new\s+Context\s*\(/', $source) === 1) {
+            if ($this->constructsContext($source)) {
                 $offenders[] = $relative;
             }
         }
@@ -62,7 +71,28 @@ final class NoHandBuiltContextGuardTest extends TestCase
         // moved factory cannot turn this guard green by accident.
         $source = file_get_contents(self::SRC_DIR . '/Region/RegionContextFactory.php');
         self::assertNotFalse($source);
-        self::assertSame(2, preg_match_all('/new\s+Context\s*\(/', $source));
+        self::assertSame(2, preg_match_all('/new\s+(?:\\\\?[\w\\\\]+\\\\)?Context\s*\(/', $source));
+    }
+
+    /**
+     * Whether the source constructs a Kvrpcpb\\Context directly, in bare
+     * (new Context() or fully-qualified (new \\CrazyGoat\\Proto\\Kvrpcpb\\
+     * Context()) spelling. ResourceControlContext is a different class and
+     * does not match: the captured name must end at the Context segment.
+     */
+    private function constructsContext(string $source): bool
+    {
+        if (preg_match_all('/new\s+\\\\?([\w\\\\]*Context)\s*\(/', $source, $matches) === false) {
+            return false;
+        }
+
+        foreach ($matches[1] as $name) {
+            if (!str_ends_with($name, 'ResourceControlContext')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return list<string> */
