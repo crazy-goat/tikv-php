@@ -41,7 +41,7 @@ class BatchAsyncExecutorTest extends TestCase
 
         $calls = [
             1 => fn(): string => 'result1',
-            2 => fn() => throw new TiKvException('Region 2 failed'),
+            2 => fn(): never => throw new TiKvException('Region 2 failed'),
         ];
 
         $this->expectException(BatchPartialFailureException::class);
@@ -55,7 +55,7 @@ class BatchAsyncExecutorTest extends TestCase
         $executor = new BatchAsyncExecutor(new NullLogger());
         $calls = [
             1 => fn (): string => 'region-1',
-            2 => fn () => throw new TiKvException('region-2 failed'),
+            2 => fn (): never => throw new TiKvException('region-2 failed'),
             3 => fn (): string => 'region-3',
         ];
 
@@ -73,8 +73,8 @@ class BatchAsyncExecutorTest extends TestCase
         $executor = new BatchAsyncExecutor(new NullLogger());
 
         $calls = [
-            1 => fn() => throw new TiKvException('Region 1 failed'),
-            2 => fn() => throw new TiKvException('Region 2 failed'),
+            1 => fn(): never => throw new TiKvException('Region 1 failed'),
+            2 => fn(): never => throw new TiKvException('Region 2 failed'),
         ];
 
         try {
@@ -199,7 +199,7 @@ class BatchAsyncExecutorTest extends TestCase
             ]);
 
         $calls = [
-            1 => fn() => throw new TiKvException('dispatch failure'),
+            1 => fn(): never => throw new TiKvException('dispatch failure'),
             2 => fn(): GrpcFuture => new GrpcFuture($failingCall, RawGetResponse::class),
             3 => fn(): GrpcFuture => new GrpcFuture($okCall, RawGetResponse::class),
         ];
