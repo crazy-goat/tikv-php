@@ -673,7 +673,10 @@ section is the short version for contributors.
    git push origin feature/my-feature
    ```
    Rebase right before you push, not only when there is a conflict: the branch has to
-   be based on `master` as it is when the pull request is opened.
+   be based on `master` as it is when the pull request is opened. The plain push
+   above is for the first push of a new branch; rebasing a branch that is already
+   pushed rewrites its commits, so update it with
+   `git push --force-with-lease origin feature/my-feature` instead.
 
 2. **Create Pull Request** on GitHub:
    - Use clear title following commit convention
