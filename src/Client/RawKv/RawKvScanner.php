@@ -716,6 +716,14 @@ final readonly class RawKvScanner
         $remaining = $limit;
 
         foreach ($segments as [, $scanStart, $scanEnd]) {
+            // Re-check the owner lifecycle before every segment (issue #783):
+            // this path is also the concurrent fan-out fallback, so a close()
+            // that landed during a failed window must stop the fallback before
+            // its first RPC instead of dispatching on a closed transport.
+            if ($this->ensureOpen instanceof \Closure) {
+                ($this->ensureOpen)();
+            }
+
             $regionResults = $this->executeScanForRegion(
                 $executor,
                 $scanStart,

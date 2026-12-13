@@ -1652,6 +1652,73 @@ class RawKvClientTest extends TestCase
         $this->assertTrue($closed);
     }
 
+    public function testCloseDuringFailedScanWindowPreventsSequentialFallbackDispatch(): void
+    {
+        $region1 = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        );
+        $region2 = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: 'z',
+        );
+
+        $this->regionCache->method('getRegionsInRange')->willReturn([$region1, $region2]);
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $error = new Error();
+        $error->setMessage('not leader');
+        $errorResponse = new RawScanResponse();
+        $errorResponse->setRegionError($error);
+
+        // Both regions of the fan-out window answer with a region error,
+        // which sends the page into the sequential fallback. The first
+        // waiter closes the client, so the fallback must re-check before
+        // its first segment instead of dispatching the sync RawScan calls
+        // on the closed transport (issue #783).
+        $client = $this->client;
+        $closed = false;
+        $this->grpc->expects($this->exactly(2))
+            ->method('callAsync')
+            ->willReturnCallback(
+                static function () use ($errorResponse, $client, &$closed): GrpcFuture {
+                    return GrpcFuture::fromWaiter(
+                        static function () use ($errorResponse, $client, &$closed): Message {
+                            if (!$closed) {
+                                $closed = true;
+                                $client->close();
+                            }
+
+                            return $errorResponse;
+                        },
+                    );
+                },
+            );
+        $this->grpc->expects($this->never())->method('call');
+
+        try {
+            $this->client->scan('a', 'z', 0, false);
+            $this->fail('Expected ClientClosedException was not thrown');
+        } catch (ClientClosedException) {
+        }
+
+        $this->assertTrue($closed);
+    }
+
     public function testScanReturnsResults(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
