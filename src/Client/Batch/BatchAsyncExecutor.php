@@ -280,6 +280,16 @@ final readonly class BatchAsyncExecutor
      *                                                      {@see self::executeParallel()}
      *                                                      (issue #285,
      *                                                      GRPC-26)
+     * @param (\Closure(): void)|null       $ensureOpen     invoked before every
+     *                                                      window is dispatched
+     *                                                      (issue #783). A
+     *                                                      throwable it raises
+     *                                                      (e.g.
+     *                                                      ClientClosedException)
+     *                                                      propagates unchanged and
+     *                                                      skips all later windows;
+     *                                                      it is never folded into
+     *                                                      {@see BatchPartialFailureException}
      * @param (\Closure(): void)|null       $onWindowSettled invoked after each
      *                                                   window settles (success
      *                                                   or, with
@@ -300,6 +310,9 @@ final readonly class BatchAsyncExecutor
      * @return array<int, mixed> results keyed by the original fan-out slot
      * @throws BatchPartialFailureException   If any region fails
      * @throws BatchDeadlineExceededException If $deadlineMs > 0 and dispatch+wait exceeds it
+     * @throws \CrazyGoat\TiKV\Client\Exception\ClientClosedException When
+     *         $ensureOpen raises it before a window is dispatched; no later
+     *         window runs and the exception is not wrapped
      * @throws \InvalidArgumentException      If $maxConcurrency < 1
      */
     public function executeParallelCapped(
@@ -307,6 +320,7 @@ final readonly class BatchAsyncExecutor
         int $maxConcurrency = self::DEFAULT_MAX_CONCURRENCY,
         int $deadlineMs = TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS,
         array $labels = [],
+        ?\Closure $ensureOpen = null,
         ?\Closure $onWindowSettled = null,
         bool $continueOnFailure = false,
     ): array {
@@ -326,6 +340,13 @@ final readonly class BatchAsyncExecutor
         /** @var array<int, TiKvException> $allErrors */
         $allErrors = [];
         foreach (array_chunk($regionCalls, $maxConcurrency, true) as $window) {
+            // Re-check the owner's lifecycle before starting a new window: a
+            // close() while the previous window was in flight must not let
+            // this multi-window fan-out open new RPCs (issue #783).
+            if ($ensureOpen instanceof \Closure) {
+                $ensureOpen();
+            }
+
             // One budget for ALL windows: each window gets what is left, so
             // N windows cannot stretch the batch to N times the deadline.
             $windowDeadlineMs = $deadlineMs;
