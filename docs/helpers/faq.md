@@ -205,16 +205,23 @@ leaves the outcome undetermined, and the response-borne check has no retry
 loop either), so a transaction whose prewrite runs before a bump and whose
 commit runs after it fails outright. That is the exact shape of the CI
 failure: the suite started 0.5 s after the stores were Up and one commit
-straddled the ~3 s split.
+straddled the ~3 s split. The same stale cache also surfaces as
+`PD could not resolve the region` when a lookup lands between the split
+steps and the fresh region is not in the cache yet — the symptom in the
+original #713 report.
 
 Do not "fix" this in the client by retrying the primary commit blindly, and do
 not make the gate wait for a fixed number of seconds. Readiness now means
 "every region carries its full replica set" (`TIKV_REGION_PEER_COUNT`, three
 on the default topology), which is exactly the point after which a fresh
 cluster stops changing the layout on its own; the check lives in
-`scripts/lib/wait-for-cluster.sh` (shared by `scripts/test-e2e.sh`) and in the
-two inline waits of the `e2e-tests` job in `.github/workflows/ci.yml`, which
-cannot source the library.
+`scripts/lib/wait-for-cluster.sh` (shared by `scripts/test-e2e.sh`,
+`scripts/test-e2e-apiv2.sh` and `make up`, issue #905) and in the two inline
+waits of the `e2e-tests` job in `.github/workflows/ci.yml`. The inline waits
+stay inline because they poll the host-published PD endpoint
+(`127.0.0.1:2379`) from the runner without entering the `pd` container,
+whereas the script gate probes PD inside the container via `compose exec`;
+they assert the same condition (every store Up and `MIN_PEERS >= 3`).
 
 ## A test that reads a value out of the file under test pins the relation, not the value (issue #731)
 
