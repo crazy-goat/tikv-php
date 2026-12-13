@@ -345,7 +345,7 @@ final readonly class BatchAsyncExecutor
                 foreach ($e->getPartialResults() as $slot => $result) {
                     $results[$slot] = $result;
                 }
-                if ($onWindowSettled !== null) {
+                if ($onWindowSettled instanceof \Closure) {
                     $onWindowSettled();
                 }
 
@@ -370,7 +370,7 @@ final readonly class BatchAsyncExecutor
             foreach ($windowResults as $regionId => $result) {
                 $results[$regionId] = $result;
             }
-            if ($onWindowSettled !== null) {
+            if ($onWindowSettled instanceof \Closure) {
                 $onWindowSettled();
             }
         }

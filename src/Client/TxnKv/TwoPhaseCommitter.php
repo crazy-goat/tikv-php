@@ -687,77 +687,77 @@ final readonly class TwoPhaseCommitter
         };
 
                 $prewriteSecondaries = function () use (
-            $secondaryGroups,
-            $lockTtlMs,
-            $primary,
-            $state,
-            $retryExecutor,
-            $classifier,
-            &$maxMinCommitTs,
-            $maybeHeartbeat,
-            &$heartbeatPrimary,
-        ): void {
-            if ($secondaryGroups === []) {
-                return;
-            }
-
-            $regionCalls = [];
-            /** @var array<int, BatchCallId> $labels */
-            $labels = [];
-            /** @var array<int, int> $subBatchIndexes */
-            $subBatchIndexes = [];
-            foreach ($secondaryGroups as $group) {
-                $regionId = $group['region']->regionId;
-                $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
-                $subBatchIndexes[$regionId] = $subBatchIndex + 1;
-                $slot = count($regionCalls);
-                $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
-                    $group,
+                    $secondaryGroups,
                     $lockTtlMs,
                     $primary,
                     $state,
-                    false,
-                    false,
-                    [],
                     $retryExecutor,
                     $classifier,
-                );
-                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
-            }
+                    &$maxMinCommitTs,
+                    $maybeHeartbeat,
+                    &$heartbeatPrimary,
+                ): void {
+                    if ($secondaryGroups === []) {
+                        return;
+                    }
 
-            $batchExecutor = new BatchAsyncExecutor($this->logger);
-            try {
-                $results = $batchExecutor->executeParallelCapped(
-                    $regionCalls,
-                    $this->maxConcurrency,
-                    $this->timeoutConfig->batchDeadlineMs,
-                    $labels,
-                    // Heartbeat the primary between windows: a capped fan-out
-                    // stretches the phase to one latency per window, and the
-                    // primary lock must not expire mid-prewrite (issue #789).
-                    function () use ($maybeHeartbeat, &$heartbeatPrimary): void {
-                        $maybeHeartbeat($heartbeatPrimary);
-                    },
-                    // Whole-fan-out aggregation (issue #431): a failing window
-                    // must not hide later regions' failures from the log.
-                    continueOnFailure: true,
-                );
-            } catch (BatchPartialFailureException $e) {
-                $this->logFanOutPartialFailure($e, 'Prewrite');
+                    $regionCalls = [];
+            /** @var array<int, BatchCallId> $labels */
+                    $labels = [];
+            /** @var array<int, int> $subBatchIndexes */
+                    $subBatchIndexes = [];
+                    foreach ($secondaryGroups as $group) {
+                        $regionId = $group['region']->regionId;
+                        $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
+                        $subBatchIndexes[$regionId] = $subBatchIndex + 1;
+                        $slot = count($regionCalls);
+                        $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
+                            $group,
+                            $lockTtlMs,
+                            $primary,
+                            $state,
+                            false,
+                            false,
+                            [],
+                            $retryExecutor,
+                            $classifier,
+                        );
+                        $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
+                    }
 
-                throw $e->getFirstRegionError();
-            }
+                    $batchExecutor = new BatchAsyncExecutor($this->logger);
+                    try {
+                        $results = $batchExecutor->executeParallelCapped(
+                            $regionCalls,
+                            $this->maxConcurrency,
+                            $this->timeoutConfig->batchDeadlineMs,
+                            $labels,
+                            // Heartbeat the primary between windows: a capped fan-out
+                            // stretches the phase to one latency per window, and the
+                            // primary lock must not expire mid-prewrite (issue #789).
+                            function () use ($maybeHeartbeat, &$heartbeatPrimary): void {
+                                $maybeHeartbeat($heartbeatPrimary);
+                            },
+                            // Whole-fan-out aggregation (issue #431): a failing window
+                            // must not hide later regions' failures from the log.
+                            continueOnFailure: true,
+                        );
+                    } catch (BatchPartialFailureException $e) {
+                        $this->logFanOutPartialFailure($e, 'Prewrite');
 
-            foreach ($results as $result) {
-                if (
-                    is_array($result)
-                    && isset($result['minCommitTs'])
-                    && is_int($result['minCommitTs'])
-                ) {
-                    $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
-                }
-            }
-        };
+                        throw $e->getFirstRegionError();
+                    }
+
+                    foreach ($results as $result) {
+                        if (
+                            is_array($result)
+                            && isset($result['minCommitTs'])
+                            && is_int($result['minCommitTs'])
+                        ) {
+                            $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
+                        }
+                    }
+                };
 
         $prewritePhaseStartNs = hrtime(true);
         $this->trace(TraceCategory::TXN_2PC, 'prewrite_started', [
