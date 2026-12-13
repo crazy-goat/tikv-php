@@ -118,26 +118,30 @@ final class ParallelScanDocumentationGuardTest extends TestCase
         }
     }
 
-    public function testWorkerCountIsClampedToTheBucketCount(): void
+    public function testWorkerCountOutsideTheBucketCountIsRejected(): void
     {
         $parallelScan = $this->example();
 
-        foreach ([0, -3] as $workers) {
+        foreach ([0, -3, 17] as $workers) {
             $client = new RawKvClient();
-            $this->runExample($parallelScan, $client, $workers);
 
-            self::assertCount(
-                1,
+            try {
+                $this->runExample($parallelScan, $client, $workers);
+                self::fail(sprintf('A worker count of %d must be rejected, not clamped (issue #827)', $workers));
+            } catch (\InvalidArgumentException $exception) {
+                self::assertStringContainsString(
+                    'workers must be between 1 and 16',
+                    $exception->getMessage(),
+                    sprintf('A worker count of %d must name the valid range (issue #827)', $workers),
+                );
+            }
+
+            self::assertSame(
+                [],
                 $client->ranges,
-                sprintf('A worker count of %d must be clamped to one range, not divide by zero (issue #827)', $workers),
+                sprintf('A worker count of %d must be rejected before any range is scanned (issue #827)', $workers),
             );
-            self::assertSame('user:g', $client->ranges[0][1]);
         }
-
-        $client = new RawKvClient();
-        $this->runExample($parallelScan, $client, 17);
-
-        self::assertCount(16, $client->ranges, 'A worker count above 16 must be clamped to 16 (issue #827)');
     }
 
     public function testTheSnippetEndsAfterTheLastBucketAndKeepsTheBoundedSampleNote(): void

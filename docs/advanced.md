@@ -474,8 +474,10 @@ function parallelScan(
     $chars = '0123456789abcdef';
     $buckets = strlen($chars);
 
-    // Clamp instead of dividing by zero or creating empty ranges.
-    $workers = max(1, min($workers, $buckets));
+    // Reject counts that would divide by zero or create empty ranges.
+    if ($workers < 1 || $workers > $buckets) {
+        throw new \InvalidArgumentException('workers must be between 1 and ' . $buckets);
+    }
 
     // Divide the hex keyspace into $workers contiguous, half-open ranges
     // [start, end): worker $i owns the bucket indices
