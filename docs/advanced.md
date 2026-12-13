@@ -471,19 +471,28 @@ function parallelScan(
     int $limitPerRange = 10000,
     int $workers = 4
 ): array {
-    // Divide key space into ranges
-    $ranges = [];
     $chars = '0123456789abcdef';
-    $step = strlen($chars) / $workers;
-    
+    $buckets = strlen($chars);
+
+    // Reject counts that would divide by zero or create empty ranges.
+    if ($workers < 1 || $workers > $buckets) {
+        throw new \InvalidArgumentException('workers must be between 1 and ' . $buckets);
+    }
+
+    // Divide the hex keyspace into $workers contiguous, half-open ranges
+    // [start, end): worker $i owns the bucket indices
+    // [intdiv($i * $buckets, $workers), intdiv(($i + 1) * $buckets, $workers)).
+    // Integer arithmetic only, so a worker count that does not divide 16 gets
+    // uneven but complete ranges instead of a float offset.
+    $ranges = [];
     for ($i = 0; $i < $workers; $i++) {
-        $start = $prefix . $chars[$i * $step];
-        $end = ($i === $workers - 1) 
-            ? $prefix . ";"
-            : $prefix . $chars[($i + 1) * $step];
+        $start = $prefix . $chars[intdiv($i * $buckets, $workers)];
+        $end = $i === $workers - 1
+            ? $prefix . 'g' // sorts after the last bucket, 'f'
+            : $prefix . $chars[intdiv(($i + 1) * $buckets, $workers)];
         $ranges[] = [$start, $end];
     }
-    
+
     // Scan ranges in parallel (using batchScan). The ranges are grouped by
     // region and sent as one RawBatchScan per region; requests to distinct
     // regions are dispatched concurrently, capped by
@@ -701,9 +710,9 @@ The interface has seven methods (full reference with emitted tag examples:
 | `rpcStarted()`         | An outbound gRPC call is dispatched                       |
 | `rpcCompleted()`       | The call returns — carries duration in ms + success flag  |
 | `retryAttempted()`     | A retryable error triggers another attempt                |
-| `regionCacheHit()`     | A region was served from the client's region cache        |
+| `regionCacheHit()`     | A region was served from the client's region cache — or, tagged `epoch_not_match_refresh`, refreshed from an `EpochNotMatch` payload (#858) |
 | `regionCacheMiss()`    | The cache missed and PD had to be queried                 |
-| `regionInvalidated()`  | A region was dropped from the cache (e.g. `region_error:epoch_not_match`, `retry_region_error:epoch_not_match`, `fatal_region_error`); non-routing errors keep the entry, and a successful executor-side `EpochNotMatch` `current_regions` refresh is a superseding `put()` that emits nothing of its own (issue #246) |
+| `regionInvalidated()`  | A region was dropped from the cache (e.g. `region_error:epoch_not_match`, `retry_region_error:epoch_not_match`, `fatal_region_error`); non-routing errors keep the entry, and a successful executor-side `EpochNotMatch` `current_regions` refresh is a superseding `put()` that emits no `regionInvalidated()` of its own (issue #246) — it is counted by `regionCacheHit('epoch_not_match_refresh')` instead (issue #858) |
 | `storeHealthChanged()` | A store entered its failure cooldown or recovered from one (issue #424) |
 
 For calls sent through `callAsync()`, `rpcCompleted()` fires when the future settles (`wait()`, failure, `cancel()`, also from `__destruct`). The duration covers dispatch to settle, including time before `wait()` is called (queueing in windowed fan-outs).
