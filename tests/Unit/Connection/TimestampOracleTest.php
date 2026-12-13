@@ -1392,7 +1392,7 @@ class TimestampOracleTest extends TestCase
                 return $address;
             },
             static fn (): ?int => null,
-            static function (int $id): void {
+            static function (int|string $id): void {
             },
             new NullLogger(),
             poolSize: 1,
@@ -1440,7 +1440,7 @@ class TimestampOracleTest extends TestCase
             function () use (&$clusterId): ?int {
                 return $clusterId;
             },
-            function (int $id) use (&$clusterId): void {
+            function (int|string $id) use (&$clusterId): void {
                 $clusterId = $id;
             },
             new NullLogger(),
@@ -1481,7 +1481,7 @@ class TimestampOracleTest extends TestCase
             $grpc,
             '127.0.0.1:2379',
             static fn (): ?int => null,
-            static function (int $id): void {
+            static function (int|string $id): void {
             },
             new NullLogger(),
             onTransportFailure: function () use (&$rotations): void {
