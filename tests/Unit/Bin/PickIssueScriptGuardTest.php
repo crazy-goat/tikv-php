@@ -140,6 +140,51 @@ class PickIssueScriptGuardTest extends TestCase
         );
     }
 
+    public function testMainDeclaresTitleLocalAndReadsTheLastLineWithoutNewline(): void
+    {
+        $code = $this->codeWithoutComments();
+
+        self::assertStringContainsString(
+            'local number title created_at comments labels_field',
+            $code,
+            'main() must declare title local so the loop variable does not leak (issue #660).',
+        );
+        self::assertStringContainsString(
+            '|| [ -n "${number:-}" ]',
+            $code,
+            'the issue loop must process a last line without a trailing newline (issue #660).',
+        );
+    }
+
+    public function testJsonEscapeEscapesControlCharacters(): void
+    {
+        $body = $this->functionBody('json_escape');
+
+        if (!function_exists('exec') || trim((string) shell_exec('command -v bash')) === '') {
+            self::markTestSkipped('bash is not available in this environment.');
+        }
+
+        $script = "json_escape() {\n" . $body . "\n}\n"
+            . 'x=$(printf \'a"b\\tc\\nd\\002e\\\\f\\033g\')' . "\n"
+            . 'json_escape "$x"' . "\n";
+        $tmp = tempnam(sys_get_temp_dir(), 'pick-issue-json-');
+        self::assertNotFalse($tmp);
+        try {
+            file_put_contents($tmp, $script);
+            $output = [];
+            $exit = 0;
+            exec('bash ' . escapeshellarg($tmp) . ' 2>/dev/null', $output, $exit);
+
+            self::assertSame(0, $exit);
+            self::assertSame(
+                ['a\\"b\\tc\\nd\\u0002e\\\\f\\u001bg'],
+                $output,
+                'json_escape must escape quote, tab, newline, backslash and C0 controls (issue #660).',
+            );
+        } finally {
+            @unlink($tmp);
+        }
+    }
     #[DataProvider('stripCommentProvider')]
     public function testStripCommentFollowsTheShellQuotingRules(string $line, string $expected): void
     {
