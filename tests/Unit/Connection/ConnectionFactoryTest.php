@@ -12,12 +12,14 @@ use CrazyGoat\TiKV\Client\Connection\ConnectionBundle;
 use CrazyGoat\TiKV\Client\Connection\ConnectionFactory;
 use CrazyGoat\TiKV\Client\Connection\PdClient;
 use CrazyGoat\TiKV\Client\Connection\TimestampOracle;
+use CrazyGoat\TiKV\Client\Connection\TlsState;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClient;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -62,6 +64,30 @@ class ConnectionFactoryTest extends TestCase
         $bundle = ConnectionFactory::create(['127.0.0.1:2379']);
 
         $this->assertNull($bundle->allowedStorePorts);
+    }
+
+    public function testEmptyStringEndpointIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 0 must be a non-empty string');
+
+        ConnectionFactory::create(['']);
+    }
+
+    public function testNullEndpointIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 0 must be a non-empty string');
+
+        ConnectionFactory::create([null]);
+    }
+
+    public function testInvalidEndpointAfterAValidOneIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 1 must be a non-empty string');
+
+        ConnectionFactory::create(['pd:2379', '']);
     }
 
     public function testApiVersionRejectsUnsupportedValue(): void
@@ -720,7 +746,7 @@ class ConnectionFactoryTest extends TestCase
 
         $this->assertNotNull($bundle->slowLogConfig);
         $this->assertSame(0, $bundle->slowLogConfig->readThresholdMs);
-        $this->assertSame(0, $bundle->slowLogConfig->getThreshold('read'));
+        $this->assertSame(0, $bundle->slowLogConfig->getThreshold(SlowLogOperation::Read));
         // The other operations keep their own defaults.
         $this->assertSame(200, $bundle->slowLogConfig->writeThresholdMs);
     }
@@ -1178,6 +1204,88 @@ class ConnectionFactoryTest extends TestCase
         $this->assertTrue($bundle->ownsGrpcClient);
     }
 
+    /**
+     * `'tls' => null` means "no TLS configuration" everywhere else
+     * ({@see ConnectionFactory::buildTlsConfig()}), so it is not a transport
+     * option that conflicts with a supplied transport (issue #695).
+     */
+    public function testSuppliedGrpcClientAcceptsExplicitNullTlsOption(): void
+    {
+        $grpc = new GrpcClient();
+
+        $bundle = ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['grpcClient' => $grpc, 'tls' => null],
+        );
+
+        $this->assertSame($grpc, $bundle->grpc);
+        $this->assertFalse($bundle->ownsGrpcClient);
+    }
+
+    /**
+     * A supplied transport may well use TLS, so the bundle must not report
+     * its state as plaintext (issue #695).
+     */
+    public function testSuppliedGrpcClientReportsUnknownTlsState(): void
+    {
+        $bundle = ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['grpcClient' => new GrpcClient()],
+        );
+
+        $this->assertSame(TlsState::Unknown, $bundle->tlsState);
+        $this->assertNull($bundle->tlsConfig);
+    }
+
+    public function testFactoryBuiltPlaintextTransportReportsPlaintextTlsState(): void
+    {
+        $bundle = ConnectionFactory::create(['127.0.0.1:2379']);
+
+        $this->assertSame(TlsState::Plaintext, $bundle->tlsState);
+        $this->assertNull($bundle->tlsConfig);
+    }
+
+    public function testFactoryBuiltTlsTransportReportsTlsState(): void
+    {
+        $bundle = ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['tls' => ['caCertPem' => self::CA_PEM]],
+        );
+
+        $this->assertSame(TlsState::Tls, $bundle->tlsState);
+        $this->assertNotNull($bundle->tlsConfig);
+    }
+
+    /**
+     * `'tls' => []` and a base-dir-only config build a `TlsConfig` with no
+     * material, and `GrpcClient::createChannel()` opens an insecure channel
+     * for it. Reporting `TlsState::Tls` on object presence alone would be
+     * the same fail-open signal #304 removed (issue #695).
+     */
+    public function testEmptyTlsConfigReportsPlaintextTlsState(): void
+    {
+        $bundle = ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['tls' => []],
+        );
+
+        $this->assertSame(TlsState::Plaintext, $bundle->tlsState);
+        $this->assertNotNull($bundle->tlsConfig);
+        $this->assertFalse($bundle->tlsConfig->isEnabled());
+    }
+
+    public function testBaseDirOnlyTlsConfigReportsPlaintextTlsState(): void
+    {
+        $bundle = ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['tls' => ['caCertBaseDir' => $this->tempDir]],
+        );
+
+        $this->assertSame(TlsState::Plaintext, $bundle->tlsState);
+        $this->assertNotNull($bundle->tlsConfig);
+        $this->assertFalse($bundle->tlsConfig->isEnabled());
+    }
+
     public function testTlsNonArrayStringThrowsInsteadOfSilentPlaintext(): void
     {
         $this->expectException(InvalidArgumentException::class);
@@ -1441,6 +1549,23 @@ class ConnectionFactoryTest extends TestCase
         $this->assertNotNull($bundle->tlsConfig);
         $this->assertSame(self::CLIENT_CERT_PEM, $bundle->tlsConfig->clientCert);
         $this->assertSame(self::CLIENT_KEY_PEM, $bundle->tlsConfig->clientKey);
+    }
+
+    public function testLegacyMixedClientPairThrowsOneMessage(): void
+    {
+        $certPath = $this->writeTlsFile('client.crt', self::CLIENT_CERT_PEM);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('TLS client certificate and key must be given in the same form');
+
+        ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['tls' => [
+                'caCert' => self::CA_PEM,
+                'clientCert' => $certPath,
+                'clientKey' => self::CLIENT_KEY_PEM,
+            ]],
+        );
     }
 
     private function writeTlsFile(string $name, string $content): string

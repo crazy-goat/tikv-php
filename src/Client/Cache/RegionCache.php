@@ -106,12 +106,6 @@ class RegionCache implements RegionCacheInterface
             return null;
         }
 
-        $entry = $this->entriesById[$node->regionId] ?? null;
-        if (!$entry instanceof RegionEntry) {
-            $this->debugMiss($key);
-            return null;
-        }
-
         if ($this->isExpired($entry)) {
             $this->removeById($entry->region->regionId);
             $this->debugMiss($key);
@@ -164,12 +158,6 @@ class RegionCache implements RegionCacheInterface
             $node = $this->strictPredecessor($node->startKey);
         }
         if (!$node instanceof RegionBoundaryNode) {
-            $this->debugMiss($endKey);
-            return null;
-        }
-
-        $entry = $this->entriesById[$node->regionId] ?? null;
-        if (!$entry instanceof RegionEntry) {
             $this->debugMiss($endKey);
             return null;
         }

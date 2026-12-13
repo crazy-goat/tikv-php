@@ -3,6 +3,182 @@
 Important project decisions in crazy-goat/tikv-php that subagents should
 not silently deviate from.
 
+**Index** — one link per section, in file order.
+
+A new section goes directly below this index, newest first, and its link
+goes at the top of the list. The fixed insertion point is what keeps two
+branches that learn something at the same time from conflicting at the end
+of the file.
+
+<!-- index:start -->
+- [Generated protobuf classes are never part of the stability promise (issue #734)](#generated-protobuf-classes-are-never-part-of-the-stability-promise-issue-734)
+- [The mutation score is enforced nightly, and it is a ratchet too (issue #363)](#the-mutation-score-is-enforced-nightly-and-it-is-a-ratchet-too-issue-363)
+- [`closeChannel()` forces a new connection; eviction does not (issue #717)](#closechannel-forces-a-new-connection-eviction-does-not-issue-717)
+- [Branch naming: `fix/<N>-<kebab-case>` (no `issue-` prefix)](#branch-naming-fixn-kebab-case-no-issue--prefix)
+- [Commit style: `type: subject (#N)`](#commit-style-type-subject-n)
+- [Issues are tracked in version milestones; work proceeds bottom-up](#issues-are-tracked-in-version-milestones-work-proceeds-bottom-up)
+- [Default branch is `master`, direct commits forbidden](#default-branch-is-master-direct-commits-forbidden)
+- [PHPStan level 9, `declare(strict_types=1)` everywhere](#phpstan-level-9-declarestrict_types1-everywhere)
+- [The coverage floor is enforced, and it is a ratchet (issue #362)](#the-coverage-floor-is-enforced-and-it-is-a-ratchet-issue-362)
+- [PHP support: >= 8.2, CI matrix 8.2–8.4](#php-support--82-ci-matrix-8284)
+- [RegionCache superseded-range removal emits no `regionInvalidated` metric; ordered writes use a treap](#regioncache-superseded-range-removal-emits-no-regioninvalidated-metric-ordered-writes-use-a-treap)
+- [Tests are delegated / E2E needs Docker](#tests-are-delegated--e2e-needs-docker)
+- [A test runner that selects nothing must exit non-zero, and the E2E entry point runs the suites one after the other (issue #361)](#a-test-runner-that-selects-nothing-must-exit-non-zero-and-the-e2e-entry-point-runs-the-suites-one-after-the-other-issue-361)
+- [`scan(limit: 0)`'s `maxScanRows` guard is per fetched page, not per row (issue #191)](#scanlimit-0s-maxscanrows-guard-is-per-fetched-page-not-per-row-issue-191)
+- [A scan that hits a cap throws; it never returns a partial range (issue #440)](#a-scan-that-hits-a-cap-throws-it-never-returns-a-partial-range-issue-440)
+- [A PHP-level merge of scan rows is slower than the native `array_unique()` + `sort()` it replaces (issue #302)](#a-php-level-merge-of-scan-rows-is-slower-than-the-native-array_unique--sort-it-replaces-issue-302)
+- [All key ordering goes through `Client\Util\KeyOrder`, enforced by a PHPStan rule (issue #186)](#all-key-ordering-goes-through-clientutilkeyorder-enforced-by-a-phpstan-rule-issue-186)
+- [Region-routing test boundaries must be decimal, not alphabetic (issue #232)](#region-routing-test-boundaries-must-be-decimal-not-alphabetic-issue-232)
+- [Issue #261's inverted region-cache acceptance criterion is not implemented on purpose (issue #261)](#issue-261s-inverted-region-cache-acceptance-criterion-is-not-implemented-on-purpose-issue-261)
+- [Retryability and cache invalidation are two decisions, in two functions (issue #233)](#retryability-and-cache-invalidation-are-two-decisions-in-two-functions-issue-233)
+- [Region errors are classified by their typed oneof, never by their message (issue #444)](#region-errors-are-classified-by-their-typed-oneof-never-by-their-message-issue-444)
+- [`notLeaderOwnedByRetryExecutor` is a call-site property, threaded through every lock-resolution region check (issue #568)](#notleaderownedbyretryexecutor-is-a-call-site-property-threaded-through-every-lock-resolution-region-check-issue-568)
+- [A class of bug gets a seam, a rule and a fixture — not three site patches (issue #180)](#a-class-of-bug-gets-a-seam-a-rule-and-a-fixture--not-three-site-patches-issue-180)
+- [A Raw-mode region boundary is stored bytes, not the key you split at (issue #188)](#a-raw-mode-region-boundary-is-stored-bytes-not-the-key-you-split-at-issue-188)
+- [A key whose region cannot be resolved is an internal error, never a valid outcome (issue #187)](#a-key-whose-region-cannot-be-resolved-is-an-internal-error-never-a-valid-outcome-issue-187)
+- [`batchResolveRegions()` reads the cache first, and a "run" is a provable gap (issue #288)](#batchresolveregions-reads-the-cache-first-and-a-run-is-a-provable-gap-issue-288)
+- [A PD `ResponseHeader.error` is an error even with an empty message, checked at one choke point (issue #234)](#a-pd-responseheadererror-is-an-error-even-with-an-empty-message-checked-at-one-choke-point-issue-234)
+- [Every gRPC call carries a finite deadline, and PD/TSO/lock-resolution time out separately from the store RPCs (issue #260)](#every-grpc-call-carries-a-finite-deadline-and-pdtsolock-resolution-time-out-separately-from-the-store-rpcs-issue-260)
+- [No code path in `src/Client` may derive an infinite gRPC deadline (issue #184)](#no-code-path-in-srcclient-may-derive-an-infinite-grpc-deadline-issue-184)
+- [A non-positive timeout is a configuration error, not a "disabled" spelling (issue #276)](#a-non-positive-timeout-is-a-configuration-error-not-a-disabled-spelling-issue-276)
+- [The ext-grpc channel semantics are verified, not assumed (issue #283)](#the-ext-grpc-channel-semantics-are-verified-not-assumed-issue-283)
+- [The four Percolator invariants of the TxnKV path (issue #182)](#the-four-percolator-invariants-of-the-txnkv-path-issue-182)
+- [A scan's region list is loaded in bounded batches, forwards and backwards (issues #282, #198)](#a-scans-region-list-is-loaded-in-bounded-batches-forwards-and-backwards-issues-282-198)
+- [An unbounded reverse scan fans out like the forward one, but every reverse shrink falls back (issue #555)](#an-unbounded-reverse-scan-fans-out-like-the-forward-one-but-every-reverse-shrink-falls-back-issue-555)
+- [The parallel prewrite reports its aggregated failure, it does not throw it (issue #431, GAP-17)](#the-parallel-prewrite-reports-its-aggregated-failure-it-does-not-throw-it-issue-431-gap-17)
+- [An option the client cannot apply is an error, not a no-op (issue #272)](#an-option-the-client-cannot-apply-is-an-error-not-a-no-op-issue-272)
+- [The transport belongs to whoever created it (issue #407)](#the-transport-belongs-to-whoever-created-it-issue-407)
+- [A client rolls back its live transactions before releasing the transport (issue #226)](#a-client-rolls-back-its-live-transactions-before-releasing-the-transport-issue-226)
+- [The transaction mode is stated explicitly, but `begin()` keeps its pessimistic default (issue #439)](#the-transaction-mode-is-stated-explicitly-but-begin-keeps-its-pessimistic-default-issue-439)
+- [The README project-structure tree is checked by a unit test, not by review (issue #410)](#the-readme-project-structure-tree-is-checked-by-a-unit-test-not-by-review-issue-410)
+- [ScanIterator enforces cursor progress but has no page ceiling (issue #312)](#scaniterator-enforces-cursor-progress-but-has-no-page-ceiling-issue-312)
+- [An empty KvScan batch is re-asked once, outside RetryExecutor (#512)](#an-empty-kvscan-batch-is-re-asked-once-outside-retryexecutor-512)
+- [`composer.lock` is committed and pinned to the lowest PHP (#311)](#composerlock-is-committed-and-pinned-to-the-lowest-php-311)
+- [Resolved transaction statuses are cached, FIFO, 2048, final outcomes only (#428)](#resolved-transaction-statuses-are-cached-fifo-2048-final-outcomes-only-428)
+- [An errored `CheckTxnStatus` response is not a status (#224)](#an-errored-checktxnstatus-response-is-not-a-status-224)
+- [Atomic mode and plain writes use different TiKV paths (#399)](#atomic-mode-and-plain-writes-use-different-tikv-paths-399)
+- [Opportunistic primary-lock heartbeat: pessimistic only, every lock TTL is `uptime + TTL`, no timer (#429)](#opportunistic-primary-lock-heartbeat-pessimistic-only-every-lock-ttl-is-uptime--ttl-no-timer-429)
+- [The idle sweep touches the returned channel before it sweeps, and `reapIdleChannels()` is public on the clients (#277)](#the-idle-sweep-touches-the-returned-channel-before-it-sweeps-and-reapidlechannels-is-public-on-the-clients-277)
+- [The batch deadline is finite by default (#275)](#the-batch-deadline-is-finite-by-default-275)
+- [Transaction size limits are opt-in, request batching is on by default (#430)](#transaction-size-limits-are-opt-in-request-batching-is-on-by-default-430)
+- [`is_first_lock` belongs to the batch that holds the primary lock (#225)](#is_first_lock-belongs-to-the-batch-that-holds-the-primary-lock-225)
+- [Reversed RawKV ranges are rejected before any RPC (#343)](#reversed-rawkv-ranges-are-rejected-before-any-rpc-343)
+- [Reverse scan has no +infinity upper-bound sentinel (RAW-09, #194)](#reverse-scan-has-no-infinity-upper-bound-sentinel-raw-09-194)
+- [Rollback KeyErrors fail closed; only `txn_not_found` / `txn_lock_not_found` are success (#559)](#rollback-keyerrors-fail-closed-only-txn_not_found--txn_lock_not_found-are-success-559)
+- [Resource-control E2E observation limit (issue #427)](#resource-control-e2e-observation-limit-issue-427)
+- [A CAS transport failure is indeterminate only after the request is sent (issue #537)](#a-cas-transport-failure-is-indeterminate-only-after-the-request-is-sent-issue-537)
+- [SST ingest retry budget is per region group (issue #197)](#sst-ingest-retry-budget-is-per-region-group-issue-197)
+- [Compose ports bind to loopback, not `0.0.0.0` (issue #318, SEC-15)](#compose-ports-bind-to-loopback-not-0000-issue-318-sec-15)
+- [gRPC receive limit defaults to 64 MB, not the core's 4 MB (SEC-16, issue #319)](#grpc-receive-limit-defaults-to-64-mb-not-the-cores-4-mb-sec-16-issue-319)
+- [`TlsConfig` does not try to scrub credentials (SEC-12, issue #315)](#tlsconfig-does-not-try-to-scrub-credentials-sec-12-issue-315)
+- [Workflows pin actions by commit SHA (issue #316, SEC-13)](#workflows-pin-actions-by-commit-sha-issue-316-sec-13)
+- [Resolved-lock tracking lives on the per-transaction LockResolver (issue #432, GAP-18)](#resolved-lock-tracking-lives-on-the-per-transaction-lockresolver-issue-432-gap-18)
+<!-- index:end -->
+
+## Generated protobuf classes are never part of the stability promise (issue #734)
+
+`src/Proto/` is regenerated with every protobuf bump and is excluded from
+lint, so a generated class cannot carry a promise the library is able to
+keep. A public property of a promised class is therefore typed with a
+library-owned value object, never with a generated message.
+
+`RegionException::$notLeader` is the case that forced the rule: it exposed
+`Errorpb\NotLeader` directly. It now carries `Exception\NotLeaderHint`
+(`regionId`, `leaderPeerId`, `leaderStoreId`), and the conversion from the
+oneof payload lives in `RegionException::fromRegionError()`. When another
+region-error payload becomes part of the promised surface, wrap it the same
+way instead of adding the generated class to the policy.
+
+## The mutation score is enforced nightly, and it is a ratchet too (issue #363)
+
+The second quality gate, next to the coverage floor, is the **mutation score** (MSI) measured by
+Infection. It lives in `infection.json` as `minMsi` and `minCoveredMsi`, both currently 72, and is
+applied by `composer mutation` (add `--show-mutations`, via `composer mutation:show`, to see the
+survivors). The scope is deliberately narrow — `src/Client/TxnKv/` and `src/Client/Region/` — so a
+run still finishes in tens of minutes even though every mutant re-runs the covering test file.
+
+Three decisions are worth keeping:
+
+1. **Mutation testing is a nightly ratchet, not a pull-request gate.** It runs from
+   `.github/workflows/mutation.yml` on a schedule and on demand, never on a pull request: a
+   mutation run is slow and non-deterministic enough in wall-clock time that it would dominate the
+   `ci-ok` gate, while the score only matters when it *drops*. A pull request that lowers the score
+   is caught by the next nightly run. `ci-ok` stays fast and deterministic.
+2. **The threshold is below the measurement, never above it.** Like the coverage floor,
+   `minMsi`/`minCoveredMsi` are set a little under the measured score and only move up. They are
+   the regression guard, not a target for a specific change.
+3. **The Infection constraint tracks the newest release that still supports PHP 8.2.** It is
+   `^0.32.6`: 0.32.7 was the first release to raise its own requirement to PHP `^8.3` (and every
+   later line kept it), so the constraint moves only when the project drops 8.2 (see the
+   PHP-support entry below). The current pin is therefore a floor imposed by the supported PHP
+   range, not by choice, and 0.32.6 also replaces the deprecated `SplObjectStorage::contains()`
+   call, so the notice that 0.31 printed on PHP 8.5 is gone.
+
+The report is uploaded as the `infection-report` artifact (`infection.log`, `infection-summary.log`)
+with `actions/upload-artifact`, on every run (`if: always()`) so a failed run still leaves the
+survivors behind.
+
+## `closeChannel()` forces a new connection; eviction does not (issue #717)
+
+`RetryExecutor::closeBrokenChannel()` calls `GrpcClient::closeChannel()` after
+an `UNAVAILABLE` transport error, with the expectation that the retry runs on
+a fresh connection. It did not: `closeChannel()` only dropped the PHP handle,
+and the next `getChannel()` resolved to the same persistent entry — the same
+`grpc_channel` and the same TCP connection that had just failed.
+
+The fix has to reset **two** layers, because a new `grpc_channel` does not
+imply a new connection. Verified against grpc 1.83.0:
+
+- ext-grpc layer (`src/php/ext/grpc/channel.c`): `force_new` is read from the
+  same options array as `credentials`, before the channel-arguments hash is
+  built. It is one of the three keys the extension excludes from that hash
+  (`credentials`, `force_new`, `grpc_target_persist_bound`), so setting it
+  does not change the persistent key. With it the extension calls
+  `grpc_channel_create()` directly and never inserts the channel into the
+  persistent table; existing channels are untouched — the extension's own
+  docblock says "This will not affect existing channels".
+- gRPC core layer (`src/core/client_channel/client_channel.cc`,
+  `GetSubchannelPool()`): `grpc_channel_create()` builds a `ClientChannel`,
+  whose subchannel — the owner of the TCP connection — comes from a
+  `LocalSubchannelPool` only when `GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL`
+  (`grpc.use_local_subchannel_pool`) is set; otherwise from
+  `GlobalSubchannelPool::instance()`, which "shares subchannels among
+  channels" (`include/grpc/impl/channel_arg_names.h` documents the default as
+  false). The persistent table still holds the failed channel, so its
+  subchannel stays alive in the global pool and the `force_new` channel finds
+  it: the retry lands on the same TCP connection.
+
+The replacement therefore sets both `'force_new' => true` and
+`'grpc.use_local_subchannel_pool' => 1`. Measured in the `php-test` container
+(grpc 1.83.0) with a plain `stream_socket_server` and a count of
+`stream_socket_accept()`s:
+
+| scenario | accepted TCP connections |
+|---|---|
+| persistent channel, close handle, plain re-create | 1 (warm connection reused) |
+| failed persistent channel still held, replacement `force_new` only | 1 |
+| `force_new` only, old channel destroyed | 2 (not the retry situation) |
+| old persistent channel held, replacement `force_new` + local pool | 2 |
+| `GrpcClient`: `getChannel()` → `closeChannel()` → `getChannel()` | 2 |
+
+The last row is now
+`tests/Unit/Grpc/GrpcClientForceReconnectTest::testTheRetryAfterCloseChannelOpensASecondTcpConnection()`,
+which counts accepts itself: dropping the local-pool argument makes it fail
+with 1 instead of 2. The `channelFactory` seam additionally pins the option
+array, and the idle/LRU case pins that both options are absent there.
+
+Why not use the pair everywhere: both pools are the cross-request connection
+reuse the long-lived transport exists for. An idle or LRU eviction drops a
+*healthy* handle and should keep resolving to the warm channel and
+connection; only `closeChannel()` carries the "this connection is broken"
+meaning, and it is the retry path's only caller. The distinction is stated on
+`GrpcClientInterface::closeChannel()` / `::reapIdleChannels()`.
+
+This slightly narrows the earlier #283 decision ("`force_new` was rejected"):
+that rejection was about isolating two clients, a hazard that does not exist.
+Using it to replace a *known-broken* connection is a different question with
+the opposite answer.
+
 ## Branch naming: `fix/<N>-<kebab-case>` (no `issue-` prefix)
 
 Feature branches use `fix/<NUMBER>-<short-description>` (preferred), or
@@ -54,7 +230,7 @@ Three decisions are worth keeping:
    `phpunit.xml` excludes the generated `src/Proto` classes from the `<source>` set. They are
    ~62 % of the executable lines of `src/`, they are not written by hand and nobody writes tests
    for them, so counting them would make the floor measure the generated code instead of the
-   client (the same tree measures 42 % with them and 87 % without). The issue's own baselines
+   client (the same tree measures 42 % with them). The issue's own baselines
    (58.4 % for `Unit`, 70.2 % for `Unit` + `Grpc`) are only reproducible on this metric — measured
    on the audit-time tree (2026-08-08) the whole-tree numbers were 14.6 % and 18.3 %.
 2. **The floor is checked in the existing `grpc-unit-tests` job, not in a new one.** That job
@@ -62,16 +238,21 @@ Three decisions are worth keeping:
    produce one report covering the whole client; the `unit-tests` matrix keeps running the `Unit`
    suite on every PHP version without coverage, so the matrix is not slowed down.
 3. **The threshold is below the measurement, never above it.** A floor above the current coverage
-   fails the build immediately; the shipped floor is 87.0 %, set against a measured 87.6 % (PCOV,
-   PHP 8.4 — the measurement moves with the tree, the floor only moves up). PCOV and Xdebug measure
+   fails the build immediately; the shipped floor is set a little below the measured coverage
+   (PCOV, PHP 8.4 — the measurement moves with the tree, the floor only moves up), and
+   `bin/check-coverage.php` prints the value it applied. PCOV and Xdebug measure
    the same metric within a few tenths of a point (0.3 points apart on the tree the floor was set
    on), so the same floor holds whichever driver a contributor has installed.
 
 The floor is deliberately *not* a quality target for new code: it is a regression guard. A change
 that drops the coverage fails CI until either the missing tests are added or the floor is
 explicitly lowered — and lowering it is a visible act, because the value lives in
-`bin/check-coverage.php` and `tests/Unit/Bin/CoverageFloorCheckTest.php` reads it back from there
-(a report a tenth of a point below it has to fail).
+`bin/check-coverage.php` and nothing else restates it: the check prints the floor it applied, and
+`tests/Unit/Bin/CoverageFloorCheckTest.php` reads the constant back and drives the check with it.
+That test therefore pins the comparison (a report a tenth of a point below the floor has to fail),
+not the value: every fixture is derived from the constant, so raising or lowering it — one-decimal
+steps included — keeps the suite green, and the ratchet is this documented convention plus a
+visible diff, not a machine check.
 
 ## PHP support: >= 8.2, CI matrix 8.2–8.4
 
@@ -948,12 +1129,14 @@ The decisions that follow:
    (`tests/Unit/Grpc/GrpcClientChannelIsolationTest.php`), so a future
    extension that turns `close()` into a destroy fails the suite instead of
    silently breaking a second client.
-3. **Document what the API does, not what it promises.** `closeChannel()`
-   drops the cached handle but does not force a reconnect (the persistent
-   entry survives, so the next call reuses the same underlying channel and
-   the same TCP connection), and `close()` does not release the TCP
-   connection (the persistent entry keeps it warm until the process ends).
-   Both are now stated as they are.
+3. **Document what the API does, not what it promises.** `close()` does not
+   release the TCP connection (the persistent entry keeps it warm until the
+   process ends). `closeChannel()` first documented the same non-effect, but
+   the retry path closed a channel after a transport error *expecting* a
+   reconnect, so the transport now creates the replacement channel with
+   `'force_new' => true` and `'grpc.use_local_subchannel_pool' => 1` (issue
+   #717 — see the next section; either option alone reuses the old TCP
+   connection). The idle and LRU evictions still reuse both pools.
 
 The ownership model that answers "who closes what" — a transport belongs to
 whoever created it, `options['grpcClient']` injects a borrowed one, and the
@@ -1178,7 +1361,7 @@ to be unambiguous, and the answer is not "whoever calls `close()`":
    `close()` and in the destructor. `ownsGrpcClient: true` / `ownsPdClient:
    true` transfers ownership (issue #204). `TxnKvClient` still defaults
    `ownsGrpcClient` to `true` and closes its PD client unconditionally, pending
-   a follow-up issue.
+   the follow-up issue #990.
 
 The rule is published in three places, and a reader of any one of them has to
 find the same answer: `GrpcClientInterface::close()` (the API contract), the
@@ -1564,10 +1747,10 @@ Two different failure modes share one issue, and they get two different defaults
    primary batch carries `use_async_commit` and the secondaries list, and it is prewritten last.
 5. **Size function:** a prewrite mutation is key length + value length, a commit key is key
    length. Request framing, `Context`, `primary_lock` and the async `secondaries` list are
-   deliberately excluded, matching the payload TiKV's `RaftEntryTooLarge` guard measures; an
-   async primary prewrite can therefore exceed the budget, and a single item larger than the
-   limit still forms its own batch so the server rejects it instead of the client silently
-   dropping it.
+   deliberately excluded: the bound covers only the key/value payload, not the full raft entry
+   that TiKV's `RaftEntryTooLarge` guard measures. An async primary prewrite can therefore
+   exceed the budget, and a single item larger than the limit still forms its own batch so the
+   server rejects it instead of the client silently dropping it.
 
 ## `is_first_lock` belongs to the batch that holds the primary lock (#225)
 
