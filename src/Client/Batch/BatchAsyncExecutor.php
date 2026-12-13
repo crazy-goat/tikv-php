@@ -8,6 +8,7 @@ use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
+use CrazyGoat\TiKV\Client\Observability\DebugLogging;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -22,11 +23,24 @@ final readonly class BatchAsyncExecutor
     public const DEFAULT_MAX_CONCURRENCY = 16;
 
     /**
+     * Whether this executor emits its debug records at all.
+     *
+     * A batch logs its start, every completed region and its end; the
+     * context of a completed region is built by `logContext()` for every
+     * slot. A logger that discards the record makes that work pointless, so
+     * {@see DebugLogging} asks the logger once, at construction (issue
+     * #715). Reconfigure the logger before the client is built — see
+     * `docs/configuration.md`.
+     */
+    private bool $debugEnabled;
+
+    /**
      * @param LoggerInterface $logger PSR-3 logger
      */
     public function __construct(
         private LoggerInterface $logger = new NullLogger(),
     ) {
+        $this->debugEnabled = DebugLogging::handlesDebug($logger);
     }
 
     /**
@@ -109,10 +123,12 @@ final readonly class BatchAsyncExecutor
     ): array {
         $totalRegions = count($regionCalls);
 
-        $this->logger->debug('Starting parallel batch execution', [
-            'totalRegions' => $totalRegions,
-            'deadlineMs' => $deadlineMs,
-        ]);
+        if ($this->debugEnabled) {
+            $this->logger->debug('Starting parallel batch execution', [
+                'totalRegions' => $totalRegions,
+                'deadlineMs' => $deadlineMs,
+            ]);
+        }
 
         $startTimeMs = $deadlineMs > 0 ? (int) (microtime(true) * 1000) : 0;
 
@@ -186,7 +202,9 @@ final readonly class BatchAsyncExecutor
 
                 try {
                     $results[$slot] = $this->awaitValue($future);
-                    $this->logger->debug('Region completed successfully', $this->logContext($slot, $labels));
+                    if ($this->debugEnabled) {
+                        $this->logger->debug('Region completed successfully', $this->logContext($slot, $labels));
+                    }
                 } catch (TiKvException $e) {
                     $errors[$slot] = $e;
                     $this->logger->warning('Region failed', $this->logContext($slot, $labels) + [
@@ -211,10 +229,12 @@ final readonly class BatchAsyncExecutor
             throw new BatchPartialFailureException($errors, $totalRegions, $results, $labels);
         }
 
-        $this->logger->debug('Parallel batch execution completed', [
-            'totalRegions' => $totalRegions,
-            'deadlineMs' => $deadlineMs,
-        ]);
+        if ($this->debugEnabled) {
+            $this->logger->debug('Parallel batch execution completed', [
+                'totalRegions' => $totalRegions,
+                'deadlineMs' => $deadlineMs,
+            ]);
+        }
 
         return $results;
     }
@@ -260,9 +280,39 @@ final readonly class BatchAsyncExecutor
      *                                                      {@see self::executeParallel()}
      *                                                      (issue #285,
      *                                                      GRPC-26)
+     * @param (\Closure(): void)|null       $ensureOpen     invoked before every
+     *                                                      window is dispatched
+     *                                                      (issue #783). A
+     *                                                      throwable it raises
+     *                                                      (e.g.
+     *                                                      ClientClosedException)
+     *                                                      propagates unchanged and
+     *                                                      skips all later windows;
+     *                                                      it is never folded into
+     *                                                      {@see BatchPartialFailureException}
+     * @param (\Closure(): void)|null       $onWindowSettled invoked after each
+     *                                                   window settles (success
+     *                                                   or, with
+     *                                                   $continueOnFailure, a
+     *                                                   partial failure); lets
+     *                                                   the caller heartbeat or
+     *                                                   otherwise refresh state
+     *                                                   between windows instead
+     *                                                   of only after the whole
+     *                                                   fan-out (issue #789)
+     * @param bool                          $continueOnFailure when true, a
+     *                                                   partial failure does not
+     *                                                   stop dispatch: later
+     *                                                   windows still run and
+     *                                                   one aggregate exception
+     *                                                   names every failure
+     *                                                   (issue #789)
      * @return array<int, mixed> results keyed by the original fan-out slot
      * @throws BatchPartialFailureException   If any region fails
      * @throws BatchDeadlineExceededException If $deadlineMs > 0 and dispatch+wait exceeds it
+     * @throws \CrazyGoat\TiKV\Client\Exception\ClientClosedException When
+     *         $ensureOpen raises it before a window is dispatched; no later
+     *         window runs and the exception is not wrapped
      * @throws \InvalidArgumentException      If $maxConcurrency < 1
      */
     public function executeParallelCapped(
@@ -270,6 +320,9 @@ final readonly class BatchAsyncExecutor
         int $maxConcurrency = self::DEFAULT_MAX_CONCURRENCY,
         int $deadlineMs = TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS,
         array $labels = [],
+        ?\Closure $ensureOpen = null,
+        ?\Closure $onWindowSettled = null,
+        bool $continueOnFailure = false,
     ): array {
         if ($maxConcurrency < 1) {
             throw new \InvalidArgumentException(sprintf(
@@ -284,7 +337,16 @@ final readonly class BatchAsyncExecutor
 
         $startTimeMs = $deadlineMs > 0 ? (int) (microtime(true) * 1000) : 0;
         $results = [];
+        /** @var array<int, TiKvException> $allErrors */
+        $allErrors = [];
         foreach (array_chunk($regionCalls, $maxConcurrency, true) as $window) {
+            // Re-check the owner's lifecycle before starting a new window: a
+            // close() while the previous window was in flight must not let
+            // this multi-window fan-out open new RPCs (issue #783).
+            if ($ensureOpen instanceof \Closure) {
+                $ensureOpen();
+            }
+
             // One budget for ALL windows: each window gets what is left, so
             // N windows cannot stretch the batch to N times the deadline.
             $windowDeadlineMs = $deadlineMs;
@@ -309,6 +371,26 @@ final readonly class BatchAsyncExecutor
 
             try {
                 $windowResults = $this->executeParallel($window, $windowDeadlineMs, $labels);
+            } catch (BatchPartialFailureException $e) {
+                if (!$continueOnFailure) {
+                    throw $e;
+                }
+
+                // Collect this window's failures and keep dispatching: the
+                // caller asked for whole-fan-out aggregation (issue #789),
+                // so the aggregate below names every failed call, with the
+                // successful regions' results preserved alongside.
+                foreach ($e->getRegionErrors() as $slot => $error) {
+                    $allErrors[$slot] = $error;
+                }
+                foreach ($e->getPartialResults() as $slot => $result) {
+                    $results[$slot] = $result;
+                }
+                if ($onWindowSettled instanceof \Closure) {
+                    $onWindowSettled();
+                }
+
+                continue;
             } catch (BatchDeadlineExceededException $e) {
                 // The inner exception speaks for one window and for the
                 // remaining budget. Report the configured deadline, the total
@@ -329,6 +411,13 @@ final readonly class BatchAsyncExecutor
             foreach ($windowResults as $regionId => $result) {
                 $results[$regionId] = $result;
             }
+            if ($onWindowSettled instanceof \Closure) {
+                $onWindowSettled();
+            }
+        }
+
+        if ($allErrors !== []) {
+            throw new BatchPartialFailureException($allErrors, count($regionCalls), $results, $labels);
         }
 
         return $results;
