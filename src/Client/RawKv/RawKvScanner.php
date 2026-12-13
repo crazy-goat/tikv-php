@@ -2019,7 +2019,9 @@ final readonly class RawKvScanner
         // Enumerate regions up-front (dispatch phase) so the cache is warm
         // for every sub-range send; this mirrors scan()'s outer loop. The
         // regions are loaded in bounded batches (issue #282), so no single
-        // PD response holds every region of the range.
+        // PD response holds every region of the range. The whole list is
+        // still materialised before dispatch — the documented batchScan
+        // limitation of issue #672 (see docs/advanced.md).
         $regions = $this->resolveScanRegions($startKey, $endKey, RegionScanBatch::MAX_REGIONS);
 
         $segments = [];
