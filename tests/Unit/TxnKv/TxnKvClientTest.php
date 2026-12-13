@@ -920,6 +920,55 @@ class TxnKvClientTest extends TestCase
         $client->begin(['lockWaitTimeMs' => -1]);
     }
 
+    public function testBeginRejectsUnknownPriority(): void
+    {
+        $client = new TxnKvClient(
+            $this->createMock(PdClientInterface::class),
+            $this->createMock(GrpcClientInterface::class),
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); 5 given",
+        );
+        $client->begin(['priority' => 5]);
+    }
+
+    public function testBeginRejectsNonIntPriority(): void
+    {
+        $client = new TxnKvClient(
+            $this->createMock(PdClientInterface::class),
+            $this->createMock(GrpcClientInterface::class),
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2)",
+        );
+        $client->begin(['priority' => 'high']); // @phpstan-ignore argument.type
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function acceptedPriorityProvider(): iterable
+    {
+        yield 'Normal' => [0];
+        yield 'Low' => [1];
+        yield 'High' => [2];
+    }
+
+    #[DataProvider('acceptedPriorityProvider')]
+    public function testBeginAcceptsEveryCommandPriValue(int $priority): void
+    {
+        $client = new TxnKvClient(
+            $this->createMock(PdClientInterface::class),
+            $this->createMock(GrpcClientInterface::class),
+        );
+
+        $txn = $client->begin(['priority' => $priority]);
+
+        $property = new \ReflectionProperty(Transaction::class, 'priority');
+        $this->assertSame($priority, $property->getValue($txn));
+    }
     public function testClientWideLockWaitTimeIsInheritedByBegin(): void
     {
         $pdClient = $this->createMock(PdClientInterface::class);

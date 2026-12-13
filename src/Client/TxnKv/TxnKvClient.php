@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Client\TxnKv;
 
 use Closure;
+use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
@@ -897,7 +898,7 @@ final class TxnKvClient
         $this->ensureOpen();
 
         $pessimistic = (bool) ($options['pessimistic'] ?? true);
-        $priority = (int) ($options['priority'] ?? 0);
+        $priority = self::resolvePriority($options);
         $resourceControl = $this->resourceControl->withOverrides(
             ResourceControl::fromOptions($options, 'begin() options'),
         );
@@ -1165,6 +1166,36 @@ final class TxnKvClient
      *
      * @param array<string, mixed> $options
      */
+    /**
+     * Resolve the 'priority' begin() option onto the Kvrpcpb CommandPri
+     * enum (issue #667). The generated enum setter accepts any int since
+     * google/protobuf 5, so an unknown value would reach TiKV on the wire;
+     * reject anything but Normal|Low|High here.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolvePriority(array $options): int
+    {
+        if (!array_key_exists('priority', $options)) {
+            return CommandPri::Normal;
+        }
+
+        $value = $options['priority'];
+        if (!is_int($value)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); %s given",
+                get_debug_type($value),
+            ));
+        }
+        if (!in_array($value, [CommandPri::Normal, CommandPri::Low, CommandPri::High], true)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); %d given",
+                $value,
+            ));
+        }
+
+        return $value;
+    }
     private function resolveEnableFlag(array $options, string $key): bool
     {
         if (!array_key_exists($key, $options)) {
