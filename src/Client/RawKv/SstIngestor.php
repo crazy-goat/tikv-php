@@ -534,8 +534,24 @@ final readonly class SstIngestor
             throw new RegionException('SST Write', 'No SST metas returned from write');
         }
 
-        // Ingest each SST.
+        // Ingest each SST. The server echoes the column family it wrote;
+        // a mismatch means the file on the store is not the one this call
+        // built. Refuse it here as a RegionException so the per-region
+        // partial-failure aggregation keeps the applied-region list,
+        // instead of letting the API V2 transformer reject the echoed
+        // meta with a plain InvalidArgumentException after the write
+        // already landed (issue #718).
+        $expectedCf = $columnFamily !== '' ? $columnFamily : 'default';
         foreach ($writtenMetas as $writtenMeta) {
+            $echoedCf = $writtenMeta->getCfName();
+            if ($echoedCf !== '' && $echoedCf !== $expectedCf) {
+                throw new RegionException('SST Write', sprintf(
+                    'Server returned an SST meta for column family "%s", expected "%s"',
+                    $echoedCf,
+                    $expectedCf,
+                ));
+            }
+
             $this->ingestSst($address, $region, $writtenMeta);
         }
     }

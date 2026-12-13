@@ -89,7 +89,9 @@ final class ApiV2MessageTransformerTest extends TestCase
         $put->setCf('default');
         $encodedPut = $transformer->transformRequest($put, 'tikvpb.Tikv');
         $this->assertInstanceOf(RawPutRequest::class, $encodedPut);
-        $this->assertSame('default', $encodedPut->getCf());
+        // The Raw cf spelling is normalized back to the empty field: an
+        // explicit "default" on the V2 wire is unproven (issue #718 review).
+        $this->assertSame('', $encodedPut->getCf());
 
         $meta = new SSTMeta();
         $meta->setCfName('default');

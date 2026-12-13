@@ -339,5 +339,14 @@ final readonly class ApiV2MessageTransformer
                 $configured,
             ));
         }
+
+        // Normalize the Raw cf spelling back to the empty field the API V2
+        // path used before 'default' was accepted: TiKV's V2 Raw path keys
+        // off the empty value, and an explicit "default" on the wire is an
+        // unproven spelling there (issue #718). The SST meta keeps its
+        // explicit name, which the import API requires.
+        if ($cf === 'default' && method_exists($message, 'setCf')) {
+            $message->setCf('');
+        }
     }
 }

@@ -1870,7 +1870,8 @@ final class RawKvClient
         // transport would flap every store through import mode first
         // (issue #718).
         if (
-            $this->codec instanceof CodecV2
+            ($this->codec instanceof CodecV2
+                || ($this->grpc instanceof ApiV2GrpcClient && $this->grpc->isApiV2Enabled()))
             && $this->columnFamily !== ''
             && $this->columnFamily !== 'default'
         ) {

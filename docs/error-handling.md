@@ -332,7 +332,7 @@ only the timing it produces differs.
 | `RawKvClient::compareAndSwap()` | **No** | **No** | See [The CAS and putIfAbsent retry hazard](#the-cas-and-putifabsent-retry-hazard) |
 | `RawKvClient::putIfAbsent()` | **No** | **No** | The same call as `compareAndSwap()` with `previous_not_exist = true` — see [The CAS and putIfAbsent retry hazard](#the-cas-and-putifabsent-retry-hazard) |
 | `RawKvClient::setAtomicForCAS()`, `RawKvClient::isAtomicForCAS()` | Yes | Yes | Client-local flag; no cluster state is touched |
-| `RawKvClient::setColumnFamily()`, `RawKvClient::getColumnFamily()` | Yes | Yes | Client-local setting; no cluster state is touched. On an API V2 client the next request with a non-empty value throws `InvalidArgumentException` (API V2 supports only the keyspace default column family) |
+| `RawKvClient::setColumnFamily()`, `RawKvClient::getColumnFamily()` | Yes | Yes | Client-local setting; no cluster state is touched. On an API V2 client the next request with a value other than `''` or `'default'` throws `InvalidArgumentException` (API V2 supports only the keyspace default column family) |
 | `RawKvClient::create()`, `RawKvClient::close()` | Yes | Yes | `create()` validates the options (`InvalidArgumentException` on a bad option) and, with `apiVersion => 2`, reads PD to resolve the keyspace — on the default V1 path it does not contact PD at all. `close()` is idempotent — a second call does nothing |
 | `RawKvClient::getClusterId()`, `RawKvClient::healthCheck()` | Yes | Yes | A local accessor and a read-only PD probe; no user data is touched. Both throw `ClientClosedException` after `close()` |
 | `RawKvClient::getMetrics()` | Yes | Yes | Pure accessor |
