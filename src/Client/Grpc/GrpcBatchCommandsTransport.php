@@ -57,6 +57,11 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
                 ),
                 $responses,
             );
+        } catch (\InvalidArgumentException $e) {
+            // A request-shape rejection (e.g. the API V2 column-family guard,
+            // issue #718) is not a stream failure: the stream stays healthy
+            // and the caller must see the configuration error as-is.
+            throw $e;
         } catch (\Throwable $e) {
             // Dead stream (closed by the peer, deadline fired, transport
             // error) — drop it so the next exchange re-opens one.
