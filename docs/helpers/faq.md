@@ -2232,7 +2232,7 @@ rector's dry run demanded `private function` (non-static) and
 `$this->helper()` call sites — `PrivatizeFinalClassMethodRector` treats
 private static methods in final classes as removable indirection. Match the
 existing test-helper style (instance methods) instead of fighting rector.
-Also remember `composer lint` = phpcs + phpstan + rector dry-run: a lint
+Also remember `composer lint` = php-cs-fixer + phpstan + rector dry-run: a lint
 failure in a test file can come from rector, not phpcs/phpstan.
 
 ## Pooling TSO timestamps: keep the low-res path off the pool, and bound the pool by our own clock (#292)
