@@ -19,6 +19,7 @@ use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClient;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -63,6 +64,30 @@ class ConnectionFactoryTest extends TestCase
         $bundle = ConnectionFactory::create(['127.0.0.1:2379']);
 
         $this->assertNull($bundle->allowedStorePorts);
+    }
+
+    public function testEmptyStringEndpointIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 0 must be a non-empty string');
+
+        ConnectionFactory::create(['']);
+    }
+
+    public function testNullEndpointIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 0 must be a non-empty string');
+
+        ConnectionFactory::create([null]);
+    }
+
+    public function testInvalidEndpointAfterAValidOneIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('PD endpoint at index 1 must be a non-empty string');
+
+        ConnectionFactory::create(['pd:2379', '']);
     }
 
     public function testApiVersionRejectsUnsupportedValue(): void
@@ -721,7 +746,7 @@ class ConnectionFactoryTest extends TestCase
 
         $this->assertNotNull($bundle->slowLogConfig);
         $this->assertSame(0, $bundle->slowLogConfig->readThresholdMs);
-        $this->assertSame(0, $bundle->slowLogConfig->getThreshold('read'));
+        $this->assertSame(0, $bundle->slowLogConfig->getThreshold(SlowLogOperation::Read));
         // The other operations keep their own defaults.
         $this->assertSame(200, $bundle->slowLogConfig->writeThresholdMs);
     }

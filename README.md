@@ -24,8 +24,26 @@ make example
 
 ## Installation
 
+The package is not published on Packagist yet, so Composer has to be told
+where to find it. Add the repository to the `repositories` section of your
+project's `composer.json`:
+
+```json
+{
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/crazy-goat/tikv-php"
+        }
+    ]
+}
+```
+
+Then require the package, using the constraint from
+[Which version to require](#which-version-to-require):
+
 ```bash
-composer require crazy-goat/tikv-client
+composer require crazy-goat/tikv-client:~0.14.0
 ```
 
 The client speaks gRPC through the **`ext-grpc`** PHP extension, so the
@@ -128,8 +146,8 @@ migration note and needs no version bump of its own.
 
 ### Which version to require
 
-The current release is **v0.14.0**. Require the exact version, or allow patch
-releases inside the current minor line only:
+The current release is **v0.14.0**. Allow patch releases inside the current
+minor line only:
 
 ```json
 {
@@ -139,9 +157,9 @@ releases inside the current minor line only:
 }
 ```
 
-`~0.14.0` (equivalently `^0.14.0` or `0.14.*`) resolves to `>=0.14.0 <0.15.0`, so
-it never pulls `0.15.0` — and therefore never pulls a breaking change. Use
-`"0.14.0"` instead when you want a reproducible build.
+That constraint resolves to `>=0.14.0 <0.15.0`, so it never pulls `0.15.0` — and
+therefore never pulls a breaking change. Use `"0.14.0"` instead when you want a
+reproducible build.
 
 Avoid the constraints that *do* admit the next minor: `^0`, `0.*`, `*` and
 `~0.14` all resolve to a range that includes `0.15.0` and every later release.
@@ -166,7 +184,7 @@ that keeps existing, correct code working.
 | `RawKv\CasResult`, `RawKv\ChecksumResult`, `RawKv\KeyTtl` | the result DTOs of `compareAndSwap()`, `checksum()` and `getKeyTTLResult()` |
 | `RawKv\ScanIterator` | the iterator returned by `scanIterator()` and `scanPrefixIterator()` |
 | `TxnKv\TransactionStatus` | the enum returned by `Transaction::getStatus()` |
-| `Exception\*` | `TiKvException` and every subclass, plus `InvalidArgumentException` (which extends PHP's `\InvalidArgumentException`, not `TiKvException`) |
+| `Exception\*` | `TiKvException` and every subclass, `NotLeaderHint` (the value object behind `RegionException::$notLeader`), plus `InvalidArgumentException` (which extends PHP's `\InvalidArgumentException`, not `TiKvException`) |
 | `TxnKv\Exception\*` | the seven transaction exceptions: `DeadlockException`, `LockWaitTimeoutException`, `TransactionConflictException`, `TransactionTooLargeException`, `TxnAbortedByGcException`, `TxnRetryableException`, `UndeterminedCommitException` |
 | `Retry\RetryBudgetExhaustedException` | thrown when the internal retry budget is exhausted |
 | `Retry\ErrorKind` | the enum behind `RegionException::$errorKind` — the typed variant of a region error |
@@ -180,10 +198,10 @@ that keeps existing, correct code working.
 | `Region\ReplicaReadMode`, `Region\ReplicaReadPolicy` | the values you pass as `options['replicaRead']` |
 | the documented `options[]` keys | every key documented in the [configuration guide](docs/configuration.md) — `tls`, `timeout`, `metrics`, `tracer`, `apiVersion`, `keyspace`, `replicaRead`, `batchCommands`, `maxScanRows`, `maxConcurrency`, `tsoPoolSize`, … |
 
-The namespaces above are relative to `CrazyGoat\TiKV\Client\`. One class
-outside that namespace is part of the promise as well:
-`CrazyGoat\Proto\Errorpb\NotLeader`, the message behind
-`RegionException::$notLeader`.
+The namespaces above are relative to `CrazyGoat\TiKV\Client\`. No generated
+protobuf or gRPC class is part of the promise: a message such as
+`Errorpb\NotLeader` reaches consumers only through a library-owned value
+object (`Exception\NotLeaderHint` for `RegionException::$notLeader`).
 
 ### Internal
 
@@ -215,8 +233,8 @@ of the contract.
   `Retry\ErrorKind`, which the table above covers: `Retry\Backoff`,
   `Retry\BackoffType`, `Retry\ErrorClassifier`, `Retry\RetryBudget`,
   `Retry\RetryExecutor` and `Retry\RetryVerdict`;
-- the generated protobuf and gRPC classes under `src/Proto/` — except
-  `Errorpb\NotLeader`, which the promise covers.
+- the generated protobuf and gRPC classes under `src/Proto/` — no generated
+  class is part of the promise.
 
 The advanced extension points — `Retry\RetryExecutor`,
 `Retry\RetryVerdict` and `Retry\BackoffType` in
@@ -471,7 +489,9 @@ second `commit()` throws `InvalidStateException`. Start a new one instead.
 `TxnKvClient::create()` accepts the same `tls`, `timeout` and `metrics`
 options as `RawKvClient`, plus `retryDeadlineMs` (the wall-clock bound on one
 transaction's internal retry loop, default
-`Transaction::DEFAULT_RETRY_DEADLINE_MS`), `gcSafePointValidation`,
+`Transaction::DEFAULT_RETRY_DEADLINE_MS`), `retryClassifier` (a callable
+`TiKvException -> RetryVerdict` handed to every transaction's retry loop),
+`gcSafePointValidation`,
 `replicaRead`, `tsoPoolSize` and `lockWaitTimeMs` (the client-wide default
 for the pessimistic-lock wait). The per-transaction options (`pessimistic`,
 `priority`, `enable1Pc`, `enableAsyncCommit`, `eagerPessimisticLocks`,
@@ -676,7 +696,7 @@ only logged. Always `commit()` or `rollback()` in your own code.
 
 #### Complete example
 
-This is `examples/txn.php` — run it verbatim against a TxnKV cluster:
+`examples/txn.php` defines this retry helper — run the script verbatim against a TxnKV cluster:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.txnkv.yml down -v
@@ -699,9 +719,8 @@ use CrazyGoat\TiKV\Client\TxnKv\TxnKvClient;
  * startTs that has already lost the race, so re-running the same object can
  * never succeed.
  */
-function transfer(TxnKvClient $client, string $from, string $to, int $amount): void
-{
-    for ($attempt = 1; ; $attempt++) {
+$transfer = static function (TxnKvClient $client, string $from, string $to, int $amount): void {
+    for ($attempt = 1;; $attempt++) {
         $txn = $client->begin(); // pessimistic by default
         try {
             $fromBalance = (int) $txn->get($from);
@@ -716,7 +735,12 @@ function transfer(TxnKvClient $client, string $from, string $to, int $amount): v
             $txn->commit();
 
             return;
-        } catch (TransactionConflictException | DeadlockException | LockWaitTimeoutException | TxnRetryableException $e) {
+        } catch (
+            TransactionConflictException
+            | DeadlockException
+            | LockWaitTimeoutException
+            | TxnRetryableException $e
+        ) {
             if ($txn->getStatus() === TransactionStatus::Active) {
                 $txn->rollback();
             }
@@ -732,12 +756,13 @@ function transfer(TxnKvClient $client, string $from, string $to, int $amount): v
             throw $e;
         }
     }
-}
+};
 ```
 
-The `getStatus() === Active` guard matters: after an undetermined commit the
-transaction is closed, and calling `rollback()` on it would throw a second
-exception over the first.
+The helper is a closure so the script declares no global function next to the
+autoloader `require`. The `getStatus() === Active` guard matters: after an
+undetermined commit the transaction is closed, and calling `rollback()` on it
+would throw a second exception over the first.
 
 ### TLS/SSL Configuration
 
@@ -873,15 +898,27 @@ holds — it only drops that client's own reference to it. Verified against the
 deployed extension (grpc 1.83.0; the persistent-channel code is unchanged in
 the oldest supported release, 1.57).
 
+The connection itself lives one layer below: gRPC core gives each
+`ClientChannel` a subchannel from either a local pool or its process-global
+subchannel pool (the default, `grpc.use_local_subchannel_pool` false), and the
+global pool shares subchannels — and therefore TCP connections — among
+channels (`client_channel.cc`, `GetSubchannelPool()`). A new `grpc_channel`
+that keeps that default can still reuse the old connection.
+
 Two consequences for the API:
 
 - `close()` releases this client's handles; the TCP connection stays warm in
   the process (until the process ends or the per-target persist bound drops
   the entry). It does not tear the connection down.
-- `closeChannel()` drops the cached handle but does **not** force a
-  reconnect: the persistent entry survives, so the next call reuses the same
-  underlying channel and the same TCP connection. Forcing a real reconnect
-  needs a new persistent entry.
+- `closeChannel()` drops the cached handle and forces a new connection: the
+  replacement channel is built with `'force_new' => true` and
+  `'grpc.use_local_subchannel_pool' => 1`. The first keeps it out of
+  ext-grpc's persistent table; the second keeps its subchannel out of gRPC
+  core's global subchannel pool, which would otherwise hand the new channel
+  the existing subchannel — and with it the TCP connection that just failed
+  (issue #717). The retry path is its caller — it closes the channel after a
+  transport error. The idle and the LRU evictions are different: they keep
+  both pools, so a later call reuses the warm connection.
 
 ### PSR-3 Logging
 
@@ -920,7 +957,8 @@ length** — a key of 8 bytes or fewer is no longer hex-encoded in full — whil
 the same key keeps the same token within a process, so log lines can still be
 correlated. The salt is 32 random bytes generated on first use, so the example
 shows the shape only and the exact token differs per process; pin a high-entropy
-salt with `KeyRedactor::setSalt()` before the first redaction when tokens must
+salt (at least 16 bytes, 32 recommended; `KeyRedactor::generateSalt()` returns
+one) with `KeyRedactor::setSalt()` before the first redaction when tokens must
 be comparable across processes or restarts. `KeyRedactor::setRedactor()`
 replaces the default entirely: it is an explicit opt-out, and a reversible
 scheme installed there re-exposes the key material. This guarantee covers keys
@@ -1001,10 +1039,14 @@ try {
 
 ## Implemented Operations
 
-Every public capability of the library, taken from `src/Client/` — the
+Every user-facing capability of the library, taken from `src/Client/` — the
 `RawKvClient`, the `TxnKvClient` (including its explicit
 `beginOptimistic()` / `beginPessimistic()` entry points), the `Transaction` and
-the client options.
+the client options. Lower-level utilities such as `KeyRedactor`,
+`TimeoutConfig`, `SlowLogConfig`, `TlsConfigBuilder`, `StoreCacheInterface`
+and `GrpcStatusCode` are not operations; the [Internal](#internal) section
+explains which of them are extension points and that the rest may change in
+any release.
 The list is cross-checked against `CHANGELOG.md` at release time, see
 [docs/release-workflow.md](docs/release-workflow.md).
 
@@ -1041,7 +1083,7 @@ The list is cross-checked against `CHANGELOG.md` at release time, see
 ### Transaction Capabilities
 - ✅ **TxnKvClient / Transaction** — ACID transactions with snapshot reads and two-phase commit
 - ✅ **Pessimistic & Optimistic** — pessimistic locks by default; the primary lock of a pessimistic transaction is kept alive automatically, and `heartbeat()` remains for a transaction that waits without touching TiKV
-- ✅ **Transaction size limits and request batching** — `maxTxnEntryCount`, `maxTxnEntrySize` and `maxTxnTotalSize` bound the write set and throw `TransactionTooLargeException` before any RPC; `trackReadSet` (default `false`) opts in to the read set, and `maxReadSetEntries` / `maxReadSetTotalSize` bound it; `getWriteSetSize()` / `getWriteSetCount()` and `getReadSetSize()` / `getReadSetCount()` expose their sizes; `maxTxnBatchSize` / `maxTxnBatchCount` split prewrite and commit requests per region
+- ✅ **Transaction size limits and request batching** — `maxTxnEntryCount`, `maxTxnEntrySize` and `maxTxnTotalSize` bound the write set and throw `TransactionTooLargeException` before any RPC; `trackReadSet` (default `false`) opts in to the read set populated by `get()`, `batchGet()`, `getForUpdate()` and `scan()`, and `maxReadSetEntries` / `maxReadSetTotalSize` bound it; `getWriteSetSize()` / `getWriteSetCount()` and `getReadSetSize()` / `getReadSetCount()` expose their sizes; `maxTxnBatchSize` / `maxTxnBatchCount` split prewrite, pessimistic-lock, commit and rollback requests per region
 - ✅ **Automatic primary-lock keepalive** — `TxnHeartBeat` is sent automatically when less than half of the lock TTL remains; `optimisticLockTtlMs` / `pessimisticLockTtlMs` set the lock TTLs
 - ✅ **Batch lock resolution and resolved-status cache** — one `KvResolveLock` per (region, transaction), with a bounded `ResolvedTxnStatusCache` of final transaction outcomes, and a per-transaction `ResolvedLockTracker` that classifies each resolution against the snapshot start ts and sends the disjoint `Context.resolved_locks` / `Context.committed_locks` sets
 - ✅ **Conflict retry** — typed `TransactionConflictException`, `DeadlockException`, `LockWaitTimeoutException`
@@ -1083,7 +1125,9 @@ reference, with the defaults, is in [Configuration](docs/configuration.md).
 | `metrics` | A `MetricsInterface` backend for the RPC, retry and region-cache counters |
 | `tracer` | A `TraceEventInterface` callback for structured trace events (gRPC calls, 2PC phases, lock resolution) |
 | `retryDeadlineMs` | Wall-clock bound on one retry loop |
+| `retryClassifier` | A callable `TiKvException -> RetryVerdict` consulted before the built-in classifier on every retry loop ([Custom Retry](docs/configuration.md#custom-retry-advanced)) |
 | `maxConcurrency` | Maximum number of in-flight requests in the batch and range fan-outs |
+| `maxIngestSize` | Payload cap (keys plus values) for one `ingest()` call; `0` (default) = unlimited, exceeding it throws `IngestTooLargeException` |
 | `maxScanRows` | Row cap for an unbounded (`limit: 0`) scan; exceeding it throws `ScanLimitExceededException` |
 | `replicaRead` | A `ReplicaReadPolicy` object — `ReplicaReadMode::Leader`, `::Follower`, `::Mixed` or `::PreferLeader` ([Replica Reads](docs/configuration.md#replica-reads)) |
 | `requestContext` | A `RequestContextOptions` object — isolation level, not-fill-cache, max execution duration, request source, resource group tag/name and busy threshold applied to every request ([Request Context Controls](docs/configuration.md#request-context-controls-issue-426-gap-12)) |
@@ -1114,8 +1158,8 @@ locking at write time — the default — or at commit time), `lockWaitTimeMs`
 (pessimistic lock TTL, default 30000 ms), `maxTxnEntryCount` /
 `maxTxnEntrySize` / `maxTxnTotalSize` (write-set bounds, each 0 = unlimited),
 `trackReadSet` (read-set tracking, default false), `maxReadSetEntries` /
-`maxReadSetTotalSize` (read-set bounds, each 0 = unlimited), `maxTxnBatchSize` (bytes per prewrite/commit request per region, default
-16384) and `maxTxnBatchCount` (mutations/keys per prewrite/commit request per
+`maxReadSetTotalSize` (read-set bounds, each 0 = unlimited), `maxTxnBatchSize` (bytes per prewrite/pessimistic-lock/commit/rollback request per region, default
+16384) and `maxTxnBatchCount` (mutations/keys per prewrite/pessimistic-lock/commit/rollback request per
 region, default 512). `requestContext` is a `RequestContextOptions`
 object that replaces the client-level `options['requestContext']` for this
 transaction only; pass `null` to disable the client-level controls.
@@ -1134,7 +1178,7 @@ Two settings are methods on the client rather than options:
 - ✅ **Region Cache** — In-memory caching of region metadata; a custom `RegionCacheInterface` can be injected through the constructor. RawKV forward scans/iterators and TxnKV `Transaction::scan()` read the cache first and query PD only for the uncovered ranges, reporting `regionCacheHit()` / `regionCacheMiss()` under the `scan` / `txn_scan` labels; RawKV `reverseScan()` and TxnKV `Transaction::reverseScan()` resolve regions top-down through the region resolver and report `region_resolution`
 - ✅ **Region cache refresh and preload** — opt-in, PHP-process-model friendly (no timers): call `refreshRegionCache()` from a worker tick (throttled by `options['regionCacheRefreshMs']`, default `0` = disabled) and `preloadRegions([['start', 'end'], ...])` at boot to warm the keys the worker will touch without serving a read. Both keep the old entry and only log when PD fails, and are no-ops after `close()` ([Region Cache Refresh and Preload](docs/configuration.md#region-cache-refresh-and-preload))
 - ✅ **Store Cache** — In-memory caching of store addresses
-- ✅ **Retry Logic** — Automatic retry with exponential backoff; the wall-clock bound of one retry loop is `options['retryDeadlineMs']` (see [Retry System](docs/architecture.md#8-retry-system))
+- ✅ **Retry Logic** — Automatic retry with exponential backoff; the wall-clock bound of one retry loop is `options['retryDeadlineMs']` and `options['retryClassifier']` extends or overrides the built-in error classification per client (`RetryVerdict::pass()` keeps it) (see [Retry System](docs/architecture.md#8-retry-system) and [Custom Retry](docs/configuration.md#custom-retry-advanced))
 - ✅ **NotLeader Handling** — Automatic leader redirection
 - ✅ **Batch Async Execution** — Parallel execution across regions
 - ✅ **TLS/SSL Support** — Server and mutual TLS authentication
@@ -1326,11 +1370,11 @@ Shipped in the released versions — `CHANGELOG.md` has the details of each one.
 - ✅ **Batch Async Execution**
 - ✅ **Retry with Exponential Backoff**
 - ✅ **Per-key TTL in BatchPut**
-- ✅ **Scan limit enforcement** — MAX 10240 rows per RPC; `limit: 0` returns the whole range or throws `ScanLimitExceededException` past `options['maxScanRows']`; a negative limit throws `InvalidArgumentException` before any RPC
+- ✅ **Scan limit enforcement** — RawKV scans page at MAX 10240 rows per RPC; `limit: 0` returns the whole range or throws `ScanLimitExceededException` past `options['maxScanRows']`; the transactional scan has its own 10240-row cap and throws `ScanLimitExceededException` for a larger range instead of truncating; a negative limit throws `InvalidArgumentException` before any RPC
 - ✅ **Batch auto-splitting by size/count**
 - ✅ **Batch lock resolution and resolved-status cache** — one `KvResolveLock` per (region, transaction), with a bounded `ResolvedTxnStatusCache` and a bounded per-transaction `ResolvedLockTracker` that feeds the disjoint `Context.resolved_locks` / `Context.committed_locks` sets
 - ✅ **Automatic primary-lock keepalive** — `TxnHeartBeat` when less than half of the lock TTL remains, with `optimisticLockTtlMs` / `pessimisticLockTtlMs`
-- ✅ **Transaction size limits and request batching** — write-set limits with `TransactionTooLargeException`, `getWriteSetSize()` / `getWriteSetCount()`, and prewrite/commit splitting by `maxTxnBatchSize` / `maxTxnBatchCount`
+- ✅ **Transaction size limits and request batching** — write-set limits with `TransactionTooLargeException`, `getWriteSetSize()` / `getWriteSetCount()`, and prewrite/pessimistic-lock/commit/rollback splitting by `maxTxnBatchSize` / `maxTxnBatchCount`
 - ✅ **Read-set limits and streaming SST ingest** — opt-in `trackReadSet` with `maxReadSetEntries` / `maxReadSetTotalSize`, `maxIngestSize`, and a generator-based `RawWrite` stream that no longer triple-buffers the payload
 - ✅ **Region-cache refresh, preload and cache-first scans** — `refreshRegionCache()`, `preloadRegions()` and `regionCacheRefreshMs`, with scan paths that serve cached regions and query PD only for the gaps
 - ✅ **The remaining `kvrpcpb.Context` control fields** — `RequestContextOptions` (isolation level, not-fill-cache, max execution duration, request source, resource group tag/name, busy threshold)

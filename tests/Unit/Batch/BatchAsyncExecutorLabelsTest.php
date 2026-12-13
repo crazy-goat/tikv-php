@@ -26,7 +26,7 @@ final class BatchAsyncExecutorLabelsTest extends TestCase
 
         $calls = [
             0 => static fn(): string => 'ok',
-            1 => static fn() => throw new TiKvException('region 11 is down'),
+            1 => static fn(): never => throw new TiKvException('region 11 is down'),
         ];
         $labels = [
             0 => new BatchCallId(4, 0),
@@ -57,8 +57,8 @@ final class BatchAsyncExecutorLabelsTest extends TestCase
         $executor = new BatchAsyncExecutor($logger);
 
         $calls = [
-            0 => static fn() => throw new TiKvException('first sub-batch failed'),
-            1 => static fn() => throw new TiKvException('second sub-batch failed'),
+            0 => static fn(): never => throw new TiKvException('first sub-batch failed'),
+            1 => static fn(): never => throw new TiKvException('second sub-batch failed'),
         ];
         $labels = [
             0 => new BatchCallId(7, 0),
@@ -92,7 +92,7 @@ final class BatchAsyncExecutorLabelsTest extends TestCase
 
         $calls = [
             0 => static fn(): string => 'ok',
-            3 => static fn() => throw new TiKvException('store fan-out failed'),
+            3 => static fn(): never => throw new TiKvException('store fan-out failed'),
         ];
 
         try {

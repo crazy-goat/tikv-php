@@ -12,6 +12,9 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [Detect the cluster mode with a V2 RawKV read — the error names the storage mode](#detect-the-cluster-mode-with-a-v2-rawkv-read--the-error-names-the-storage-mode)
+- [A test that reads a value out of the file under test pins the relation, not the value (issue #731)](#a-test-that-reads-a-value-out-of-the-file-under-test-pins-the-relation-not-the-value-issue-731)
+- [A transactional scan is a read: one timestamp for every returned key](#a-transactional-scan-is-a-read-one-timestamp-for-every-returned-key)
 - [A lock-resolution deadline fix starts from the current LockResolver, not from #470's TTL sleep](#a-lock-resolution-deadline-fix-starts-from-the-current-lockresolver-not-from-470s-ttl-sleep)
 - [RetryExecutor unit tests that need zero-sleep retries: use DataIsNotReady or an explicit classifier](#retryexecutor-unit-tests-that-need-zero-sleep-retries-use-dataisnotready-or-an-explicit-classifier)
 - [Sizing a retry-budget regression test under equal jitter: do the min-cumulative-sleep math](#sizing-a-retry-budget-regression-test-under-equal-jitter-do-the-min-cumulative-sleep-math)
@@ -136,7 +139,7 @@ of the file.
 - [Documenting a deprecated option key: guard the quoted form, check the premise, and describe the code as it is](#documenting-a-deprecated-option-key-guard-the-quoted-form-check-the-premise-and-describe-the-code-as-it-is)
 - [An audit issue's "this loop is sequential" premise expires — read the tree before re-implementing](#an-audit-issues-this-loop-is-sequential-premise-expires--read-the-tree-before-re-implementing)
 - [A region layout built from variable-width keys ("k1", "k10") makes the regions overlap — the cache then drops one of them](#a-region-layout-built-from-variable-width-keys-k1-k10-makes-the-regions-overlap--the-cache-then-drops-one-of-them)
-- [The `slowLog` option is RawKV-only, and its warning is written out five times](#the-slowlog-option-is-rawkv-only-and-its-warning-is-written-out-five-times)
+- [The `slowLog` option is RawKV-only](#the-slowlog-option-is-rawkv-only)
 - [Infection forces `stopOnDefect="true"` — one PHP warning truncates the whole mutation score](#infection-forces-stopondefecttrue--one-php-warning-truncates-the-whole-mutation-score)
 - [A relative timing control in a unit test needs a warmup, or protobuf autoload lands in the first measured phase](#a-relative-timing-control-in-a-unit-test-needs-a-warmup-or-protobuf-autoload-lands-in-the-first-measured-phase)
 - [A token-scanning guard test must recognise how `token_get_all()` spells a property, an operator and a keyword](#a-token-scanning-guard-test-must-recognise-how-token_get_all-spells-a-property-an-operator-and-a-keyword)
@@ -154,6 +157,70 @@ of the file.
 - [The batch deadline is finite by default, and checked only between waits (#275)](#the-batch-deadline-is-finite-by-default-and-checked-only-between-waits-275)
 - [Destructors log best-effort and skip rollback during shutdown (#287)](#destructors-log-best-effort-and-skip-rollback-during-shutdown-287)
 <!-- index:end -->
+
+## Detect the cluster mode with a V2 RawKV read — the error names the storage mode
+
+The per-mode end-to-end runners have to know whether the cluster is V1,
+V1TTL or API V2 before a suite starts (issue #730). TiKV exposes no
+cluster-level mode endpoint, but one API V2 RawKV read answers all three
+without writing anything (`tests/E2E/ClusterMode.php`, called by
+`bin/cluster-mode.php`):
+
+- an API V2 server serves the read normally;
+- a V1TTL server refuses it with `Api version in request does not match with
+  TiKV storage, cmd: raw_get, storage: V1ttl, request: V2`;
+- a V1 server refuses it with the same message naming `storage: V1`.
+
+The refusal carries the server's storage mode, and the probe parses that
+token. Do not replace it with a V1 raw TTL request: measured against TiKV
+8.5.5, `getKeyTTL()` against a V1 cluster did not answer within 10 s (the
+retry budget expired), and a `put()` with a TTL returned the documented
+`ttl is not enabled` error only after ~2.2 s and wrote a key. The probe is
+best-effort by design: when it cannot reach a store (for example a host run
+where PD advertises `tikv1:20160`, which resolves only inside the compose
+network) it warns and lets the suite run, and `tests/E2E/ClusterProbe.php`
+reports the unreachable cluster with a better message.
+
+## A test that reads a value out of the file under test pins the relation, not the value (issue #731)
+
+`tests/Unit/Bin/CoverageFloorCheckTest.php` greps `DEFAULT_COVERAGE_FLOOR` out of
+`bin/check-coverage.php` and drives the check with it. That is the right shape — the
+script owns the value and the test cannot drift from it — but it does **not** guard the
+value: a scratch copy of the script with the constant set to 86.5, 88.2 (or 100.0) passes
+the whole suite, because every fixture is derived from whatever the constant says. What
+the test pins is the comparison (below the floor fails, at or above it passes, a report a
+tenth of a point below it fails, `--floor` overrides the default).
+
+Two consequences worth remembering:
+
+1. **Do not describe such a test as pinning the constant.** The coverage floor is a ratchet
+   by convention: raising it is a deliberate edit in `bin/check-coverage.php` and the diff
+   is the review. A prose claim that the suite "pins the floor value" is wrong, and the
+   changelog carried exactly that claim until issue #731.
+2. **Do not confuse the two directions.** A guard that derives a list from `src/` (option
+   keys, subclasses, table rows) catches drift, because the source changes without the
+   docs. A test that reads the value under test and asserts *with* it pins only the
+   relation — so the value must not be restated in prose either, or the copy becomes
+   another place to keep in step. The coverage floor is now named only as
+   `DEFAULT_COVERAGE_FLOOR`, and `bin/check-coverage.php` prints the value it applied.
+
+## A transactional scan is a read: one timestamp for every returned key
+
+`Transaction::scan()` used to record only the **write-set** keys in
+`$readTsByKey`, so a pessimistic `scan()` followed by a `set()` of a scanned
+key minted a fresh TSO as `for_update_ts` and TiKV could not see a commit that
+happened between the scan and the write — the lost update #209 prevents for
+`get()`/`batchGet()` (issue #724). A scan reads every row at the transaction's
+snapshot (`startTs`), so one timestamp taken before the RPC covers the whole
+scan: `Transaction::scan()` assigns it to every returned key after the reader
+returns, and `TxnReader::finalizeScanResults()` records the same rows in the
+tracked read set (skipping a key the transaction also wrote, which returns the
+buffered value, not a snapshot read). The assignment uses `??=`, so an earlier
+`get()` timestamp wins — it is the more conservative one, because any commit
+after it becomes a conflict. Pinned by
+`TransactionTest::testEagerPessimisticWriteAfterScanReusesTheScansTimestamp`
+and `::testScanRecordsTheScannedKeysInTheTrackedReadSet`; both fail when the
+per-row `readTsByKey` assignment or the `setReadValue()` loop is dropped.
 
 ## A lock-resolution deadline fix starts from the current LockResolver, not from #470's TTL sleep
 
@@ -364,8 +431,8 @@ extension-free (see the section above). Two consequences:
   `extensions: grpc` to that job**: the obvious "fix" for a red unit job
   would silently delete the guarantee that the Unit suite runs without the
   extension. Every other job (lint, `grpc-unit-tests`, `integration-tests`,
-  the two E2E jobs) installs the extension and therefore enforces the
-  requirement.
+  the two E2E jobs, and the mutation job) installs the extension and
+  therefore enforces the requirement.
 - The flag has a second effect: Composer drops the ignored requirement from
   the generated `vendor/composer/platform_check.php`, so the autoloader still
   boots on a machine without the extension. Without the flag the generated
@@ -542,15 +609,16 @@ docker-compose.txnkv.yml up`.
 
 CI runs the `Unit` and `Grpc` suites together under PCOV in the `grpc-unit-tests` job, uploads the
 Clover report as the `coverage-clover` artifact and fails the build when the line coverage drops
-below the floor. The floor is `DEFAULT_COVERAGE_FLOOR` in `bin/check-coverage.php` (87.0 %) and it
-is a ratchet — it only moves up. `composer test:coverage` runs the same suites and the same
-check, so a red build is reproducible locally.
+below the floor. The floor is `DEFAULT_COVERAGE_FLOOR` in `bin/check-coverage.php` and it
+is a ratchet — it only moves up. The value is not repeated here: the script prints the
+floor it applied, so there is nothing to keep in step. `composer test:coverage` runs the
+same suites and the same check, so a red build is reproducible locally.
 
 Two traps when measuring coverage:
 
 1. **The metric excludes the generated `src/Proto` classes.** `phpunit.xml` excludes them from the
    `<source>` set; they are ~62 % of the executable lines of `src/` and are not hand-written, so
-   counting them would report 42 % instead of 87 % for the same run.
+   counting them would report 42 % for the same run.
 2. **A local run needs a coverage driver.** PCOV wins over Xdebug when both are installed
    (`SebastianBergmann\CodeCoverage\Driver\Selector` checks PCOV first), and the two measure the
    same metric within a few tenths of a point — but only with Xdebug in coverage mode
@@ -1186,8 +1254,11 @@ Facts verified empirically (PHPUnit 11.5.55, PR #484 for #323/#358/#359):
    though every test passed. `ParallelRangeOpsCapTest` and
    `CheckedGrpcFutureRetryableDispatchTest` were listed in both suites until
    issue #362; they now live in `Unit` only, which the coverage job runs too.
-5. `php -n vendor/bin/phpunit --testsuite Unit --fail-on-skipped` is the
-   faithful local simulation of CI's unit job (php -n = no extensions).
+5. `php -n vendor/bin/phpunit --testsuite Unit --fail-on-skipped` is a
+   **stricter** local simulation than CI's unit job: `php -n` ignores
+   `php.ini`, so none of the extensions configured there are loaded, while
+   CI runs `shivammathur/setup-php` with its default extension set and lacks
+   only `ext-grpc`.
 6. XML comment gotcha hit while documenting this: XML comments cannot
    contain `--` — the phrase `--testsuite` inside an XML comment breaks
    parsing with "Double hyphen within comment". Use "testsuite selector".
@@ -1435,7 +1506,16 @@ channel for the target is maxed out bounded"). Measured: two handles
 on one target open a single TCP connection. `Channel::close()` is a
 reference-count decrement (`php_grpc_channel_unref()`), **not** a destroy —
 the channel survives until its last holder releases it, and the persistent
-table is one of those holders. Consequences worth remembering:
+table is one of those holders.
+
+Connection identity has a second layer: gRPC core gives each `ClientChannel`
+a subchannel from a local pool or from its process-global subchannel pool (the
+default, `grpc.use_local_subchannel_pool` false), and the global pool shares
+subchannels — and therefore TCP connections — among channels
+(`client_channel.cc`, `GetSubchannelPool()`). A different `grpc_channel` is
+therefore not automatically a different connection.
+
+Consequences worth remembering:
 
 - closing one `GrpcClient` cannot invalidate a channel another
   `GrpcClient` holds — the audit finding GRPC-24 assumed otherwise, and the
@@ -1445,10 +1525,16 @@ table is one of those holders. Consequences worth remembering:
 - a shared channel is always in the persistent table (a channel that is not
   persisted is never shared), so `close()` is safe even for a channel nobody
   else holds;
-- `GrpcClient::closeChannel()` does **not** force a reconnect: the persistent
-  entry survives and the next `getChannel()` reuses the same underlying
-  channel. The idle and the LRU eviction have the same effect — they drop
-  the cached handle, not the connection;
+- `GrpcClient::closeChannel()` forces a reconnect in both layers: it drops the
+  cached handle and builds the replacement with `'force_new' => true` (keeps
+  it out of ext-grpc's persistent table) and
+  `'grpc.use_local_subchannel_pool' => 1` (keeps its subchannel out of gRPC
+  core's global pool), so the next call gets a new underlying channel on a new
+  subchannel and a new TCP connection (issue #717; measured by counting TCP
+  accepts). The retry path is its caller — it closes the channel after an
+  `UNAVAILABLE` because that connection just failed. The idle and the LRU
+  eviction are different: they drop the cached handle but keep both pools, so
+  a later call reuses the warm connection;
 - `GrpcClient::close()` does **not** release the TCP connection either: the
   persistent entry keeps the channel alive until the process ends (or until
   the per-target bound drops the entry);
@@ -1839,9 +1925,13 @@ growing case list (issue #375). When documenting an enum or constant table,
 copy the cases and values straight from the source file (`baseMs()` /
 `capMs()` values) and link to the file as the source of truth, rather than
 paraphrasing. Related trap: `docs/configuration.md`'s custom-classifier
-example still returns a non-existent `BackoffType::Custom` case — doc
-examples that subclass and override must match the real class signatures
-(`classifyError()` lives on `ErrorClassifier`, not `RawKvClient`).
+example used to return a non-existent `BackoffType::Custom` case and to
+reference a `classifyError()` hook on `RawKvClient`; issue #719 replaced it
+with a working `options['retryClassifier']` example. Doc examples must match
+the real class signatures (`classifyError()` lives on `ErrorClassifier`, not
+`RawKvClient`), and a `create()` snippet must pass the options array through
+the named `options:` argument — the second positional parameter is the
+logger.
 
 ## PHPUnit mock `willReturnCallback` closures on PHP 8.5 must use explicit `use` — implicit capture yields null
 
@@ -2393,6 +2483,11 @@ of #309 (SEC-06):
    constructors. Any future source-scanning guard should follow the same
    "inspect the call, not the file text" rule.
 
+The 16-byte salt floor added in #810 is a **length** check, not an entropy
+guarantee: `setSalt()` rejects a shorter value, but a low-entropy 16-byte
+string is still guessable. Use `KeyRedactor::generateSalt()` (32 random bytes
+as 64 hex characters) or another high-entropy secret.
+
 ## The pessimistic-lock error loop is also exhaustive/fail-closed (TXN-25, issue #454)
 
 `TwoPhaseCommitter::pessimisticLockBatch()` is the second `KeyError`
@@ -2528,7 +2623,8 @@ Two more traps in the same path:
   does not contain the key is also a fallback, not a reason to cache the
   partial payload. A successful executor-side refresh is a superseding
   `put()`, so it emits no `regionInvalidated()` metric of its own (issue
-  #238); the `check()` drop above is counted separately. The executor's
+  #238); it is counted once as `regionCacheHit('epoch_not_match_refresh')`
+  (#858), and the `check()` drop above is counted separately. The executor's
   fallback emits `retry_region_error:epoch_not_match` only where the stale
   entry is still cached (e.g. RawKV); at TxnKV sites `check()` already
   dropped it, so only `region_error:epoch_not_match` is emitted.
@@ -2779,8 +2875,10 @@ phase then read the response against a destroyed channel. Rule (issue #278,
 GRPC-19): every cache entry counts the calls dispatched on its channel, and
 the LRU eviction, the idle eviction and `closeChannel()` skip busy channels.
 `closeChannel()` (which `RetryExecutor` calls to force a reconnect) removes the
-entry from the cache right away — the next call gets a fresh channel — but
-defers the actual `close()` until the last in-flight call settles.
+entry from the cache right away — the next call gets a fresh channel on a new
+connection, because the replacement is built with `'force_new' => true` and
+`'grpc.use_local_subchannel_pool' => 1` (both pools bypassed, issue #717) —
+but defers the actual `close()` until the last in-flight call settles.
 `maxChannels` is therefore a **soft** cap: when every cached channel is busy
 the cache grows past it, and the overshoot is logged at warning level.
 
@@ -2982,33 +3080,41 @@ builds such a layout — it is the cheapest possible check that the layout is a
 layout. This bit `benchmarks/TxnCommitLatencyBenchmark.php` while it was being
 written (issue #431).
 
-## The `slowLog` option is RawKV-only, and its warning is written out five times
+## The `slowLog` option is RawKV-only
 
 `options['slowLog']` (shipped in #31, documented in #396) is parsed by
 `ConnectionFactory::buildSlowLogConfig()` for **both** clients, but only the
 RawKV path is instrumented: nothing under `src/Client/TxnKv/` takes a
 `SlowLogConfig`, so `TxnKvClient::create(['slowLog' => …])` accepts the option
-and never emits a warning. There is also no threshold for SST ingest —
-`SlowLogConfig::getThreshold('ingest')` falls into the `default => 0` arm, and
-`RawKvClient::OP_INGEST` is not wired to any measurement.
+and never emits a warning. There is also no threshold for SST ingest:
+`ingest()` is not measured and has no `SlowLogOperation` case.
 
 The warning itself (`Slow TiKV operation`, context `operation`, `key`,
-`duration_ms`, `threshold_ms`) is written out **five times**: four identical
-`measure()` copies (`RawKvCrud`, `RawKvAtomic`, `RawKvScanner`,
-`RawKvRangeOps`) plus one `wrapWithLogging()` (`RawKvBatch`). Rewording the
-message or the context keys therefore means editing five places — and the
-documentation quotes the message verbatim. The `key` in the context is the
-operation's anchor key: the key itself for a single-key read or write, the
-**first key of the batch** for a batch operation, and the range anchor
-otherwise (the scan cursor, the exclusive upper bound of a reverse scan, the
-per-region sub-range start of a range operation).
+`duration_ms`, `threshold_ms`) used to be written out **five times** — four
+identical `measure()` copies (`RawKvCrud`, `RawKvAtomic`, `RawKvScanner`,
+`RawKvRangeOps`) plus one `wrapWithLogging()` (`RawKvBatch`). Issue #701
+consolidated it into `Grpc\SlowLog`: `measure()` owns the `hrtime()` pair and
+the threshold check, `threshold()` and `warning()` serve the batch wait path,
+and `SlowLog::MESSAGE` is the one copy of the documented message. The
+operation vocabulary is the `Grpc\SlowLogOperation` enum, and
+`SlowLogConfig::getThreshold()` matches over its cases with **no `default`
+arm**, so a new case fails PHPStan until it is classified. The unreferenced
+`RawKvClient::OP_*` constants were removed with it; `OP_INGEST` went too
+because ingest is not measured.
+
+The `key` in the context is the operation's anchor key: the key itself for a
+single-key read or write, the **first key of the batch** for a batch
+operation, and the range anchor otherwise (the scan cursor, the exclusive
+upper bound of a reverse scan, the per-region sub-range start of a range
+operation).
 
 A threshold of `0` disables that operation type. A *negative* threshold is a
 configuration error (`InvalidArgumentException`), and so is an unknown key or
 a non-int value inside `options['slowLog']` (issue #272) — a non-array
 `slowLog` value fails closed too, like `options['tls']`. The guard itself is
-`if ($threshold <= 0)`, so the negative case would have disabled the warning
-silently; the constructor now rejects it first.
+`SlowLog::threshold()`, which returns `null` for anything `<= 0`, so the
+negative case would have disabled the warning silently; the constructor now
+rejects it first.
 
 ## Infection forces `stopOnDefect="true"` — one PHP warning truncates the whole mutation score
 
