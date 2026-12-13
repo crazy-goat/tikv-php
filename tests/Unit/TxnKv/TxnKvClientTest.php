@@ -929,7 +929,8 @@ class TxnKvClientTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage(
-            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); 5 given",
+            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), "
+            . 'CommandPri::High (2); 5 given',
         );
         $client->begin(['priority' => 5]);
     }
@@ -943,7 +944,8 @@ class TxnKvClientTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage(
-            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2)",
+            "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), "
+            . 'CommandPri::High (2)',
         );
         $client->begin(['priority' => 'high']); // @phpstan-ignore argument.type
     }

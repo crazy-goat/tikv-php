@@ -1183,13 +1183,15 @@ final class TxnKvClient
         $value = $options['priority'];
         if (!is_int($value)) {
             throw new InvalidArgumentException(sprintf(
-                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); %s given",
+                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), "
+                . 'CommandPri::High (2); %s given',
                 get_debug_type($value),
             ));
         }
         if (!in_array($value, [CommandPri::Normal, CommandPri::Low, CommandPri::High], true)) {
             throw new InvalidArgumentException(sprintf(
-                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), CommandPri::High (2); %d given",
+                "options['priority'] must be one of CommandPri::Normal (0), CommandPri::Low (1), "
+                . 'CommandPri::High (2); %d given',
                 $value,
             ));
         }
