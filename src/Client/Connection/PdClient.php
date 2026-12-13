@@ -31,6 +31,7 @@ use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Connection\TimestampOracle;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
+use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\PdException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
@@ -650,6 +651,10 @@ final class PdClient implements PdClientInterface
                     throw $e;
                 }
                 $this->currentAddress = $next;
+            } catch (InvalidStateException $e) {
+                // A closed transport is not a cluster-ID mismatch: rotation
+                // would only repeat the same failure on every endpoint.
+                throw $e;
             } catch (TiKvException $e) {
                 // A response header naming another cluster (or carrying none
                 // while an expected ID is configured) escapes the inner
@@ -766,8 +771,8 @@ final class PdClient implements PdClientInterface
 
         try {
             $next = $this->discoverLeaderAddress($attempted);
-        } catch (GrpcException | TiKvException $discoveryError) {
-            // Nearly unreachable: discoverLeaderAddress() catches these per
+        } catch (\Throwable $discoveryError) {
+            // Nearly unreachable: discoverLeaderAddress() catches per
             // endpoint. Kept as defense in depth — a throw here would abort
             // the failover instead of reporting the original error.
             $this->logger->warning('PD leader rediscovery failed', [
@@ -806,7 +811,10 @@ final class PdClient implements PdClientInterface
 
             try {
                 $response = $this->callGetMembers($candidate);
-            } catch (GrpcException | TiKvException) {
+            } catch (\Throwable) {
+                // Any per-candidate failure (transport, cluster ID, or an
+                // unparsable wire answer) skips this endpoint; letting it
+                // escape would mask the original failover reason (#819).
                 continue;
             }
 

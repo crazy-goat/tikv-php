@@ -369,6 +369,78 @@ class PdClientFailoverTest extends TestCase
         $this->assertSame(['pd1:2379', 'pd2:2379'], $this->rpcCalls('GetRegion'));
     }
 
+    public function testClusterIdMismatchWithASingleEndpointFailsClosedAfterOneAttempt(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(function (string $address, string $service, string $method): Message {
+            $this->rpcLog[] = ['address' => $address, 'method' => $method];
+
+            return $this->regionResponse(999);
+        });
+
+        $client = new PdClient(
+            $grpc,
+            ['pd1:2379'],
+            new NullLogger(),
+            expectedClusterId: 100,
+        );
+
+        try {
+            $client->getRegion('k');
+            $this->fail('Expected TiKvException when the only endpoint serves another cluster');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 100, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(['pd1:2379'], $this->rpcCalls('GetRegion'));
+    }
+
+    public function testDiscoverySkipsAnEndpointWhoseGetMembersMismatches(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(function (string $address, string $service, string $method): Message {
+            $this->rpcLog[] = ['address' => $address, 'method' => $method];
+
+            if ($method === 'GetMembers') {
+                // The failover candidate answers discovery from another
+                // cluster; discovery must skip it and keep the original
+                // mismatch (issue #819 review).
+                return $address === 'pd1:2379'
+                    ? $this->membersResponse(leaderId: 1, members: [[1, ['pd1:2379']], [2, ['pd2:2379']]])
+                    : $this->membersResponse(
+                        leaderId: 2,
+                        members: [[1, ['pd1:2379']], [2, ['pd2:2379']]],
+                        clusterId: 999,
+                    );
+            }
+
+            return $this->regionResponse(999);
+        });
+
+        $client = new PdClient(
+            $grpc,
+            ['pd1:2379', 'pd2:2379'],
+            new NullLogger(),
+            expectedClusterId: 100,
+        );
+
+        try {
+            $client->getRegion('k');
+            $this->fail('Expected the original TiKvException mismatch');
+        } catch (TiKvException $e) {
+            $this->assertSame(
+                'Cluster ID mismatch: expected 100, server reported 999',
+                $e->getMessage(),
+            );
+        }
+
+        $this->assertSame(['pd1:2379', 'pd2:2379'], $this->rpcCalls('GetMembers'));
+        $this->assertSame(['pd1:2379'], $this->rpcCalls('GetRegion'));
+    }
+
     public function testErrorStringMismatchSurvivingInnerRetryRotatesToAnotherEndpoint(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);

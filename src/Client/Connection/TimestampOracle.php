@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Pdpb\TsoRequest;
 use CrazyGoat\Proto\Pdpb\TsoResponse;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
+use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use Psr\Log\LoggerInterface;
@@ -354,6 +355,10 @@ final class TimestampOracle
                 $e->grpcStatusCode,
                 $e,
             );
+        } catch (InvalidStateException $e) {
+            // A closed transport is not an endpoint failure worth rotating
+            // away from: every endpoint would fail the same way (#819).
+            throw $e;
         } catch (TiKvException $e) {
             // A TSO response header naming another cluster (or carrying none
             // while an expected ID is configured) is a cluster-ID failure,
