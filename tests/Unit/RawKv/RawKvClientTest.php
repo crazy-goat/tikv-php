@@ -2188,6 +2188,80 @@ class RawKvClientTest extends TestCase
         );
     }
 
+    public function testDeleteRangeScansRegionsInBoundedBatches(): void
+    {
+        // Issue #671: every PD scanRegions() call must carry the bounded
+        // RegionScanBatch::MAX_REGIONS limit (never 0 = unbounded), and a
+        // range spanning more than one batch must still be fully covered.
+        $regions = [];
+        for ($i = 0; $i < 40; $i++) {
+            $regions[] = new RegionInfo(
+                regionId: $i + 1,
+                leaderPeerId: 1,
+                leaderStoreId: 1,
+                epochConfVer: 1,
+                epochVersion: 1,
+                startKey: sprintf('%02d', $i),
+                endKey: $i === 39 ? '' : sprintf('%02d', $i + 1),
+            );
+        }
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static function (string $key) use ($regions): RegionInfo {
+                foreach ($regions as $region) {
+                    if (KeyOrder::gte($key, $region->startKey) && ($region->endKey === '' || KeyOrder::lt($key, $region->endKey))) {
+                        return $region;
+                    }
+                }
+                return $regions[0];
+            },
+        );
+        $this->regionCache->method('put');
+
+        $limits = [];
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            function (string $startKey, string $endKey, int $limit) use (&$limits, $regions): array {
+                $limits[] = $limit;
+                $this->assertGreaterThan(0, $limit, 'scanRegions limit must be positive');
+                $this->assertLessThanOrEqual(\CrazyGoat\TiKV\Client\Region\RegionScanBatch::MAX_REGIONS, $limit);
+                $remaining = array_values(array_filter(
+                    $regions,
+                    static fn(RegionInfo $region): bool => $region->endKey === '' || KeyOrder::gt($region->endKey, $startKey),
+                ));
+                return array_slice($remaining, 0, $limit);
+            },
+        );
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $requests[] = $request;
+                    return GrpcFuture::completed(new RawDeleteRangeResponse());
+                },
+            );
+
+        $this->client->deleteRange('00', '');
+
+        $this->assertSame([32, 32], $limits, 'two bounded PD calls for 40 regions');
+        $this->assertCount(40, $requests);
+        $ranges = array_map(
+            static fn(RawDeleteRangeRequest $request): array => [
+                $request->getStartKey(),
+                $request->getEndKey(),
+            ],
+            $requests,
+        );
+        sort($ranges);
+        $this->assertSame(['00', '01'], $ranges[0]);
+        $this->assertSame(['39', ''], $ranges[39]);
+    }
     // ========================================================================
     // batchScan()
     // ========================================================================

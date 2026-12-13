@@ -31,6 +31,7 @@ use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionRangeClipper;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Region\RegionScanBatch;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
@@ -104,10 +105,7 @@ final readonly class RawKvRangeOps
         // One range operation is one logical operation: every region shares
         // one retry budget (issue #223).
         $executor = $this->createRetryExecutor()->beginOperation();
-        $regions = $this->pdClient->scanRegions($startKey, $endKey, 0);
-        foreach ($regions as $region) {
-            $this->regionCache->put($region);
-        }
+        $regions = $this->scanAllRegionsBounded($startKey, $endKey);
         $clipper = new RegionRangeClipper();
 
         $calls = [];
@@ -179,10 +177,7 @@ final readonly class RawKvRangeOps
         // One range operation is one logical operation: every region shares
         // one retry budget (issue #223).
         $executor = $this->createRetryExecutor()->beginOperation();
-        $regions = $this->pdClient->scanRegions($startKey, $endKey, 0);
-        foreach ($regions as $region) {
-            $this->regionCache->put($region);
-        }
+        $regions = $this->scanAllRegionsBounded($startKey, $endKey);
         $clipper = new RegionRangeClipper();
 
         $calls = [];
@@ -431,6 +426,43 @@ final readonly class RawKvRangeOps
         ));
     }
 
+    /**
+     * Every region intersecting [startKey, endKey), fetched from PD in
+     * bounded batches (RegionScanBatch::MAX_REGIONS per call) instead of
+     * one unbounded scanRegions(..., 0) (issue #671). Regions are
+     * pre-populated into the cache so the per-attempt re-resolution
+     * (issue #190) is a cache hit on the first try.
+     *
+     * @return list<RegionInfo>
+     */
+    private function scanAllRegionsBounded(string $startKey, string $endKey): array
+    {
+        $regions = [];
+        $cursor = $startKey;
+
+        while (true) {
+            $batch = array_values($this->pdClient->scanRegions($cursor, $endKey, RegionScanBatch::MAX_REGIONS));
+            if ($batch === []) {
+                break;
+            }
+
+            foreach ($batch as $region) {
+                $this->regionCache->put($region);
+                $regions[] = $region;
+            }
+
+            $lastEndKey = $batch[count($batch) - 1]->endKey;
+            if ($lastEndKey === '' || count($batch) < RegionScanBatch::MAX_REGIONS) {
+                break;
+            }
+            if ($endKey !== '' && KeyOrder::gte($lastEndKey, $endKey)) {
+                break;
+            }
+            $cursor = $lastEndKey;
+        }
+
+        return $regions;
+    }
     private function createRetryExecutor(): RetryExecutor
     {
         return new RetryExecutor(
