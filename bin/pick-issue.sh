@@ -139,7 +139,9 @@ iso_to_epoch() {
 }
 
 # JSON-escape a string: backslash, double quote, newline, tab and every
-# remaining C0 control character (as \u00XX). Portable across GNU and BSD
+# remaining C0 control character (as \u00XX; codes 30/31 are already
+# blanked to spaces by the tr below because they are field delimiters).
+# Portable across GNU and BSD
 # sed: newlines are parked on \001 first (so the control-char pass cannot
 # reach them), then rewritten to the literal two-char sequence \n. A
 # genuine \001 in the input is indistinguishable from a parked newline
