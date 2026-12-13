@@ -961,7 +961,22 @@ final readonly class RawKvScanner
                     );
                 }
 
-                $batch = $this->parseScanPairs($response, $keyOnly);
+                try {
+                    $batch = $this->parseScanPairs($response, $keyOnly);
+                } catch (RegionException) {
+                    // A per-pair KeyError reached parseScanPairs() outside
+                    // the RetryExecutor (issue #631): fall back to the
+                    // sequential path, which retries the segment through
+                    // executeScanForRegion() instead of failing the scan.
+                    return $this->scanSegmentsSequentially(
+                        $executor,
+                        $segments,
+                        $limit,
+                        $keyOnly,
+                        $columnFamily,
+                        $reverse,
+                    );
+                }
                 foreach ($batch as $row) {
                     $results[] = $row;
                 }
@@ -2093,7 +2108,23 @@ final readonly class RawKvScanner
                             $columnFamily,
                         );
                     } else {
-                        $batch = $this->parseScanPairs($response, $keyOnly);
+                        try {
+                            $batch = $this->parseScanPairs($response, $keyOnly);
+                        } catch (RegionException) {
+                            // Per-pair KeyError outside the RetryExecutor
+                            // (issue #631): re-run this sub-range through the
+                            // retrying sequential path, like the region-error
+                            // branch above.
+                            $batch = $this->executeScanForRegion(
+                                $executor,
+                                $segment['start'],
+                                $segment['end'],
+                                $remaining === PHP_INT_MAX ? 0 : $remaining,
+                                $keyOnly,
+                                false,
+                                $columnFamily,
+                            );
+                        }
                     }
 
                     foreach ($batch as $row) {
