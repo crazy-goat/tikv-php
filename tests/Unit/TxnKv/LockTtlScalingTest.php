@@ -138,7 +138,11 @@ final class LockTtlScalingTest extends TestCase
         $txn->commit();
 
         self::assertCount(1, $this->prewriteRequests);
-        self::assertSame(8000, (int) $this->prewriteRequests[0]->getLockTtl());
+        // Base 8000 ms scaled by the capped fan-out window factor
+        // (issue #789): 500 sub-batches at the default cap of 16 make 32
+        // windows, factored as 2 * 32 - 1 = 63 (prewrite + commit windows),
+        // so the carried TTL is 8000 * 63 = 504000 ms.
+        self::assertSame(504000, (int) $this->prewriteRequests[0]->getLockTtl());
         self::assertGreaterThan(3000, (int) $this->prewriteRequests[0]->getLockTtl());
     }
 
