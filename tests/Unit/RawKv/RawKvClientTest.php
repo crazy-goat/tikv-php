@@ -2768,7 +2768,7 @@ class RawKvClientTest extends TestCase
         $this->assertSame(
             ['a', 'm'],
             array_map(
-                static fn (RawScanRequest $request): string => $request->getStartKey(),
+                static fn(RawScanRequest $request): string => $request->getStartKey(),
                 $firstWindow,
             ),
         );
@@ -4467,7 +4467,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4500,7 +4500,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4593,7 +4593,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4629,7 +4629,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
                 $capturedRequest = $request;
                 return $response;
             });

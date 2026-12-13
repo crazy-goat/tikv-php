@@ -68,7 +68,7 @@ class RetryClassifierOptionTest extends TestCase
             $this->pdClient,
             $this->grpc,
             $this->regionCache,
-            retryClassifier: static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            retryClassifier: static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
         );
 
         $this->expectException(TiKvException::class);
@@ -89,7 +89,7 @@ class RetryClassifierOptionTest extends TestCase
             $this->pdClient,
             $this->grpc,
             $this->regionCache,
-            retryClassifier: static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            retryClassifier: static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
         );
 
         $this->expectException(TiKvException::class);
@@ -135,8 +135,8 @@ class RetryClassifierOptionTest extends TestCase
         // RawKvRangeOps owns its executor. The wait phase of the delete-range
         // fan-out goes through it, so the client classifier must reach it.
         $this->grpc->method('callAsync')->willReturnCallback(
-            static fn (): GrpcFuture => GrpcFuture::fromWaiter(
-                static fn (): Message => throw new TiKvException('DataIsNotReady'),
+            static fn(): GrpcFuture => GrpcFuture::fromWaiter(
+                static fn(): Message => throw new TiKvException('DataIsNotReady'),
             ),
         );
 
@@ -170,8 +170,8 @@ class RetryClassifierOptionTest extends TestCase
         $store->setAddress('tikv1:20160');
         $this->pdClient->method('getAllStores')->willReturn([$store]);
         $this->grpc->method('callAsync')->willReturnCallback(
-            static fn (): GrpcFuture => GrpcFuture::fromWaiter(
-                static fn (): Message => new SwitchModeResponse(),
+            static fn(): GrpcFuture => GrpcFuture::fromWaiter(
+                static fn(): Message => new SwitchModeResponse(),
             ),
         );
         $this->grpc->method('callStreaming')
@@ -254,7 +254,7 @@ class RetryClassifierOptionTest extends TestCase
         $client = RawKvClient::create(
             ['127.0.0.1:2379'],
             options: [
-                'retryClassifier' => static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                'retryClassifier' => static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             ],
         );
 

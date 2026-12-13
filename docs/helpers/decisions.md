@@ -241,7 +241,7 @@ All work happens on feature branches; merges go through squash-merged PRs.
 ## PHPStan level 9, `declare(strict_types=1)` everywhere
 
 Static analysis runs at level 9 and every source file must declare strict
-types. PSR-12 + Slevomat coding standard (enforced by PHPCS).
+types. PSR-12 style (enforced by PHP-CS-Fixer, `@PER-CS2x0` plus strict-types, ordered-imports and trailing-comma rules; issue #624).
 
 ## The coverage floor is enforced, and it is a ratchet (issue #362)
 

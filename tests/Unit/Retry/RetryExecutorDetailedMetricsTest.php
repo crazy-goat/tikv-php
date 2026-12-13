@@ -64,8 +64,8 @@ class RetryExecutorDetailedMetricsTest extends TestCase
 
         $result = $executor->execute(
             'key',
-            static fn (): string => 'ok',
-            targetStoreId: static fn (): int => 5,
+            static fn(): string => 'ok',
+            targetStoreId: static fn(): int => 5,
         );
 
         $this->assertSame('ok', $result);
@@ -90,8 +90,8 @@ class RetryExecutorDetailedMetricsTest extends TestCase
 
                 return 'ok';
             },
-            static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
-            targetStoreId: static fn (): int => 5,
+            static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+            targetStoreId: static fn(): int => 5,
         );
 
         $this->assertSame('ok', $result);
@@ -106,7 +106,7 @@ class RetryExecutorDetailedMetricsTest extends TestCase
         $metrics = new InMemoryMetrics();
         $executor = $this->createExecutor($metrics);
 
-        $executor->execute('key', static fn (): string => 'ok');
+        $executor->execute('key', static fn(): string => 'ok');
 
         $this->assertSame(0, $metrics->getStoreSuccesses(0));
         $this->assertSame(0, $metrics->getStoreFailures(0));
@@ -120,9 +120,9 @@ class RetryExecutorDetailedMetricsTest extends TestCase
         try {
             $executor->execute(
                 'key',
-                static fn (): string => throw new GrpcException('down', GrpcStatusCode::Unavailable->value),
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
-                targetStoreId: static fn (): int => 5,
+                static fn(): string => throw new GrpcException('down', GrpcStatusCode::Unavailable->value),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+                targetStoreId: static fn(): int => 5,
             );
         } catch (TiKvException) {
             // expected: the original failure is rethrown after retrying
@@ -139,13 +139,13 @@ class RetryExecutorDetailedMetricsTest extends TestCase
         try {
             $executor->execute(
                 'key',
-                static fn (): string => throw new RegionException(
+                static fn(): string => throw new RegionException(
                     'RawGet',
                     'busy',
                     errorKind: ErrorKind::ServerIsBusy,
                 ),
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
-                targetStoreId: static fn (): int => 5,
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+                targetStoreId: static fn(): int => 5,
             );
         } catch (TiKvException) {
             // expected

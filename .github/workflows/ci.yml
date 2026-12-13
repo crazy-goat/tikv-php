@@ -34,7 +34,7 @@ jobs:
     uses: crazy-goat/.github/.github/workflows/docs-check.yml@3f3ebfbf4ead2ff4ac9bb9db4ee32983f6b5ba77 # main
 
   lint:
-    name: Lint (PHPCS + Rector + PHPStan)
+    name: Lint (PHP-CS-Fixer + Rector + PHPStan)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest

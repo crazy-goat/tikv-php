@@ -586,7 +586,7 @@ class TimestampOracleTest extends TestCase
                 '127.0.0.1:2379',
                 'pdpb.PD',
                 'Tso',
-                $this->callback(fn (TsoRequest $request): bool => $request->getCount() === 64),
+                $this->callback(fn(TsoRequest $request): bool => $request->getCount() === 64),
                 TsoResponse::class,
                 // Issue #260: a TSO call always carries a deadline; `null`
                 // means the configured tsoTimeoutMs, not "no timeout".
@@ -657,7 +657,7 @@ class TimestampOracleTest extends TestCase
                 '127.0.0.1:2379',
                 'pdpb.PD',
                 'Tso',
-                $this->callback(fn (TsoRequest $request): bool => $request->getCount() === 4),
+                $this->callback(fn(TsoRequest $request): bool => $request->getCount() === 4),
                 TsoResponse::class,
                 // Issue #260: a TSO call always carries a deadline; `null`
                 // means the configured tsoTimeoutMs, not "no timeout".
@@ -665,7 +665,7 @@ class TimestampOracleTest extends TestCase
             )
             ->willReturn($this->makePooledResponse(1000, 4));
 
-        $oracle = $this->makeOracle($grpc, clock: static fn (): int => 1_000_000, poolSize: 4);
+        $oracle = $this->makeOracle($grpc, clock: static fn(): int => 1_000_000, poolSize: 4);
 
         $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
         $this->assertSame($this->pooledTs(1001), $oracle->getTimestamp());
@@ -682,7 +682,7 @@ class TimestampOracleTest extends TestCase
                 '127.0.0.1:2379',
                 'pdpb.PD',
                 'Tso',
-                $this->callback(fn (TsoRequest $request): bool => $request->getCount() === 1),
+                $this->callback(fn(TsoRequest $request): bool => $request->getCount() === 1),
                 TsoResponse::class,
                 // Issue #260: a TSO call always carries a deadline; `null`
                 // means the configured tsoTimeoutMs, not "no timeout".
@@ -755,7 +755,7 @@ class TimestampOracleTest extends TestCase
             },
         );
 
-        $oracle = $this->makeOracle($grpc, clock: static fn (): int => 1_000_000);
+        $oracle = $this->makeOracle($grpc, clock: static fn(): int => 1_000_000);
 
         $previous = null;
         for ($i = 0; $i < 100; $i++) {
@@ -798,7 +798,7 @@ class TimestampOracleTest extends TestCase
         // A tiny pool forces several refills over the run.
         $oracle = $this->makeOracle(
             $grpc,
-            clock: static fn (): int => 1_000_000,
+            clock: static fn(): int => 1_000_000,
             poolSize: 4,
         );
 
@@ -913,11 +913,11 @@ class TimestampOracleTest extends TestCase
         $oracle = new TimestampOracle(
             $grpc,
             '127.0.0.1:2379',
-            fn (): ?int => $pdClient->getClusterId(),
-            fn (int $id) => $pdClient->setClusterId($id),
+            fn(): ?int => $pdClient->getClusterId(),
+            fn(int $id) => $pdClient->setClusterId($id),
             new NullLogger(),
             null,
-            static fn (): int => 1_000_000,
+            static fn(): int => 1_000_000,
         );
 
         $this->assertSame($this->pooledTs(1000), $oracle->getTimestamp());
@@ -939,7 +939,7 @@ class TimestampOracleTest extends TestCase
         $pid = 1000;
         $oracle = $this->makeOracle(
             $grpc,
-            clock: static fn (): int => 1_000_000,
+            clock: static fn(): int => 1_000_000,
             pid: function () use (&$pid): int {
                 return $pid;
             },
@@ -962,7 +962,7 @@ class TimestampOracleTest extends TestCase
                 $this->makePooledResponse(6000, 64),
             );
 
-        $oracle = $this->makeOracle($grpc, clock: static fn (): int => 1_000_000);
+        $oracle = $this->makeOracle($grpc, clock: static fn(): int => 1_000_000);
 
         // Fill the pool with 1000..1063; the batch advances PD to 5000 and
         // must drop the pool so getTimestamp() cannot return 1001 next.
@@ -984,7 +984,7 @@ class TimestampOracleTest extends TestCase
         $oracle = $this->makeOracle(
             $grpc,
             stalenessMs: 100,
-            clock: static fn (): int => 1_000_000,
+            clock: static fn(): int => 1_000_000,
         );
 
         // Fill the pooled range 1000..1063; 1000 is served by the first call.
@@ -1009,7 +1009,7 @@ class TimestampOracleTest extends TestCase
 
         $oracle = $this->makeOracle(
             $grpc,
-            clock: static fn (): int => 1_000_000,
+            clock: static fn(): int => 1_000_000,
             poolSize: 2,
         );
 
@@ -1361,9 +1361,8 @@ class TimestampOracleTest extends TestCase
         new TimestampOracle(
             $this->createMock(GrpcClientInterface::class),
             '127.0.0.1:2379',
-            static fn (): ?int => null,
-            static function (int $id): void {
-            },
+            static fn(): ?int => null,
+            static function (int $id): void {},
             expectedClusterId: 0,
         );
     }
@@ -1376,9 +1375,8 @@ class TimestampOracleTest extends TestCase
         new TimestampOracle(
             $this->createMock(GrpcClientInterface::class),
             '127.0.0.1:2379',
-            static fn (): ?int => null,
-            static function (int $id): void {
-            },
+            static fn(): ?int => null,
+            static function (int $id): void {},
             expectedClusterId: -1,
         );
     }

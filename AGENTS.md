@@ -34,7 +34,7 @@ PHP 8.2+ (CI runs 8.2, 8.3 and 8.4) with `ext-grpc` for the `Grpc` suite and the
 ```bash
 composer install
 
-# Lint: PHPCS + Rector (dry run) + PHPStan level 9 + shellcheck + hadolint (needs both installed)
+# Lint: PHP-CS-Fixer + Rector (dry run) + PHPStan level 9 + shellcheck + hadolint (needs both installed)
 bin/lint.sh                # check only; runs every step; `composer lint` calls it
 bin/lint.sh --fix          # Rector + phpcbf first, then the checks; `composer lint:fix`
 composer cs | cs-fix | phpstan | rector | rector:fix   # single tools
@@ -151,7 +151,7 @@ locally (it needs `ext-grpc` and a coverage driver: PCOV, or Xdebug in `coverage
 
 ## Conventions
 
-- `declare(strict_types=1)` in every file, PSR-12 via `phpcs.xml.dist`, PHPStan level 9,
+- `declare(strict_types=1)` in every file, PSR-12 via `.php-cs-fixer.dist.php` (`@PER-CS2x0`), PHPStan level 9,
   Rector for PHP 8.2. All key ordering goes through `Client\Util\KeyOrder` (enforced by a PHPStan rule).
 - Commit style: `type: subject (#N)` (`feat`, `fix`, `perf`, `test`, `docs`, `chore`, `ci`).
   Branches and worktrees follow `docs/workflow.md`.

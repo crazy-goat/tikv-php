@@ -155,7 +155,7 @@ final class PrimaryLockKeepAliveTest extends TestCase
             eagerPessimisticLocks: $eagerPessimisticLocks,
             optimisticLockTtlMs: $optimisticLockTtlMs,
             pessimisticLockTtlMs: $pessimisticLockTtlMs,
-            clock: fn (): int => $this->nowMs,
+            clock: fn(): int => $this->nowMs,
         );
     }
 

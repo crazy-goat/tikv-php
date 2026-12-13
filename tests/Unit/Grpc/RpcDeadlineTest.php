@@ -515,9 +515,8 @@ class RpcDeadlineTest extends TestCase
         return new TimestampOracle(
             $this->recordingGrpc($respond),
             'pd:2379',
-            static fn (): ?int => $clusterId,
-            static function (int $clusterId): void {
-            },
+            static fn(): ?int => $clusterId,
+            static function (int $clusterId): void {},
             new NullLogger(),
             tsoTimeoutMs: self::TSO_DEADLINE_MS,
         );

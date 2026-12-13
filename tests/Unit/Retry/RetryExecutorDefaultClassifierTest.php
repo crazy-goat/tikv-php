@@ -73,7 +73,7 @@ class RetryExecutorDefaultClassifierTest extends TestCase
 
         $calls = 0;
         $result = $this->createExecutor(
-            static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+            static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
         )->execute(
             self::KEY,
             function () use (&$calls, $error): string {
@@ -100,7 +100,7 @@ class RetryExecutorDefaultClassifierTest extends TestCase
         $caught = null;
         try {
             $this->createExecutor(
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             )->execute(
                 self::KEY,
                 function () use (&$calls, $error): string {
@@ -124,7 +124,7 @@ class RetryExecutorDefaultClassifierTest extends TestCase
 
         $calls = 0;
         $result = $this->createExecutor(
-            static fn (TiKvException $e): RetryVerdict => RetryVerdict::pass(),
+            static fn(TiKvException $e): RetryVerdict => RetryVerdict::pass(),
         )->execute(
             self::KEY,
             function () use (&$calls, $error): string {
@@ -149,14 +149,14 @@ class RetryExecutorDefaultClassifierTest extends TestCase
         $caught = null;
         try {
             $this->createExecutor(
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
             )->execute(
                 self::KEY,
                 function () use (&$calls, $error): string {
                     ++$calls;
                     throw $error;
                 },
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             );
         } catch (TiKvException $e) {
             $caught = $e;
@@ -205,7 +205,7 @@ class RetryExecutorDefaultClassifierTest extends TestCase
         $caught = null;
         try {
             $this->createExecutor(
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             )->beginOperation()->execute(
                 self::KEY,
                 function () use (&$calls, $error): string {

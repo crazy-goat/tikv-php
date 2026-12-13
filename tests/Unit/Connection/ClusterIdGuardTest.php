@@ -33,9 +33,8 @@ class ClusterIdGuardTest extends TestCase
     public function testZeroHeaderIsMissingWhenExpectedIdIsConfigured(): void
     {
         $guard = new ClusterIdGuard(
-            static fn (): ?int => null,
-            static function (int $id): void {
-            },
+            static fn(): ?int => null,
+            static function (int $id): void {},
             expectedClusterId: 12345,
         );
 

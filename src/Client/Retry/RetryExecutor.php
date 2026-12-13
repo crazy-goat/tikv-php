@@ -720,7 +720,7 @@ final readonly class RetryExecutor
             'key' => KeyRedactor::redact($key),
             'regionId' => $coveringRegion->regionId,
             'regionIds' => array_map(
-                static fn (RegionInfo $region): int => $region->regionId,
+                static fn(RegionInfo $region): int => $region->regionId,
                 $regions,
             ),
         ]);

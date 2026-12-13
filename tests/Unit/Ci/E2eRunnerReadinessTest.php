@@ -206,30 +206,30 @@ final class E2eRunnerReadinessTest extends TestCase
         $readinessLibrary = escapeshellarg($root . '/scripts/lib/wait-for-cluster.sh');
 
         return <<<BASH
-set -e
-GREEN=''
-RED=''
-sleep() { :; }
-docker() {
-    if [ "\$1" = "compose" ]; then
-        shift
-    fi
-    case "\$1" in
-        version) return 0 ;;
-        ps)
-            {$psBody}
-            ;;
-        exec)
-            printf '%s' '{$storesJson}'
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-. {$composeLibrary}
-. {$readinessLibrary}
-BASH;
+            set -e
+            GREEN=''
+            RED=''
+            sleep() { :; }
+            docker() {
+                if [ "\$1" = "compose" ]; then
+                    shift
+                fi
+                case "\$1" in
+                    version) return 0 ;;
+                    ps)
+                        {$psBody}
+                        ;;
+                    exec)
+                        printf '%s' '{$storesJson}'
+                        ;;
+                    *)
+                        return 1
+                        ;;
+                esac
+            }
+            . {$composeLibrary}
+            . {$readinessLibrary}
+            BASH;
     }
 
     /**

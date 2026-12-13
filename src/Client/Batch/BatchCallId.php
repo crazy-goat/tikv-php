@@ -23,8 +23,7 @@ final readonly class BatchCallId implements \Stringable
     public function __construct(
         public int $regionId,
         public int $subBatchIndex = 0,
-    ) {
-    }
+    ) {}
 
     public function __toString(): string
     {

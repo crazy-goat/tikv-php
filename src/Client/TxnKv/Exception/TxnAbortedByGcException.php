@@ -28,6 +28,4 @@ use CrazyGoat\TiKV\Client\Exception\TiKvException;
  * timestamp cannot succeed, only a new transaction (new start timestamp)
  * or holding GC back can.
  */
-final class TxnAbortedByGcException extends TiKvException
-{
-}
+final class TxnAbortedByGcException extends TiKvException {}

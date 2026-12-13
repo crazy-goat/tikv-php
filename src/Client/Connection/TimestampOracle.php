@@ -170,8 +170,8 @@ final class TimestampOracle
     ) {
         $this->pdAddress = $pdAddress instanceof \Closure
             ? $pdAddress
-            : static fn (): string => $pdAddress;
-        $this->clock = $clock ?? static fn (): int => (int) (microtime(true) * 1000);
+            : static fn(): string => $pdAddress;
+        $this->clock = $clock ?? static fn(): int => (int) (microtime(true) * 1000);
 
         if ($tsoTimeoutMs <= 0) {
             // A non-positive TSO deadline is a configuration error
@@ -201,7 +201,7 @@ final class TimestampOracle
         }
         $this->poolMaxAgeMs = $resolvedPoolMaxAgeMs;
 
-        $this->pid = $pid ?? static fn (): int => (int) getmypid();
+        $this->pid = $pid ?? static fn(): int => (int) getmypid();
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
 
         $this->clusterIdGuard = new ClusterIdGuard(
