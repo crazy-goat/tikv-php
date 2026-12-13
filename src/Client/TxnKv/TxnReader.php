@@ -699,22 +699,29 @@ final readonly class TxnReader
         $budget = $retryExecutor->currentBudget();
         $targetStoreId = 0;
         // A DataIsNotReady response excludes the lagging replica for the next
-        // attempt of this group (issue #421, #815). Kept next to the region
-        // rather than inside the per-attempt async closure because the error
-        // surfaces at wait time and the retry is driven from here.
-        $excludedStore = null;
+        // attempt of its region (issue #421, #815). One excluded store per
+        // region id: after a split regroups the keys, each new region can
+        // have its own lagging follower, and a single shared token would
+        // alternate between them until the retry budget runs out. Kept next
+        // to the region grouping rather than inside the per-attempt async
+        // closure because the error surfaces at wait time and the retry is
+        // driven from here.
+        /** @var array<int, int> $excludedByRegion */
+        $excludedByRegion = [];
 
         return CheckedGrpcFuture::fromRetryableDispatch(
-            function () use ($firstKey, $regionKeys, &$targetStoreId, &$excludedStore, $budget): CheckedGrpcFuture {
+            function () use ($firstKey, $regionKeys, &$targetStoreId, &$excludedByRegion, $budget): CheckedGrpcFuture {
                 $fresh = $this->regionResolver->getRegionInfo($firstKey);
 
-                // The exclusion applies to this attempt only: a target is
-                // about to be selected, so start the next attempt clean and
-                // let the wait-phase catch record a new lagging store.
-                $attemptExcluded = $excludedStore;
-                $excludedStore = null;
-                $onDataIsNotReady = static function (int $storeId) use (&$excludedStore): void {
-                    $excludedStore = $storeId;
+                // Snapshot the exclusions recorded by earlier attempts. They
+                // are cleared only after this attempt's dispatch succeeds, so
+                // a failure while regrouping (batchResolveRegions) does not
+                // consume them; the wait-phase catch records fresh ones.
+                $attemptExcluded = $excludedByRegion;
+                $onDataIsNotReadyFor = static function (int $regionId) use (&$excludedByRegion): \Closure {
+                    return static function (int $storeId) use (&$excludedByRegion, $regionId): void {
+                        $excludedByRegion[$regionId] = $storeId;
+                    };
                 };
 
                 // A split (or merge) between the initial grouping and this
@@ -733,14 +740,17 @@ final readonly class TxnReader
                 }
 
                 if ($allInRegion) {
-                    return $this->batchGetForRegionAsync(
+                    $future = $this->batchGetForRegionAsync(
                         $fresh,
                         $regionKeys,
                         $targetStoreId,
                         $budget,
-                        $attemptExcluded,
-                        $onDataIsNotReady,
+                        $attemptExcluded[$fresh->regionId] ?? null,
+                        $onDataIsNotReadyFor($fresh->regionId),
                     );
+                    unset($excludedByRegion[$fresh->regionId]);
+
+                    return $future;
                 }
 
                 // Multi-region recovery has several targets; a single target
@@ -768,15 +778,17 @@ final readonly class TxnReader
                 $innerTargets = [];
                 foreach ($groups as $group) {
                     $subTarget = 0;
+                    $groupRegionId = $group['region']->regionId;
                     $innerFutures[] = $this->batchGetForRegionAsync(
                         $group['region'],
                         $group['keys'],
                         $subTarget,
                         $budget,
-                        $attemptExcluded,
-                        $onDataIsNotReady,
+                        $attemptExcluded[$groupRegionId] ?? null,
+                        $onDataIsNotReadyFor($groupRegionId),
                     );
                     $innerTargets[] = $subTarget;
+                    unset($excludedByRegion[$groupRegionId]);
                 }
 
                 $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): BatchGetResponse {
