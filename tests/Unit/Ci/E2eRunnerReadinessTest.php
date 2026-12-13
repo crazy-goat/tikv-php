@@ -64,6 +64,17 @@ final class E2eRunnerReadinessTest extends TestCase
         );
     }
 
+    public function testAClusterWithOneRegionStillMissingReplicasIsNotReady(): void
+    {
+        [$exitCode] = $this->runClusterReady($this->allRunning(), 3, false, [3, 1]);
+
+        self::assertSame(
+            1,
+            $exitCode,
+            'One region with a single peer keeps the layout unsettled even when another region is complete',
+        );
+    }
+
     public function testAClusterWithNoRegionsIsNotReady(): void
     {
         [$exitCode] = $this->runClusterReady($this->allRunning(), 3, false, []);
@@ -121,6 +132,18 @@ final class E2eRunnerReadinessTest extends TestCase
      * "any container says healthy" check, and declare the TxnKV override
      * once so every invocation after the mode switch uses the same files.
      */
+    public function testTheReadinessGateCanRunDirectlyAsAScript(): void
+    {
+        $gate = dirname(__DIR__, 3) . '/scripts/lib/wait-for-cluster.sh';
+        $script = $this->harness($this->allRunning(), 3)
+            . "\nexport -f docker sleep\n"
+            . 'bash ' . escapeshellarg($gate) . ' "direct cluster" 1';
+        [$exitCode, $output] = $this->runHarness($script);
+
+        self::assertSame(0, $exitCode, 'The gate must pass when executed directly, not only when sourced');
+        self::assertStringContainsString('direct cluster is ready!', $output);
+    }
+
     public function testTheE2eRunnerUsesTheSharedReadinessGate(): void
     {
         $script = $this->readScript('scripts/test-e2e.sh');
@@ -248,7 +271,9 @@ final class E2eRunnerReadinessTest extends TestCase
         foreach ($regionPeerCounts as $regionIndex => $peerCount) {
             $peers = [];
             for ($peer = 1; $peer <= $peerCount; $peer++) {
-                $peers[] = sprintf('{"role_name":"Voter","id":%d,"store_id":%d}', $peer, $peer);
+                // No store_id field on purpose: the probe must count peer
+                // objects, not a field name PD may spell differently.
+                $peers[] = sprintf('{"role_name":"Voter","id":%d}', $peer);
             }
             $regionEntries[] = sprintf(
                 '{"id":%d,"peers":[%s],"leader":{"role_name":"Voter","id":1,"store_id":1}}',

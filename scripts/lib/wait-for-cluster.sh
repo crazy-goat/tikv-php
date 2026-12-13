@@ -61,7 +61,9 @@ min_region_peer_count() {
     [ -n "$regions" ] || return 1
 
     while IFS= read -r region; do
-        peer_count=$(grep -o '"store_id":' <<<"$region" | wc -l | tr -d ' ')
+        # Count peer objects, not a field name: a peer entry whose shape
+        # PD renames or omits (store_id) must still count as a replica.
+        peer_count=$(grep -o '{' <<<"$region" | wc -l | tr -d ' ')
 
         if [ -z "$minimum" ] || [ "$peer_count" -lt "$minimum" ]; then
             minimum=$peer_count
@@ -125,6 +127,7 @@ wait_for_cluster() {
 # Run directly (not sourced) as a readiness gate.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     # shellcheck source=scripts/lib/compose.sh
+    # shellcheck disable=SC1091 -- resolved relative to this file at runtime
     . "$(dirname "$0")/compose.sh"
     wait_for_cluster "${1:-cluster}" "${2:-90}"
 fi
