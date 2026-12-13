@@ -2209,7 +2209,9 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('getByKey')->willReturnCallback(
             static function (string $key) use ($regions): RegionInfo {
                 foreach ($regions as $region) {
-                    if (KeyOrder::gte($key, $region->startKey) && ($region->endKey === '' || KeyOrder::lt($key, $region->endKey))) {
+                    $inRegion = KeyOrder::gte($key, $region->startKey)
+                        && ($region->endKey === '' || KeyOrder::lt($key, $region->endKey));
+                    if ($inRegion) {
                         return $region;
                     }
                 }
@@ -2226,7 +2228,8 @@ class RawKvClientTest extends TestCase
                 $this->assertLessThanOrEqual(\CrazyGoat\TiKV\Client\Region\RegionScanBatch::MAX_REGIONS, $limit);
                 $remaining = array_values(array_filter(
                     $regions,
-                    static fn(RegionInfo $region): bool => $region->endKey === '' || KeyOrder::gt($region->endKey, $startKey),
+                    static fn(RegionInfo $region): bool => $region->endKey === ''
+                        || KeyOrder::gt($region->endKey, $startKey),
                 ));
                 return array_slice($remaining, 0, $limit);
             },
