@@ -1194,9 +1194,11 @@ final class GrpcClient implements GrpcClientInterface
             $options['force_new'] = true;
             $options['grpc.use_local_subchannel_pool'] = 1;
 
-            $this->logger->debug('Forcing a new gRPC connection', [
-                'address' => $address,
-            ]);
+            if ($this->debugEnabled) {
+                $this->logger->debug('Forcing a new gRPC connection', [
+                    'address' => $address,
+                ]);
+            }
         }
 
         $factory = $this->channelFactory;
