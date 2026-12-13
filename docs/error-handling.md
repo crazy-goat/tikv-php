@@ -67,17 +67,22 @@ any custom project-wide exception work).
 > The client never throws a raw `\Exception`, `\RuntimeException` or
 > `\InvalidArgumentException` as an operation failure: everything that can
 > reach your code from a TiKV operation is one of the classes above.
-> The two bootstrap/environment errors described next are the deliberate
+> The three bootstrap/environment errors described next are the deliberate
 > exceptions.
 
-Two failures outside that hierarchy come from the redaction helper rather than
-from an operation:
+Three failures outside that hierarchy come from the redaction helper rather
+than from an operation:
 
 - [`KeyRedactor::setRedactor()`](../src/Client/Util/KeyRedactor.php) and
   `KeyRedactor::setSalt()` throw `\LogicException` when called after the first
   `KeyRedactor::redact()` call. This is a programming/bootstrap error: install
   the redactor and the salt before creating the first client. No RawKV or
   TxnKV operation calls these setters, so an operation cannot raise it.
+- `KeyRedactor::setSalt()` throws
+  `CrazyGoat\TiKV\Client\Exception\InvalidArgumentException` when a non-`null`
+  salt is shorter than `KeyRedactor::MIN_SALT_BYTES` (16 bytes). This is a
+  configuration error at bootstrap: lengthen the secret, pass `null` for the
+  default 32 random bytes, or use `KeyRedactor::generateSalt()`.
 - `KeyRedactor::redact()` throws `\Random\RandomException` when
   `random_bytes()` fails while generating the default salt on first use. This
   is an environment failure, not a TiKV operation failure. Configure a fixed
@@ -774,7 +779,10 @@ Notes:
   newer epoch, and at least one returned region contains the key; otherwise
   the ordinary invalidate-and-resolve-through-PD fallback runs. A successful
   refresh is a superseding `put()`, not an error-driven invalidation, so the
-  retry executor emits no `regionInvalidated()` metric for it. At TxnKV call
+  retry executor emits no `regionInvalidated()` metric for it — it emits one
+  positive counter instead, `regionCacheHit('epoch_not_match_refresh')`, which
+  is how a dashboard separates a payload refresh from a PD fallback (issue
+  #858). At TxnKV call
   sites `RegionErrorHandler::check()` has already dropped the stale entry and
   emitted `region_error:epoch_not_match` before the executor sees the
   exception; its empty/unusable-payload fallback keeps
