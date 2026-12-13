@@ -2939,6 +2939,55 @@ class RawKvClientTest extends TestCase
         $this->assertSame('k1', $result[0][0]['key']);
     }
 
+    public function testBatchScanFallsBackSequentiallyOnPerPairKeyError(): void
+    {
+        // The batchScan waiter parses the async response through
+        // parseScanPairs(); a per-pair KeyError there must re-run the
+        // sub-range through the sequential retrying path (issue #631).
+        $region = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getRegionsInRange')->willReturn([$region]);
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pairError = new \CrazyGoat\Proto\Kvrpcpb\KeyError();
+        $pairError->setRetryable('too old');
+        $badPair = new KvPair();
+        $badPair->setKey('k1');
+        $badPair->setError($pairError);
+        $badResponse = new RawScanResponse();
+        $badResponse->setKvs([$badPair]);
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            fn(): GrpcFuture => $this->okFuture($badResponse),
+        );
+
+        $pair = new KvPair();
+        $pair->setKey('k1');
+        $pair->setValue('v1');
+        $clean = new RawScanResponse();
+        $clean->setKvs([$pair]);
+
+        $this->grpc->expects($this->atLeastOnce())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $clean,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $result = $this->client->batchScan([['a', 'z']], 10);
+
+        $this->assertSame('k1', $result[0][0]['key']);
+    }
     public function testBatchScanFallsBackWhenMiddleRegionShrankAfterEnumeration(): void
     {
         // The cached chain is stale: the middle region still claims [m, t)

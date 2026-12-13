@@ -18,6 +18,7 @@ use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
+use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
@@ -963,7 +964,7 @@ final readonly class RawKvScanner
 
                 try {
                     $batch = $this->parseScanPairs($response, $keyOnly);
-                } catch (RegionException) {
+                } catch (KeyErrorException) {
                     // A per-pair KeyError reached parseScanPairs() outside
                     // the RetryExecutor (issue #631): fall back to the
                     // sequential path, which retries the segment through
@@ -2110,11 +2111,14 @@ final readonly class RawKvScanner
                     } else {
                         try {
                             $batch = $this->parseScanPairs($response, $keyOnly);
-                        } catch (RegionException) {
+                        } catch (KeyErrorException) {
                             // Per-pair KeyError outside the RetryExecutor
                             // (issue #631): re-run this sub-range through the
                             // retrying sequential path, like the region-error
-                            // branch above.
+                            // branch above. Clear the fresh end as there, so
+                            // the outer continuation cannot re-scan keys the
+                            // fallback already covered past a split.
+                            $freshEnds[$index] = '';
                             $batch = $this->executeScanForRegion(
                                 $executor,
                                 $segment['start'],
