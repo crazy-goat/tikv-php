@@ -55,6 +55,11 @@ final class ClusterIdTest extends TestCase
         yield 'negative string' => ['-1', 'must be a decimal string'];
         yield 'empty string' => ['', 'must be a decimal string'];
         yield 'non numeric' => ['12ab', 'must be a decimal string'];
+        // `$` would also match before a final LF; the \\z anchor must not
+        // let a trailing newline slip into the canonical value.
+        yield 'trailing newline' => ["12345\n", 'must be a decimal string'];
+        yield 'zero with trailing newline' => ["0\n", 'must be a decimal string'];
+        yield 'max uint64 with trailing newline' => ["18446744073709551615\n", 'must be a decimal string'];
         yield 'float string' => ['12.5', 'must be a decimal string'];
         yield 'above uint64' => ['18446744073709551616', 'must not exceed'];
         yield 'bool' => [true, 'must be an int or a decimal string'];

@@ -77,7 +77,7 @@ final class ClusterId
 
         $canonical = self::canonicalize($value);
         if ($canonical === null) {
-            if (preg_match('/^\d+$/', $value) === 1) {
+            if (preg_match('/^\d+\z/', $value) === 1) {
                 throw new InvalidArgumentException(sprintf(
                     '%s must not exceed %s (uint64), %s given',
                     $subject,
@@ -184,7 +184,7 @@ final class ClusterId
      */
     private static function canonicalize(string $value): ?string
     {
-        if (preg_match('/^[0-9]+$/', $value) !== 1) {
+        if (preg_match('/^[0-9]+\z/', $value) !== 1) {
             return null;
         }
 
