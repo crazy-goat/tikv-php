@@ -249,6 +249,52 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $this->assertNull($this->cache->getByKey(self::KEY));
     }
 
+    public function testFatalStoreNotFoundInvalidatesOtherRegionsOnTheMissingStore(): void
+    {
+        // Lock resolution routes the primary key inside the executor call:
+        // a StoreNotFound for the primary region's store must drop that
+        // region's entry even though it is not the executor key's region,
+        // while the executor key's own region (different store) stays
+        // cached (issue #633).
+        $this->cache->put(new RegionInfo(
+            regionId: self::REGION_ID,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        ));
+        $primaryRegion = new RegionInfo(
+            regionId: 77,
+            leaderPeerId: 7,
+            leaderStoreId: 99,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'p',
+            endKey: 'q',
+        );
+        $this->cache->put($primaryRegion);
+        $executor = $this->createExecutor();
+
+        try {
+            $executor->execute(self::KEY, static function (): string {
+                throw new StoreNotFoundException(99);
+            });
+        } catch (StoreNotFoundException) {
+        }
+
+        $this->assertInstanceOf(
+            RegionInfo::class,
+            $this->cache->getById(self::REGION_ID),
+            'the executor key region uses another store and must stay cached',
+        );
+        $this->assertNull(
+            $this->cache->getById(77),
+            'the primary region on the removed store must be dropped',
+        );
+        $this->assertSame(1, $this->metrics->getInvalidations('fatal_region_error'));
+    }
     public function testInvalidatesRoutingOnFatalAcceptsStoreNotFound(): void
     {
         $this->assertTrue(RetryExecutor::invalidatesRoutingOnFatal(new StoreNotFoundException(7)));

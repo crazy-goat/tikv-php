@@ -1040,19 +1040,36 @@ final readonly class RetryExecutor
             return;
         }
 
+        // A StoreNotFoundException may be about another region (lock
+        // resolution routes the primary key inside this call). A removed
+        // store is evidence about every cached region that uses it, not
+        // only the executor key's region: drop all of them so the stale
+        // primary region does not keep failing reads (issues #627, #633).
+        // This runs before the executor-key lookup below: the missing
+        // store's region need not be the one cached under this key.
+        if ($e instanceof StoreNotFoundException) {
+            foreach ($this->regionCache->getCachedRegions() as $region) {
+                if (!$this->regionUsesStore($region, $e->storeId)) {
+                    continue;
+                }
+
+                $this->regionCache->invalidate($region->regionId, 'fatal_region_error');
+                $this->logger->info('Invalidated region on fatal routing error', [
+                    'key' => KeyRedactor::redact($key),
+                    'regionId' => $region->regionId,
+                    'errorKind' => null,
+                ]);
+            }
+
+            return;
+        }
+
         $cached = $this->regionCache->getByKey($key);
         if (!$cached instanceof RegionInfo) {
             // Either nothing was cached under this key, or the source of the
             // region error (RegionErrorHandler::check()) already dropped the
             // entry and emitted for it. Either way there is no state change to
             // count (issue #474's single-emission rule).
-            return;
-        }
-
-        // A StoreNotFoundException may be about another region (lock
-        // resolution routes the primary key inside this call). Only drop the
-        // entry when the missing store belongs to it (issue #627).
-        if ($e instanceof StoreNotFoundException && !$this->regionUsesStore($cached, $e->storeId)) {
             return;
         }
 
