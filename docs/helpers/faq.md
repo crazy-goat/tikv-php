@@ -12,6 +12,7 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [A reflective probe cannot pass an argument by reference with `invoke()`](#a-reflective-probe-cannot-pass-an-argument-by-reference-with-invoke)
 - [Detect the cluster mode with a V2 RawKV read — the error names the storage mode](#detect-the-cluster-mode-with-a-v2-rawkv-read--the-error-names-the-storage-mode)
 - [A test that reads a value out of the file under test pins the relation, not the value (issue #731)](#a-test-that-reads-a-value-out-of-the-file-under-test-pins-the-relation-not-the-value-issue-731)
 - [A transactional scan is a read: one timestamp for every returned key](#a-transactional-scan-is-a-read-one-timestamp-for-every-returned-key)
@@ -158,6 +159,19 @@ of the file.
 - [Destructors log best-effort and skip rollback during shutdown (#287)](#destructors-log-best-effort-and-skip-rollback-during-shutdown-287)
 <!-- index:end -->
 
+## A reflective probe cannot pass an argument by reference with `invoke()`
+
+`ReflectionMethod::invoke($target, $argument)` always passes `$argument` by
+value. A method that declares the parameter by reference (`isHandling(int|string &$level)`)
+therefore emits `Argument #1 ($level) must be passed by reference, value
+given` **before** the call throws, and the warning escapes to the user even
+though the probe catches the `TypeError` and falls back (issue #716).
+
+Use `ReflectionMethod::invokeArgs($target, [&$argument])` instead: the array
+element is a reference, so a by-reference parameter is satisfied, and a
+by-value parameter accepts a reference just as well. One call shape covers
+both signatures, with no warning and no need to inspect
+`getParameters()`.
 ## Detect the cluster mode with a V2 RawKV read — the error names the storage mode
 
 The per-mode end-to-end runners have to know whether the cluster is V1,
@@ -3109,8 +3123,12 @@ written (issue #431).
 `options['slowLog']` (shipped in #31, documented in #396) is parsed by
 `ConnectionFactory::buildSlowLogConfig()` for **both** clients, but only the
 RawKV path is instrumented: nothing under `src/Client/TxnKv/` takes a
-`SlowLogConfig`, so `TxnKvClient::create(['slowLog' => …])` accepts the option
-and never emits a warning. There is also no threshold for SST ingest:
+`SlowLogConfig`. Accepting the option there and emitting nothing was the
+bug (issue #700), so `TxnKvClient::create()` now **rejects** it with an
+`InvalidArgumentException` instead of silently ignoring it — the same
+fail-closed rule the rest of the option groups follow. An absent key and an
+explicit `null` still mean "not configured". There is also no threshold for
+SST ingest:
 `ingest()` is not measured and has no `SlowLogOperation` case.
 
 The warning itself (`Slow TiKV operation`, context `operation`, `key`,
