@@ -127,7 +127,7 @@ wait_for_cluster() {
 # Run directly (not sourced) as a readiness gate.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     # shellcheck source=scripts/lib/compose.sh
-    # shellcheck disable=SC1091 -- resolved relative to this file at runtime
+    # shellcheck disable=SC1091
     . "$(dirname "$0")/compose.sh"
     wait_for_cluster "${1:-cluster}" "${2:-90}"
 fi
