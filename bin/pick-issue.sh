@@ -130,11 +130,14 @@ else
 fi
 
 # ISO-8601 timestamp (GitHub: 2025-03-04T10:11:43Z) -> unix epoch seconds.
+# `-u` on both branches: the BSD format string takes the trailing Z as a
+# literal, so without -u the timestamp would be read in the LOCAL timezone
+# and the epoch would shift by the UTC offset (issue #659).
 iso_to_epoch() {
     if [ "$DATE_GNU" -eq 1 ]; then
-        date -d "$1" +%s 2>/dev/null
+        date -u -d "$1" +%s 2>/dev/null
     else
-        date -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
+        date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
     fi
 }
 
