@@ -3343,9 +3343,12 @@ class TransactionTest extends TestCase
      * `batchGet()` declares `array<array-key, string|int>`, but a caller can
      * still pass another type at runtime. The reader must reject it with the
      * public `InvalidArgumentException` before any RPC is sent (issue #782).
+     * The pin uses an optimistic transaction, whose read path reaches the
+     * reader's validation first; a pessimistic transaction casts keys to
+     * string before that point, so it is not covered here.
      */
     #[DataProvider('nonStringNonIntBatchGetKeyProvider')]
-    public function testBatchGetRejectsNonStringNonIntKeyBeforeAnyRpc(mixed $key, string $type): void
+    public function testOptimisticBatchGetRejectsNonStringNonIntKeyBeforeAnyRpc(mixed $key, string $type): void
     {
         $txn = $this->createTransaction(['pessimistic' => false]);
 
