@@ -925,8 +925,9 @@ final readonly class LockResolver
      * only success signal. Treating a `KeyError` as "resolved" left the lock
      * in place, kept the region cache stale and spent the caller's retry
      * budget anyway. A retryable variant is transient, so the caller's
-     * executor retries it with the lock backoff; every other variant
-     * (`abort`, `txn_not_found`, an unknown future one) fails closed with the
+     * executor retries it with the lock backoff; every other variant that
+     * does not co-set the compatibility `retryable` string (`abort` and
+     * `txn_not_found` are checked first) fails closed with the
      * shared description. `abort` is checked first so a fatal abort is never
      * swallowed by a co-set compatibility `retryable` string (same precedence
      * as the rollback handler, #559). `KeyErrorDescriber` sanitises the
