@@ -260,6 +260,23 @@ final readonly class BatchAsyncExecutor
      *                                                      {@see self::executeParallel()}
      *                                                      (issue #285,
      *                                                      GRPC-26)
+     * @param (\Closure(): void)|null       $onWindowSettled invoked after each
+     *                                                   window settles (success
+     *                                                   or, with
+     *                                                   $continueOnFailure, a
+     *                                                   partial failure); lets
+     *                                                   the caller heartbeat or
+     *                                                   otherwise refresh state
+     *                                                   between windows instead
+     *                                                   of only after the whole
+     *                                                   fan-out (issue #789)
+     * @param bool                          $continueOnFailure when true, a
+     *                                                   partial failure does not
+     *                                                   stop dispatch: later
+     *                                                   windows still run and
+     *                                                   one aggregate exception
+     *                                                   names every failure
+     *                                                   (issue #789)
      * @return array<int, mixed> results keyed by the original fan-out slot
      * @throws BatchPartialFailureException   If any region fails
      * @throws BatchDeadlineExceededException If $deadlineMs > 0 and dispatch+wait exceeds it
@@ -270,6 +287,8 @@ final readonly class BatchAsyncExecutor
         int $maxConcurrency = self::DEFAULT_MAX_CONCURRENCY,
         int $deadlineMs = TimeoutConfig::DEFAULT_BATCH_DEADLINE_MS,
         array $labels = [],
+        ?\Closure $onWindowSettled = null,
+        bool $continueOnFailure = false,
     ): array {
         if ($maxConcurrency < 1) {
             throw new \InvalidArgumentException(sprintf(
@@ -284,6 +303,8 @@ final readonly class BatchAsyncExecutor
 
         $startTimeMs = $deadlineMs > 0 ? (int) (microtime(true) * 1000) : 0;
         $results = [];
+        /** @var array<int, TiKvException> $allErrors */
+        $allErrors = [];
         foreach (array_chunk($regionCalls, $maxConcurrency, true) as $window) {
             // One budget for ALL windows: each window gets what is left, so
             // N windows cannot stretch the batch to N times the deadline.
@@ -309,6 +330,26 @@ final readonly class BatchAsyncExecutor
 
             try {
                 $windowResults = $this->executeParallel($window, $windowDeadlineMs, $labels);
+            } catch (BatchPartialFailureException $e) {
+                if (!$continueOnFailure) {
+                    throw $e;
+                }
+
+                // Collect this window's failures and keep dispatching: the
+                // caller asked for whole-fan-out aggregation (issue #789),
+                // so the aggregate below names every failed call, with the
+                // successful regions' results preserved alongside.
+                foreach ($e->getRegionErrors() as $slot => $error) {
+                    $allErrors[$slot] = $error;
+                }
+                foreach ($e->getPartialResults() as $slot => $result) {
+                    $results[$slot] = $result;
+                }
+                if ($onWindowSettled !== null) {
+                    $onWindowSettled();
+                }
+
+                continue;
             } catch (BatchDeadlineExceededException $e) {
                 // The inner exception speaks for one window and for the
                 // remaining budget. Report the configured deadline, the total
@@ -329,6 +370,13 @@ final readonly class BatchAsyncExecutor
             foreach ($windowResults as $regionId => $result) {
                 $results[$regionId] = $result;
             }
+            if ($onWindowSettled !== null) {
+                $onWindowSettled();
+            }
+        }
+
+        if ($allErrors !== []) {
+            throw new BatchPartialFailureException($allErrors, count($regionCalls), $results, $labels);
         }
 
         return $results;

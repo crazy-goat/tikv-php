@@ -1231,7 +1231,7 @@ final class TxnKvFanoutTest extends TestCase
      * prewrite reaches r13..r19. The first error in dispatch order still
      * surfaces.
      */
-    public function testPrewriteFailureInALaterWindowIsReportedForThatWindowOnly(): void
+    public function testPrewriteFailureInALaterWindowIsReportedForTheWholeFanOut(): void
     {
         [$regions, $keys] = $this->makeWideRegions(20, 1);
         $this->stubPdClient($regions);
@@ -1274,13 +1274,15 @@ final class TxnKvFanoutTest extends TestCase
             self::assertSame('gRPC error: prewrite failed on r08k0', $e->getMessage());
         }
 
-        // Primary r00 + the first two windows (r01..r06, r07..r12). Windows
-        // r13..r18 and r19 were never dispatched.
+        // Primary r00 + every secondary window (r01..r06, r07..r12, r13..r18,
+        // r19): continueOnFailure keeps dispatching after the failing
+        // window so the aggregate names the whole fan-out (issue #789,
+        // review finding on the fail-fast window contract).
         self::assertContains('r12k0', $prewrites);
-        self::assertNotContains('r13k0', $prewrites);
-        self::assertNotContains('r19k0', $prewrites);
-        self::assertCount(13, $prewrites);
-        self::assertSame(6, $grpc->maxInFlight, 'the second window must fill the cap, and no more');
+        self::assertContains('r13k0', $prewrites);
+        self::assertContains('r19k0', $prewrites);
+        self::assertCount(20, $prewrites);
+        self::assertSame(6, $grpc->maxInFlight, 'every window must fill the cap, and no more');
 
         $reports = array_values(array_filter(
             $logger->records,
@@ -1290,7 +1292,7 @@ final class TxnKvFanoutTest extends TestCase
 
         $context = $reports[0]['context'];
         self::assertSame(2, $context['failedRegions']);
-        self::assertSame(6, $context['totalRegions'], 'the aggregate covers the failing window, not the whole fan-out');
+        self::assertSame(19, $context['totalRegions'], 'the aggregate covers every secondary call in the fan-out');
         self::assertSame(
             [
                 ['regionId' => 108, 'subBatchIndex' => 0, 'error' => 'gRPC error: prewrite failed on r08k0'],

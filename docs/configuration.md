@@ -1871,16 +1871,23 @@ them, and the next window starts only after the current one is settled. This
 bounds the gRPC calls, serialized requests and futures a large write set holds
 at once. The batch deadline (`timeout.batchDeadlineMs`) is shared by all
 windows, so a longer write set cannot stretch the operation to N times the
-deadline. Within a window, a prewrite failure still aggregates every failing
-sub-batch and rethrows the first one in dispatch order; windows after the
-failing one are not dispatched. After the primary commit, secondary-commit
+deadline. Lowering the cap multiplies the fan-out wall time (one window
+latency per window) against that shared deadline, so raise
+`timeout.batchDeadlineMs` for very large write sets at a low cap. A prewrite
+failure aggregates every failing sub-batch across all windows — later
+windows are still dispatched — and rethrows the first failure in dispatch
+order. The lock TTL a prewrite carries scales with the fan-out window count
+(prewrite and commit windows together, capped at the protocol maximum), so
+a lock written by an early window survives the later windows. After the
+primary commit, secondary-commit
 failures (including a deadline hit between windows) are logged and the
 transaction stays committed, exactly as for whole secondary regions.
 
-Batching bounds each **request**, not the prewrite phase. The prewrite
-heartbeat is checked only after the whole fan-out returns, so a smaller batch reduces
-the duration of one `KvPrewrite` but does not add a heartbeat opportunity
-between batches. If a single request can take longer than the lock TTL, lower
+Batching bounds each **request**, not the prewrite phase. On the non-async
+path the prewrite heartbeat is also checked between fan-out windows, so a
+smaller batch both reduces the duration of one `KvPrewrite` and adds
+heartbeat opportunities between batches. If a single request can take longer
+than the lock TTL, lower
 `writeTimeoutMs` or raise the lock TTL as well — see
 [A single prewrite or commit RPC can outlive the lock TTL](#a-single-prewrite-or-commit-rpc-can-outlive-the-lock-ttl).
 
