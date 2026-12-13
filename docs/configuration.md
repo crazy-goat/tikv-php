@@ -1932,8 +1932,8 @@ write request the transaction sends — its reads (`get`, `batchGet`, `scan`)
 and its prewrite, pessimistic-lock, commit, heartbeat and rollback RPCs — so
 TiKV's scheduler can separate the transaction from other traffic. The
 lock-resolution RPCs (`KvCheckTxnStatus`, `KvCheckSecondaryLocks`,
-`KvResolveLock`) are always sent with the Normal priority: they resolve
-locks of *other* transactions, not work of this one.
+`KvResolveLock`) carry it too, even though they resolve locks of *other*
+transactions (issue #668).
 
 ```php
 $txn = $client->begin([

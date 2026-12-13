@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Kvrpcpb\CheckSecondaryLocksRequest;
 use CrazyGoat\Proto\Kvrpcpb\CheckSecondaryLocksResponse;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusRequest;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
+use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\Context;
 use CrazyGoat\Proto\Kvrpcpb\LockInfo;
 use CrazyGoat\Proto\Kvrpcpb\ResolveLockRequest;
@@ -70,6 +71,12 @@ final readonly class LockResolver
         private int $callerStartTs,
         private TimeoutConfig $timeoutConfig = new TimeoutConfig(),
         private LoggerInterface $logger = new NullLogger(),
+        /**
+         * CommandPri carried on every lock-resolution Context (issue #668).
+         * Defaults to Normal so lock resolution triggered outside a
+         * transaction keeps the historical behaviour.
+         */
+        private int $priority = CommandPri::Normal,
         private ResolvedTxnStatusCache $statusCache = new ResolvedTxnStatusCache(),
         /** Optional Context control fields applied to lock-resolution RPCs (issue #426). */
         private ?RequestContextOptions $requestContext = null,
@@ -483,6 +490,7 @@ final readonly class LockResolver
             $region,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            priority: $this->priority,
         ));
         $request->setPrimaryKey($primaryKey);
         $request->setLockTs($lockTs);
@@ -628,6 +636,7 @@ final readonly class LockResolver
                 $region,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
+                priority: $this->priority,
             ));
             $request->setKeys($regionKeys);
             $request->setStartVersion((int) $lock->getLockVersion());
@@ -743,6 +752,7 @@ final readonly class LockResolver
                 $region,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
+                priority: $this->priority,
             ));
             $request->setStartVersion($lockTs);
             $request->setCommitVersion($commitTs);
@@ -807,6 +817,7 @@ final readonly class LockResolver
                 $region,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
+                priority: $this->priority,
             ));
             $request->setStartVersion($lockTs);
             $request->setCommitVersion($commitTs);
@@ -874,6 +885,7 @@ final readonly class LockResolver
             $region,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            priority: $this->priority,
         ));
         $request->setStartVersion($lockTs);
         $request->setCommitVersion($commitTs);
@@ -926,6 +938,7 @@ final readonly class LockResolver
             $region,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            priority: $this->priority,
         ));
         $request->setStartVersion($lockTs);
         $request->setCommitVersion(0);
