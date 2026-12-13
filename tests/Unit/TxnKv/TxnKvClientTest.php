@@ -971,6 +971,7 @@ class TxnKvClientTest extends TestCase
         $property = new \ReflectionProperty(Transaction::class, 'priority');
         $this->assertSame($priority, $property->getValue($txn));
     }
+
     public function testClientWideLockWaitTimeIsInheritedByBegin(): void
     {
         $pdClient = $this->createMock(PdClientInterface::class);

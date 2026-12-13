@@ -1160,13 +1160,6 @@ final class TxnKvClient
     }
 
     /**
-     * Resolve a boolean begin() option (enable1Pc / enableAsyncCommit, issue
-     * #419, and trackReadSet, issue #297). Defaults to false; a non-bool
-     * value is rejected.
-     *
-     * @param array<string, mixed> $options
-     */
-    /**
      * Resolve the 'priority' begin() option onto the Kvrpcpb CommandPri
      * enum (issue #667). The generated enum setter accepts any int since
      * google/protobuf 5, so an unknown value would reach TiKV on the wire;
@@ -1198,6 +1191,14 @@ final class TxnKvClient
 
         return $value;
     }
+
+    /**
+     * Resolve a boolean begin() option (enable1Pc / enableAsyncCommit, issue
+     * #419, and trackReadSet, issue #297). Defaults to false; a non-bool
+     * value is rejected.
+     *
+     * @param array<string, mixed> $options
+     */
     private function resolveEnableFlag(array $options, string $key): bool
     {
         if (!array_key_exists($key, $options)) {
