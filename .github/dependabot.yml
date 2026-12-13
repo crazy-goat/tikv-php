@@ -8,6 +8,11 @@ updates:
       - dependencies
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      php-static-analysis:
+        patterns:
+          - phpstan/phpstan
+          - rector/rector
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
