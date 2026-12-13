@@ -12,14 +12,15 @@ use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\GrpcStatusCode;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
-use CrazyGoat\TiKV\Client\Retry\ErrorClassifier;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
@@ -69,7 +70,12 @@ final readonly class RawKvAtomic
                 return RetryVerdict::fatal();
             }
 
-            return ErrorClassifier::classify($e);
+            // No opinion on everything else: fall through to the executor's
+            // client-level classifier (issue #719) and then the built-in
+            // classification. Returning ErrorClassifier::classify() here
+            // would be a per-call verdict and would shadow
+            // options['retryClassifier'] for CAS/putIfAbsent.
+            return RetryVerdict::pass();
         };
 
         $targetStoreId = null;
@@ -113,7 +119,7 @@ final readonly class RawKvAtomic
             }
 
             try {
-                $response = $this->measure('write', $key, fn(): RawCASResponse => $this->grpc->call(
+                $response = $this->measure(SlowLogOperation::Write, $key, fn(): RawCASResponse => $this->grpc->call(
                     $address,
                     'tikvpb.Tikv',
                     'RawCompareAndSwap',
@@ -199,30 +205,8 @@ final readonly class RawKvAtomic
      * @param callable(): T $fn
      * @return T
      */
-    private function measure(string $operation, string $key, callable $fn): mixed
+    private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $fn();
-        }
-
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
-            return $fn();
-        }
-
-        $start = hrtime(true);
-        try {
-            return $fn();
-        } finally {
-            $durationMs = (hrtime(true) - $start) / 1_000_000;
-            if ($durationMs > $threshold) {
-                $this->logger->warning('Slow TiKV operation', [
-                    'operation' => $operation,
-                    'key' => KeyRedactor::redact($key),
-                    'duration_ms' => round($durationMs, 2),
-                    'threshold_ms' => $threshold,
-                ]);
-            }
-        }
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
     }
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\RawKv;
 
+use Closure;
 use CrazyGoat\Proto\Kvrpcpb\ChecksumAlgorithm;
 use CrazyGoat\Proto\Kvrpcpb\KeyRange;
 use CrazyGoat\Proto\Kvrpcpb\RawChecksumRequest;
@@ -18,7 +19,9 @@ use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
+use CrazyGoat\TiKV\Client\Grpc\SlowLog;
 use CrazyGoat\TiKV\Client\Grpc\SlowLogConfig;
+use CrazyGoat\TiKV\Client\Grpc\SlowLogOperation;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
@@ -53,6 +56,13 @@ final readonly class RawKvRangeOps
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every request (issue #427). */
         private ResourceControl $resourceControl = new ResourceControl(),
+        /**
+         * Client-level retry classifier (issue #719); null keeps the
+         * built-in classification.
+         *
+         * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
+         */
+        private ?Closure $retryClassifier = null,
     ) {
     }
 
@@ -62,7 +72,7 @@ final readonly class RawKvRangeOps
      * Per-region RawDeleteRange requests are fanned out at the wire layer:
      * all sends inside a concurrency window are issued before any wait
      * begins, so server-side latencies overlap instead of accumulating.
-     * At most {@see self::$maxConcurrency} requests are in flight at any
+     * At most {@see RawKvRangeOps::$maxConcurrency} requests are in flight at any
      * moment (issue #295).
      *
      * Failure semantics differ from a sequential loop: a region whose retry
@@ -253,7 +263,7 @@ final readonly class RawKvRangeOps
 
                 return CheckedGrpcFuture::fromCallable(
                     fn(): RawDeleteRangeResponse => $this->measure(
-                        'delete_range',
+                        SlowLogOperation::DeleteRange,
                         $startKey,
                         function () use ($response): RawDeleteRangeResponse {
                             /** @var RawDeleteRangeResponse $resolved */
@@ -337,7 +347,7 @@ final readonly class RawKvRangeOps
 
                 return CheckedGrpcFuture::fromCallable(
                     fn(): RawChecksumResponse => $this->measure(
-                        'checksum',
+                        SlowLogOperation::Checksum,
                         $startKey,
                         function () use ($response): RawChecksumResponse {
                             /** @var RawChecksumResponse $resolved */
@@ -411,6 +421,7 @@ final readonly class RawKvRangeOps
             $this->logger,
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
+            classifier: $this->retryClassifier,
         );
     }
 
@@ -422,31 +433,9 @@ final readonly class RawKvRangeOps
      * @param callable(): T $fn
      * @return T
      */
-    private function measure(string $operation, string $key, callable $fn): mixed
+    private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        if (!$this->slowLogConfig instanceof SlowLogConfig) {
-            return $fn();
-        }
-
-        $threshold = $this->slowLogConfig->getThreshold($operation);
-        if ($threshold <= 0) {
-            return $fn();
-        }
-
-        $start = hrtime(true);
-        try {
-            return $fn();
-        } finally {
-            $durationMs = (hrtime(true) - $start) / 1_000_000;
-            if ($durationMs > $threshold) {
-                $this->logger->warning('Slow TiKV operation', [
-                    'operation' => $operation,
-                    'key' => \CrazyGoat\TiKV\Client\Util\KeyRedactor::redact($key),
-                    'duration_ms' => round($durationMs, 2),
-                    'threshold_ms' => $threshold,
-                ]);
-            }
-        }
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
     }
 
     private function createBatchExecutor(): BatchAsyncExecutor
