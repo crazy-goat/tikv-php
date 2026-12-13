@@ -32,11 +32,13 @@ use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\BatchPartialFailureException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
+use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
+use CrazyGoat\TiKV\Client\Observability\DebugLogging;
 use CrazyGoat\TiKV\Client\Observability\DetailedMetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
@@ -236,6 +238,20 @@ final readonly class TwoPhaseCommitter
      */
     public const DEFAULT_TXN_BATCH_COUNT = 512;
 
+    /**
+     * Whether this committer emits its debug records at all.
+     *
+     * The comment, prewrite and lock records of the transaction carry a
+     * redacted key (`KeyRedactor::redact()` is a `hash_hmac` + `substr` +
+     * `sprintf`, plus the lazy salt on first use), and the retry paths log
+     * on every attempt. A logger that discards the record makes that work
+     * pointless, so {@see DebugLogging} asks the logger once, at
+     * construction (issue #715). The answer is frozen with the flag:
+     * reconfigure the logger before the client is built — see
+     * `docs/configuration.md`.
+     */
+    private bool $debugEnabled;
+
     public function __construct(
         private int $startTs,
         private bool $pessimistic,
@@ -272,6 +288,13 @@ final readonly class TwoPhaseCommitter
         private int $maxTxnBatchSize = self::DEFAULT_TXN_BATCH_SIZE,
         /** Maximum mutations/keys of one prewrite/commit request per region (issue #430). */
         private int $maxTxnBatchCount = self::DEFAULT_TXN_BATCH_COUNT,
+        /**
+         * Maximum number of prewrite/commit requests in flight at once
+         * (issue #789). Batching turns one request per region into N, so the
+         * secondary prewrite and commit fans out are windowed instead of
+         * dispatching every sub-batch before awaiting any of them.
+         */
+        private int $maxConcurrency = BatchAsyncExecutor::DEFAULT_MAX_CONCURRENCY,
         /** Optional Context control fields applied to every request (issue #426). */
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every request (issue #427). */
@@ -286,6 +309,10 @@ final readonly class TwoPhaseCommitter
         /** Optional structured tracing callback (issue #434, GAP-20). */
         private TraceEventInterface $tracer = new NoOpTracer(),
     ) {
+        $this->debugEnabled = DebugLogging::handlesDebug($logger);
+        if ($this->maxConcurrency < 1) {
+            throw new InvalidArgumentException('maxConcurrency must be >= 1');
+        }
     }
 
     public function isPessimistic(): bool
@@ -426,21 +453,27 @@ final readonly class TwoPhaseCommitter
         }
 
         $mutations = $this->buildMutations($state);
-        // The lock TTL the prewrite will actually carry: pessimistic
-        // transactions use the fixed pessimistic TTL, optimistic transactions
-        // scale with the write-set size (issue #218, TXN-13). The same value
-        // drives the prewrite-heartbeat trigger and advise, so the pessimistic
-        // path heartbeats against its own 30 s TTL rather than the smaller
-        // optimistic one.
+        // The base lock TTL: pessimistic transactions use the fixed
+        // pessimistic TTL, optimistic transactions scale with the write-set
+        // size (issue #218, TXN-13). The prewrite-heartbeat trigger measures
+        // against this base, so the pessimistic path heartbeats against its
+        // own 30 s TTL rather than the smaller optimistic one; the TTL the
+        // prewrite actually carries is this base scaled by the capped
+        // fan-out window count below (issue #789).
         $baseLockTtlMs = $this->pessimistic
             ? $this->pessimisticLockTtlMs
             : $this->scaledOptimisticLockTtlMs($mutations);
-        // The TTL carried by the prewrite requests includes the uptime of the
-        // transaction (issue #429); the heartbeat trigger below keeps using
-        // the base TTL, because it measures time since the prewrite started.
-        $lockTtlMs = $this->ttlWithUptimeMs($state, $baseLockTtlMs);
+        // The TTL carried by the prewrite requests is computed below, once
+        // the region groups exist: it includes the transaction uptime
+        // (issue #429) scaled by the capped fan-out window count
+        // (issue #789). The heartbeat trigger keeps using the base TTL,
+        // because it measures time since the prewrite started.
         $prewriteStartedAtMs = $this->nowMs();
         $primaryLockWritten = false;
+        // Whether the between-window heartbeat may fire during the secondary
+        // fan-out: only once the primary lock exists (never on the async
+        // path, where the primary is prewritten last) (issue #789).
+        $heartbeatPrimary = false;
         // Split every region's mutations into request-sized batches (issue
         // #430). Each batch becomes its own group, so the existing per-region
         // retry, fan-out and KeyError handling apply unchanged; the batch
@@ -456,6 +489,19 @@ final readonly class TwoPhaseCommitter
                 'Not all transaction mutations were assigned to a region; refusing to report commit success',
             );
         }
+        // A capped fan-out (issue #789) awaits one window latency per
+        // window, in both the prewrite and the secondary-commit phases, so
+        // a lock written by an early window must live through the remaining
+        // windows of both phases. Scale the carried TTL by the window
+        // count (prewrite windows + commit windows - 1, sharing the first
+        // window's latency budget); ttlWithUptimeMs() caps the result at
+        // MAX_TXN_TTL_MS. A single window keeps the plain base TTL.
+        $totalBatches = 0;
+        foreach ($keysByRegion as $regionData) {
+            $totalBatches += count($regionData['mutations']);
+        }
+        $windowCount = max(1, intdiv($totalBatches + $this->maxConcurrency - 1, $this->maxConcurrency));
+        $lockTtlMs = $this->ttlWithUptimeMs($state, $baseLockTtlMs * max(1, 2 * $windowCount - 1));
         $allKeys = array_map(
             static fn (Mutation $mutation): string => $mutation->getKey(),
             $mutations,
@@ -594,82 +640,28 @@ final readonly class TwoPhaseCommitter
 
         /**
          * Prewrite the secondary region groups in parallel (issue #291):
-         * every region's first attempt is dispatched before any wait begins,
-         * so their server-side latencies overlap. The first failing region
-         * is rethrown in dispatch order, preserving the sequential
-         * "abort at the first failing region" exception semantics.
+         * each window's first attempts are dispatched before any wait
+         * begins, so their server-side latencies overlap. The fan-out is
+         * windowed by {@see TwoPhaseCommitter::$maxConcurrency} (issue
+         * #789): request batching (issue #430) turned one request per
+         * region into N per region, and an uncapped fan-out would open a
+         * gRPC call, a serialized request and a future per sub-batch.
          *
-         * A partial failure is aggregated, not truncated (issue #431,
-         * GAP-17): the executor waits for every in-flight region and
-         * collects each region's failure, so one region's error neither
-         * cancels its peers nor hides them. The aggregate is logged with a
-         * descriptor for every failed call — the real region ID and
-         * sub-batch index — and the error of the first failing group in
-         * dispatch order — the one the sequential loop would have thrown —
-         * is rethrown.
+         * The first failing region is rethrown in dispatch order,
+         * preserving the sequential "abort at the first failing region"
+         * exception semantics. A partial failure inside a window is
+         * aggregated, not truncated (issue #431, GAP-17): the executor
+         * waits for every in-flight region and collects each region's
+         * failure, so one region's error neither cancels its peers in the
+         * window nor hides them. The aggregate is logged with a descriptor
+         * for every failed call — the real region ID and sub-batch index —
+         * and the error of the first failing group in dispatch order — the
+         * one the sequential loop would have thrown — is rethrown. The
+         * capped executor runs with continueOnFailure (issue #789), so every
+         * window is dispatched and the aggregate names every failing
+         * secondary group in the transaction.
          */
-        $prewriteSecondaries = function () use (
-            $secondaryGroups,
-            $lockTtlMs,
-            $primary,
-            $state,
-            $retryExecutor,
-            $classifier,
-            &$maxMinCommitTs,
-        ): void {
-            if ($secondaryGroups === []) {
-                return;
-            }
-
-            $regionCalls = [];
-            /** @var array<int, BatchCallId> $labels */
-            $labels = [];
-            /** @var array<int, int> $subBatchIndexes */
-            $subBatchIndexes = [];
-            foreach ($secondaryGroups as $group) {
-                $regionId = $group['region']->regionId;
-                $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
-                $subBatchIndexes[$regionId] = $subBatchIndex + 1;
-                $slot = count($regionCalls);
-                $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
-                    $group,
-                    $lockTtlMs,
-                    $primary,
-                    $state,
-                    false,
-                    false,
-                    [],
-                    $retryExecutor,
-                    $classifier,
-                );
-                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
-            }
-
-            $batchExecutor = new BatchAsyncExecutor($this->logger);
-            try {
-                $results = $batchExecutor->executeParallel(
-                    $regionCalls,
-                    $this->timeoutConfig->batchDeadlineMs,
-                    $labels,
-                );
-            } catch (BatchPartialFailureException $e) {
-                $this->logFanOutPartialFailure($e, 'Prewrite');
-
-                throw $e->getFirstRegionError();
-            }
-
-            foreach ($results as $result) {
-                if (
-                    is_array($result)
-                    && isset($result['minCommitTs'])
-                    && is_int($result['minCommitTs'])
-                ) {
-                    $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
-                }
-            }
-        };
-
-        // Keep the primary lock alive when a long prewrite phase would let
+// Keep the primary lock alive when a long prewrite phase would let
         // its TTL expire before commit (issue #218, TXN-13). Only after the
         // primary region has been prewritten (heartbeating a not-yet-written
         // primary would surface TxnLockNotFound), and never for a one-phase
@@ -709,6 +701,79 @@ final readonly class TwoPhaseCommitter
                 $prewriteStartedAtMs = $this->nowMs();
             }
         };
+
+                $prewriteSecondaries = function () use (
+                    $secondaryGroups,
+                    $lockTtlMs,
+                    $primary,
+                    $state,
+                    $retryExecutor,
+                    $classifier,
+                    &$maxMinCommitTs,
+                    $maybeHeartbeat,
+                    &$heartbeatPrimary,
+                ): void {
+                    if ($secondaryGroups === []) {
+                        return;
+                    }
+
+                    $regionCalls = [];
+            /** @var array<int, BatchCallId> $labels */
+                    $labels = [];
+            /** @var array<int, int> $subBatchIndexes */
+                    $subBatchIndexes = [];
+                    foreach ($secondaryGroups as $group) {
+                        $regionId = $group['region']->regionId;
+                        $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
+                        $subBatchIndexes[$regionId] = $subBatchIndex + 1;
+                        $slot = count($regionCalls);
+                        $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
+                            $group,
+                            $lockTtlMs,
+                            $primary,
+                            $state,
+                            false,
+                            false,
+                            [],
+                            $retryExecutor,
+                            $classifier,
+                        );
+                        $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
+                    }
+
+                    $batchExecutor = new BatchAsyncExecutor($this->logger);
+                    try {
+                        $results = $batchExecutor->executeParallelCapped(
+                            $regionCalls,
+                            $this->maxConcurrency,
+                            $this->timeoutConfig->batchDeadlineMs,
+                            $labels,
+                            // Heartbeat the primary between windows: a capped fan-out
+                            // stretches the phase to one latency per window, and the
+                            // primary lock must not expire mid-prewrite (issue #789).
+                            function () use ($maybeHeartbeat, &$heartbeatPrimary): void {
+                                $maybeHeartbeat($heartbeatPrimary);
+                            },
+                            // Whole-fan-out aggregation (issue #431): a failing window
+                            // must not hide later regions' failures from the log.
+                            continueOnFailure: true,
+                        );
+                    } catch (BatchPartialFailureException $e) {
+                        $this->logFanOutPartialFailure($e, 'Prewrite');
+
+                        throw $e->getFirstRegionError();
+                    }
+
+                    foreach ($results as $result) {
+                        if (
+                            is_array($result)
+                            && isset($result['minCommitTs'])
+                            && is_int($result['minCommitTs'])
+                        ) {
+                            $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
+                        }
+                    }
+                };
 
         $prewritePhaseStartNs = hrtime(true);
         $this->trace(TraceCategory::TXN_2PC, 'prewrite_started', [
@@ -757,6 +822,7 @@ final readonly class TwoPhaseCommitter
                 }
                 $maybeHeartbeat($primaryLockWritten);
 
+                $heartbeatPrimary = $primaryLockWritten;
                 $prewriteSecondaries();
                 $maybeHeartbeat($primaryLockWritten);
             }
@@ -780,7 +846,9 @@ final readonly class TwoPhaseCommitter
         if ($onePc && $onePcCommitTs > 0) {
             $state->setCommitTs($onePcCommitTs);
             $state->setStatus(TransactionStatus::Committed);
-            $this->logger->debug('One-phase commit done', ['commitTs' => $onePcCommitTs]);
+            if ($this->debugEnabled) {
+                $this->logger->debug('One-phase commit done', ['commitTs' => $onePcCommitTs]);
+            }
             $this->trace(TraceCategory::TXN_2PC, 'one_pc_completed', [
                 'eventId' => (string) $prewritePhaseStartNs,
                 'commitTs' => $onePcCommitTs,
@@ -806,7 +874,9 @@ final readonly class TwoPhaseCommitter
             $commitTs = max($primaryMinCommitTs, $maxMinCommitTs);
             $state->setCommitTs($commitTs);
             $state->setStatus(TransactionStatus::Committed);
-            $this->logger->debug('Async commit done', ['commitTs' => $commitTs]);
+            if ($this->debugEnabled) {
+                $this->logger->debug('Async commit done', ['commitTs' => $commitTs]);
+            }
             $this->trace(TraceCategory::TXN_2PC, 'async_commit_completed', [
                 'eventId' => (string) $prewritePhaseStartNs,
                 'commitTs' => $commitTs,
@@ -966,10 +1036,12 @@ final readonly class TwoPhaseCommitter
                 $request->setStartVersion($this->startTs);
                 $request->setAdviseLockTtl($adviseLockTtlMs);
 
-                $this->logger->debug('TxnHeartBeat', [
-                    'primary' => KeyRedactor::redact($primary),
-                    'adviseLockTtlMs' => $adviseLockTtlMs,
-                ]);
+                if ($this->debugEnabled) {
+                    $this->logger->debug('TxnHeartBeat', [
+                        'primary' => KeyRedactor::redact($primary),
+                        'adviseLockTtlMs' => $adviseLockTtlMs,
+                    ]);
+                }
 
                 /** @var TxnHeartBeatResponse $response */
                 $response = $this->grpc->call(
@@ -1201,11 +1273,13 @@ final readonly class TwoPhaseCommitter
             $secondaries,
         );
 
-        $this->logger->debug('Prewrite', [
-            'regionId' => $region->regionId,
-            'keyCount' => count($mutations),
-            'pessimistic' => $this->pessimistic,
-        ]);
+        if ($this->debugEnabled) {
+            $this->logger->debug('Prewrite', [
+                'regionId' => $region->regionId,
+                'keyCount' => count($mutations),
+                'pessimistic' => $this->pessimistic,
+            ]);
+        }
 
         $future = $this->grpc->callAsync(
             $address,
@@ -1722,11 +1796,13 @@ final readonly class TwoPhaseCommitter
 
         // Remove the primary batch from outstanding work; commit the
         // remaining batches — including other batches of the primary's
-        // region, which are secondary commits — in parallel (issue #291):
-        // every batch's first attempt is dispatched before any wait begins,
-        // so their server-side latencies overlap. The primary's commit has
-        // already been acknowledged above, which is the protocol's ordering
-        // requirement.
+        // region, which are secondary commits — in parallel (issue #291),
+        // in windows of at most $maxConcurrency (issue #789): every batch's
+        // first attempt in a window is dispatched before any wait begins, so
+        // their server-side latencies overlap, while request batching
+        // (issue #430) can no longer open one future per committed sub-batch.
+        // The primary's commit has already been acknowledged above, which is
+        // the protocol's ordering requirement.
         //
         // The per-region sub-batch ordinals are computed over the original
         // list, before the primary batch is removed, so a later batch of the
@@ -1794,19 +1870,22 @@ final readonly class TwoPhaseCommitter
         }
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
-        // Exception semantics (issues #291 and #275): the batch deadline is
-        // finite by default, so BatchDeadlineExceededException can occur
-        // here AFTER the status was set to Committed — the secondary
-        // commits were dispatched but not all awaited within the deadline.
+        // Exception semantics (issues #291, #275 and #789): the batch
+        // deadline is finite by default and is shared by every window, so
+        // BatchDeadlineExceededException can occur here AFTER the status was
+        // set to Committed — the secondary commits were dispatched but not
+        // all awaited within the deadline.
         // The primary is durably committed (the commit point), so the
         // transaction IS committed. Throwing would invite a retrying caller
         // to apply it twice. Log it like any other secondary-commit failure
         // and return; leftover secondary locks are resolved by readers.
         try {
-            $batchExecutor->executeParallel(
+            $batchExecutor->executeParallelCapped(
                 $regionCalls,
+                $this->maxConcurrency,
                 $this->timeoutConfig->batchDeadlineMs,
                 $labels,
+                continueOnFailure: true,
             );
         } catch (BatchDeadlineExceededException $e) {
             $this->logger->warning(
@@ -1977,11 +2056,13 @@ final readonly class TwoPhaseCommitter
         $request->setKeys($keys);
         $request->setCommitVersion($commitTs);
 
-        $this->logger->debug('Commit', [
-            'regionId' => $region->regionId,
-            'keyCount' => count($keys),
-            'commitTs' => $commitTs,
-        ]);
+        if ($this->debugEnabled) {
+            $this->logger->debug('Commit', [
+                'regionId' => $region->regionId,
+                'keyCount' => count($keys),
+                'commitTs' => $commitTs,
+            ]);
+        }
 
         $future = $this->grpc->callAsync(
             $address,
@@ -2161,10 +2242,12 @@ final readonly class TwoPhaseCommitter
                     }
                 }
                 $pendingKeys = array_values(array_unique($regroupKeys));
-                $this->logger->debug('Rollback re-grouping keys after region split', [
-                    'regionId' => $signalledRegion->regionId,
-                    'keyCount' => count($pendingKeys),
-                ]);
+                if ($this->debugEnabled) {
+                    $this->logger->debug('Rollback re-grouping keys after region split', [
+                        'regionId' => $signalledRegion->regionId,
+                        'keyCount' => count($pendingKeys),
+                    ]);
+                }
             }
         }
     }
@@ -2221,10 +2304,12 @@ final readonly class TwoPhaseCommitter
                 $request->setStartVersion($this->startTs);
                 $request->setKeys($regionKeys);
 
-                $this->logger->debug('BatchRollback', [
-                    'regionId' => $region->regionId,
-                    'keyCount' => count($regionKeys),
-                ]);
+                if ($this->debugEnabled) {
+                    $this->logger->debug('BatchRollback', [
+                        'regionId' => $region->regionId,
+                        'keyCount' => count($regionKeys),
+                    ]);
+                }
 
                 $future = $this->grpc->callAsync(
                     $address,
@@ -2489,12 +2574,14 @@ final readonly class TwoPhaseCommitter
                 $returnValues,
             );
 
-            $this->logger->debug('PessimisticLock', [
-                'regionId' => $groupRegion->regionId,
-                'keyCount' => count($groupKeys),
-                'attempt' => 1,
-                'forUpdateTs' => $forUpdateTs,
-            ]);
+            if ($this->debugEnabled) {
+                $this->logger->debug('PessimisticLock', [
+                    'regionId' => $groupRegion->regionId,
+                    'keyCount' => count($groupKeys),
+                    'attempt' => 1,
+                    'forUpdateTs' => $forUpdateTs,
+                ]);
+            }
 
             $firstAttempts[$groupIndex] = $this->grpc->callAsync(
                 $address,
@@ -2735,12 +2822,14 @@ final readonly class TwoPhaseCommitter
                                     $returnValues,
                                 );
 
-                                $this->logger->debug('PessimisticLock', [
-                                    'regionId' => $region->regionId,
-                                    'keyCount' => count($regionKeys),
-                                    'attempt' => $attempt,
-                                    'forUpdateTs' => $forUpdateTs,
-                                ]);
+                                if ($this->debugEnabled) {
+                                    $this->logger->debug('PessimisticLock', [
+                                        'regionId' => $region->regionId,
+                                        'keyCount' => count($regionKeys),
+                                        'attempt' => $attempt,
+                                        'forUpdateTs' => $forUpdateTs,
+                                    ]);
+                                }
 
                                 /** @var PessimisticLockResponse $response */
                                 $response = $this->grpc->call(
@@ -2878,11 +2967,13 @@ final readonly class TwoPhaseCommitter
                         }
                         $delayMs = min($delayMs, $remainingMs);
 
-                        $this->logger->debug('Pessimistic lock conflict, retrying', [
-                            'attempt' => $attempt,
-                            'delayMs' => $delayMs,
-                            'elapsedMs' => $elapsedMs,
-                        ]);
+                        if ($this->debugEnabled) {
+                            $this->logger->debug('Pessimistic lock conflict, retrying', [
+                                'attempt' => $attempt,
+                                'delayMs' => $delayMs,
+                                'elapsedMs' => $elapsedMs,
+                            ]);
+                        }
                         usleep($delayMs * 1000);
                         $elapsedMs += $delayMs;
 
@@ -2911,10 +3002,12 @@ final readonly class TwoPhaseCommitter
                             }
                         }
                         $pendingKeys = array_values(array_unique($regroupKeys));
-                        $this->logger->debug('Pessimistic lock re-grouping keys after region split', [
-                            'regionId' => $region->regionId,
-                            'keyCount' => count($pendingKeys),
-                        ]);
+                        if ($this->debugEnabled) {
+                            $this->logger->debug('Pessimistic lock re-grouping keys after region split', [
+                                'regionId' => $region->regionId,
+                                'keyCount' => count($pendingKeys),
+                            ]);
+                        }
                         // The regroup abandons the not-yet-awaited
                         // first-attempt futures of the later groups; cancel
                         // them before the re-dispatch below (same rationale
@@ -3137,10 +3230,12 @@ final readonly class TwoPhaseCommitter
                     }
                 }
                 $pendingKeys = array_values(array_unique($regroupKeys));
-                $this->logger->debug('Pessimistic rollback re-grouping keys after region split', [
-                    'regionId' => $signalledRegion->regionId,
-                    'keyCount' => count($pendingKeys),
-                ]);
+                if ($this->debugEnabled) {
+                    $this->logger->debug('Pessimistic rollback re-grouping keys after region split', [
+                        'regionId' => $signalledRegion->regionId,
+                        'keyCount' => count($pendingKeys),
+                    ]);
+                }
             }
         }
     }
@@ -3187,9 +3282,11 @@ final readonly class TwoPhaseCommitter
                 $request->setForUpdateTs($forUpdateTs);
                 $request->setKeys($regionKeys);
 
-                $this->logger->debug('PessimisticRollback', [
-                    'regionId' => $region->regionId,
-                ]);
+                if ($this->debugEnabled) {
+                    $this->logger->debug('PessimisticRollback', [
+                        'regionId' => $region->regionId,
+                    ]);
+                }
 
                 $future = $this->grpc->callAsync(
                     $address,
