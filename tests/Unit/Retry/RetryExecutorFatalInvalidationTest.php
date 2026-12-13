@@ -277,12 +277,17 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $this->cache->put($primaryRegion);
         $executor = $this->createExecutor();
 
+        $error = new StoreNotFoundException(99);
+        $caught = null;
         try {
-            $executor->execute(self::KEY, static function (): string {
-                throw new StoreNotFoundException(99);
+            $executor->execute(self::KEY, static function () use ($error): string {
+                throw $error;
             });
-        } catch (StoreNotFoundException) {
+        } catch (StoreNotFoundException $e) {
+            $caught = $e;
         }
+
+        $this->assertSame($error, $caught, 'fail closed: the original exception must propagate');
 
         $this->assertInstanceOf(
             RegionInfo::class,
@@ -294,6 +299,47 @@ class RetryExecutorFatalInvalidationTest extends TestCase
             'the primary region on the removed store must be dropped',
         );
         $this->assertSame(1, $this->metrics->getInvalidations('fatal_region_error'));
+    }
+    public function testFatalStoreNotFoundKeepsOtherRegionWithOnlyAFollowerOnTheMissingStore(): void
+    {
+        // The sweep drops regions whose LEADER is on the missing store.
+        // A region that merely has a peer there stays cached: in a
+        // replicated topology almost every region has a peer on any given
+        // store, so matching peers would empty the cache (issue #633).
+        $this->cache->put(new RegionInfo(
+            regionId: self::REGION_ID,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        ));
+        $this->cache->put(new RegionInfo(
+            regionId: 78,
+            leaderPeerId: 8,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'p',
+            endKey: 'q',
+            peers: [new PeerInfo(peerId: 9, storeId: 99)],
+        ));
+        $executor = $this->createExecutor();
+
+        try {
+            $executor->execute(self::KEY, static function (): string {
+                throw new StoreNotFoundException(99);
+            });
+        } catch (StoreNotFoundException) {
+        }
+
+        $this->assertInstanceOf(
+            RegionInfo::class,
+            $this->cache->getById(78),
+            'a follower on the missing store does not stale the region',
+        );
+        $this->assertSame(0, $this->metrics->getInvalidations('fatal_region_error'));
     }
     public function testInvalidatesRoutingOnFatalAcceptsStoreNotFound(): void
     {
