@@ -1429,6 +1429,22 @@ before calling `close()`, or expect them to fail. A client built with
 calls continue (and become the application's responsibility when it closes
 the transport).
 
+`batchGet()`, `batchPut()` and `batchDelete()` re-check the closed flag
+between their fan-out windows, and an unbounded `scan()` / `reverseScan()`
+(`limit: 0`) re-checks it before every page; a page that spans several regions
+also re-checks it before every region window. A `close()` that lands while one
+of those units is in flight stops the next window or page before it opens an
+RPC, and the operation throws `ClientClosedException` instead of starting new
+calls on a closed transport (issue #783). Calls already dispatched keep the
+non-graceful contract above. A bounded scan checks the flag on entry and,
+when it spans several segments, before every segment (and before every region
+window of its page fan-out); inside one segment's retries it is not re-checked.
+Other multi-RPC operations — `batchScan()`, `deleteRange()` and SST ingest —
+check the flag only when they are entered. A hand-assembled client that
+injects its own `RawKvBatch` / `RawKvScanner` keeps the guard those objects
+were built with (none by default), so the between-window re-check applies
+only to the default collaborators the client wires itself.
+
 `__destruct()` calls `close()`, so a client built by `create()` releases its
 caches, handles and connections when the object is destroyed. A hand-assembled
 `RawKvClient` releases only its own caches: the transport and PD client it was
