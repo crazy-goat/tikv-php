@@ -860,8 +860,8 @@ final class TxnKvClient
      *     every read and write request the transaction sends — its reads
      *     (get, batchGet, scan) as well as its prewrite, pessimistic-lock,
      *     commit, heartbeat and rollback RPCs (issue #441, issue #336). The
-     *     lock-resolution RPCs are always Normal: they resolve locks of
-     *     other transactions.
+     *     lock-resolution RPCs carry it too, even though they resolve locks
+     *     of other transactions (issue #668).
      *     `lockWaitTimeMs` bounds how long TiKV waits for a contended
      *     pessimistic lock, in milliseconds (issue #443, DIV-07). It
      *     defaults to the client-wide value from `create()` (itself
@@ -978,6 +978,7 @@ final class TxnKvClient
             resourceControl: $resourceControl,
             metrics: $this->metrics,
             tracer: $this->tracer,
+            priority: $priority,
         );
 
         $transaction = new Transaction(

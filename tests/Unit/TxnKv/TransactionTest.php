@@ -5651,6 +5651,48 @@ class TransactionTest extends TestCase
         $this->assertSame(1, $batchContext->getPriority());
     }
 
+    public function testPriorityIsCarriedOnHeartbeatContext(): void
+    {
+        // The last unpinned transactional path (issue #669): the heartbeat
+        // builds its Context through TwoPhaseCommitter::buildContext(), so
+        // it must carry the transaction priority like every other RPC.
+        $this->stubRegionAndStore();
+
+        $heartbeatResponse = new \CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatResponse();
+        $heartbeatResponse->setLockTtl(15000);
+
+        $capturedRequest = null;
+        $this->grpc->method('call')
+            ->willReturnCallback(
+                function (
+                    string $addr,
+                    string $svc,
+                    string $method,
+                    mixed $request,
+                ) use (
+                    &$capturedRequest,
+                    $heartbeatResponse
+                ): object {
+                    if ($method === 'KvTxnHeartBeat') {
+                        $capturedRequest = $request;
+                    }
+                    return match ($method) {
+                        'KvTxnHeartBeat' => $heartbeatResponse,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
+            );
+
+        $txn = $this->createTransaction(['pessimistic' => false, 'priority' => CommandPri::High]);
+        $txn->set('key1', 'value1');
+        $txn->heartbeat(10000);
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatRequest::class, $capturedRequest);
+        $context = $capturedRequest->getContext();
+        $this->assertNotNull($context);
+        $this->assertSame(CommandPri::High, $context->getPriority(), 'priority missing on TxnHeartBeat');
+    }
+
     public function testRollbackWithNumericPrimaryKeySendsStringKeys(): void
     {
         // The first written key becomes the primary key; a numeric-string
