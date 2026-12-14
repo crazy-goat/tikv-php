@@ -234,7 +234,7 @@ class SstIngestorTest extends TestCase
             ) use (
                 $writeResponse,
                 &$captured
-): Message {
+            ): Message {
                 $captured = $requests;
                 return $writeResponse;
             });
@@ -292,7 +292,7 @@ class SstIngestorTest extends TestCase
             ) use (
                 $writeResponse,
                 &$captured
-): Message {
+            ): Message {
                 $captured = $requests;
                 return $writeResponse;
             });
@@ -1159,7 +1159,7 @@ class SstIngestorTest extends TestCase
             ) use (
                 $writeResponse,
                 &$capturedRequests
-): Message {
+            ): Message {
                 $capturedRequests = $requests;
                 return $writeResponse;
             });
@@ -1203,7 +1203,7 @@ class SstIngestorTest extends TestCase
             ) use (
                 $writeResponse,
                 &$capturedRequests
-): Message {
+            ): Message {
                 $capturedRequests = $requests;
                 return $writeResponse;
             });

@@ -118,11 +118,11 @@ class NoInfiniteDeadlineGuardTest extends TestCase
     public function testTheScanStillFindsAnInfiniteDeadlineSite(): void
     {
         $code = <<<'PHP'
-        <?php
-        $deadline = $timeoutMs > 0
-            ? Timeval::now()->add(new Timeval($timeoutMs * 1000))
-            : Timeval::infFuture();
-        PHP;
+            <?php
+            $deadline = $timeoutMs > 0
+                ? Timeval::now()->add(new Timeval($timeoutMs * 1000))
+                : Timeval::infFuture();
+            PHP;
 
         $sites = $this->infiniteDeadlineSites($code);
 
@@ -175,7 +175,7 @@ class NoInfiniteDeadlineGuardTest extends TestCase
             }
         }
 
-        usort($files, static fn (array $a, array $b): int => $a[1] <=> $b[1]);
+        usort($files, static fn(array $a, array $b): int => $a[1] <=> $b[1]);
 
         return $files;
     }

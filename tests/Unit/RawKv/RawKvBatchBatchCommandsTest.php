@@ -68,7 +68,7 @@ final class RawKvBatchBatchCommandsTest extends TestCase
             2 => $this->region(2, 'm', ''),
         ];
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $regions[1] : $regions[2],
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $regions[1] : $regions[2],
         );
         $this->pdClient->method('scanRegions')->willReturn(array_values($regions));
         $store = new Store();

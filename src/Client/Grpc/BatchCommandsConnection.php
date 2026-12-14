@@ -40,9 +40,7 @@ final class BatchCommandsConnection implements BatchCommandsStreamInterface
      */
     public const DEFAULT_STREAM_DEADLINE_MS = 60000;
 
-    private function __construct(private readonly Call $call, private bool $initialMetadataReceived = false)
-    {
-    }
+    private function __construct(private readonly Call $call, private bool $initialMetadataReceived = false) {}
 
     /**
      * Open a BatchCommands stream on the given channel.

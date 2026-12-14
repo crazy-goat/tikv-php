@@ -758,7 +758,7 @@ class StabilityPolicyGuardTest extends TestCase
         }
 
         return array_map(
-            static fn (string $item): string => explode(' — ', $item, 2)[0],
+            static fn(string $item): string => explode(' — ', $item, 2)[0],
             $items,
         );
     }
@@ -1170,7 +1170,7 @@ class StabilityPolicyGuardTest extends TestCase
     {
         return array_filter(
             $this->breakingEntriesIn($changelog),
-            static fn (string $entry): bool => !str_contains($entry, 'Migration:'),
+            static fn(string $entry): bool => !str_contains($entry, 'Migration:'),
         );
     }
 

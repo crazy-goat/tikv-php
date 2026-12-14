@@ -2845,7 +2845,7 @@ class RawKvClientTest extends TestCase
         $this->assertSame(
             ['a', 'm'],
             array_map(
-                static fn (RawScanRequest $request): string => $request->getStartKey(),
+                static fn(RawScanRequest $request): string => $request->getStartKey(),
                 $firstWindow,
             ),
         );
@@ -3016,6 +3016,55 @@ class RawKvClientTest extends TestCase
         $this->assertSame('k1', $result[0][0]['key']);
     }
 
+    public function testBatchScanFallsBackSequentiallyOnPerPairKeyError(): void
+    {
+        // The batchScan waiter parses the async response through
+        // parseScanPairs(); a per-pair KeyError there must re-run the
+        // sub-range through the sequential retrying path (issue #631).
+        $region = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: '',
+        );
+
+        $this->regionCache->method('getRegionsInRange')->willReturn([$region]);
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pairError = new \CrazyGoat\Proto\Kvrpcpb\KeyError();
+        $pairError->setRetryable('too old');
+        $badPair = new KvPair();
+        $badPair->setKey('k1');
+        $badPair->setError($pairError);
+        $badResponse = new RawScanResponse();
+        $badResponse->setKvs([$badPair]);
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            fn(): GrpcFuture => $this->okFuture($badResponse),
+        );
+
+        $pair = new KvPair();
+        $pair->setKey('k1');
+        $pair->setValue('v1');
+        $clean = new RawScanResponse();
+        $clean->setKvs([$pair]);
+
+        $this->grpc->expects($this->atLeastOnce())->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => $clean,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $result = $this->client->batchScan([['a', 'z']], 10);
+
+        $this->assertSame('k1', $result[0][0]['key']);
+    }
     public function testBatchScanFallsBackWhenMiddleRegionShrankAfterEnumeration(): void
     {
         // The cached chain is stale: the middle region still claims [m, t)
@@ -3277,6 +3326,80 @@ class RawKvClientTest extends TestCase
         $this->assertSame(['a', 'm', 'q', 't'], $syncStarts);
     }
 
+    public function testParallelScanFallsBackSequentiallyOnPerPairKeyError(): void
+    {
+        // A per-pair KeyError in a parallel-scan response reaches
+        // parseScanPairs() outside the RetryExecutor; the scan must fall
+        // back to the sequential path instead of failing (issue #631).
+        $region1 = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        );
+        $region2 = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: 'z',
+        );
+
+        $this->regionCache->method('getRegionsInRange')->willReturn([$region1, $region2]);
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $pairError = new \CrazyGoat\Proto\Kvrpcpb\KeyError();
+        $pairError->setRetryable('too old');
+        $badPair = new KvPair();
+        $badPair->setKey('a1');
+        $badPair->setError($pairError);
+        $badResponse = new RawScanResponse();
+        $badResponse->setKvs([$badPair]);
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+            ) use ($badResponse): GrpcFuture {
+                /** @var RawScanRequest $request */
+                $response = $request->getStartKey() === 'a'
+                    ? $badResponse
+                    : $this->scanResponseWithKeys('m1');
+                return $this->okFuture($response);
+            },
+        );
+
+        /** @var list<string> $syncStarts */
+        $syncStarts = [];
+        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+            function (string $address, string $service, string $method, Message $request) use (&$syncStarts): Message {
+                /** @var RawScanRequest $request */
+                $syncStarts[] = $request->getStartKey();
+
+                return match ($request->getStartKey()) {
+                    'a' => $this->scanResponseWithKeys('a1'),
+                    'm' => $this->scanResponseWithKeys('m1'),
+                    default => new RawScanResponse(),
+                };
+            },
+        );
+
+        $result = $this->client->scan('a', 'z', 0, false);
+
+        $this->assertSame(['a1', 'm1'], array_column($result, 'key'));
+        $this->assertSame(['a', 'm'], $syncStarts);
+    }
     // ========================================================================
     // compareAndSwap()
     // ========================================================================
@@ -4607,7 +4730,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4640,7 +4763,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4733,7 +4856,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4769,7 +4892,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
                 $capturedRequest = $request;
                 return $response;
             });

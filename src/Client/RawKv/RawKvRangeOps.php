@@ -65,8 +65,7 @@ final readonly class RawKvRangeOps
          * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
          */
         private ?Closure $retryClassifier = null,
-    ) {
-    }
+    ) {}
 
     /**
      * Delete [startKey, endKey) across every region the range spans.
