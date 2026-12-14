@@ -816,6 +816,27 @@ final class RawKvClient
         }
     }
 
+    /**
+     * Size-check one batchScan range (issue #813). The parameter stays
+     * `mixed` on purpose: the ranges array is user input, and a malformed
+     * range must fall through to the scanner's own shape validation
+     * instead of failing here with a destructure error.
+     */
+    private function validateBatchScanRangeSize(mixed $range): void
+    {
+        if (!is_array($range)) {
+            return;
+        }
+        $startKey = $range[0] ?? null;
+        $endKey = $range[1] ?? null;
+        if (is_string($startKey)) {
+            $this->validateKeySize($startKey, 'batchScan');
+        }
+        if (is_string($endKey) && $endKey !== '') {
+            $this->validateKeySize($endKey, 'batchScan');
+        }
+    }
+
     private function validateKeySize(string $key, string $method): void
     {
         $len = strlen($key);
@@ -1547,10 +1568,11 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When batchSize is below 1 or above
-     *         MAX_SCAN_LIMIT, or when the range is reversed (`$startKey` sorts
-     *         after a non-empty `$endKey`). The scan RPCs run during
-     *         iteration; the exceptions they raise are documented on
-     *         {@see ScanIterator}.
+     *         MAX_SCAN_LIMIT, when the range is reversed (`$startKey` sorts
+     *         after a non-empty `$endKey`), or when `$startKey` (or a
+     *         non-empty `$endKey`) exceeds the maximum key size (issue
+     *         #813). The scan RPCs run during iteration; the exceptions
+     *         they raise are documented on {@see ScanIterator}.
      */
     public function scanIterator(
         string $startKey,
@@ -1559,6 +1581,10 @@ final class RawKvClient
         bool $keyOnly = false,
     ): ScanIterator {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'scanIterator');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'scanIterator');
+        }
 
         return $this->scanner->scanIterator(
             $startKey,
@@ -1573,12 +1599,14 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When batchSize is below 1 or above
-     *         MAX_SCAN_LIMIT. The scan RPCs run during iteration; the
+     *         MAX_SCAN_LIMIT, or when `$prefix` exceeds the maximum key
+     *         size (issue #813). The scan RPCs run during iteration; the
      *         exceptions they raise are documented on {@see ScanIterator}.
      */
     public function scanPrefixIterator(string $prefix, int $batchSize = 1024, bool $keyOnly = false): ScanIterator
     {
         $this->ensureOpen();
+        $this->validateKeySize($prefix, 'scanPrefixIterator');
 
         return $this->scanner->scanPrefixIterator(
             $prefix,
@@ -1656,7 +1684,8 @@ final class RawKvClient
      * instead of truncating (issue #440). A bounded scan (`limit > 0`)
      * returns at most `limit` rows, so a result whose count equals the limit
      * may be truncated. A negative `limit` throws `InvalidArgumentException`
-     * before any RPC.
+     * before any RPC, as does a `$prefix` above the maximum key size
+     * (issue #813).
      *
      * For large prefixes prefer {@see RawKvClient::scanPrefixIterator()},
      * which pages the prefix with constant memory and has no row cap.
@@ -1682,6 +1711,7 @@ final class RawKvClient
     public function scanPrefix(string $prefix, int $limit = 0, bool $keyOnly = false): array
     {
         $this->ensureOpen();
+        $this->validateKeySize($prefix, 'scanPrefix');
 
         return $this->scanner->scanPrefix($prefix, $limit, $keyOnly, $this->columnFamily);
     }
@@ -1784,8 +1814,9 @@ final class RawKvClient
      *
      * @throws ClientClosedException
      * @throws InvalidArgumentException When `eachLimit` is invalid, a range is
-     *         not a `[startKey, endKey]` pair of strings, or a range is
-     *         reversed (`$startKey` sorts after a non-empty `$endKey`)
+     *         not a `[startKey, endKey]` pair of strings, a range is
+     *         reversed (`$startKey` sorts after a non-empty `$endKey`), or a
+     *         start/end key exceeds the maximum key size (issue #813)
      * @throws BatchPartialFailureException A per-range or per-region failure —
      *     including a `RegionException`, a `GrpcException`, a region's
      *     exhausted retry budget or a missing store — is reported inside
@@ -1801,6 +1832,13 @@ final class RawKvClient
             return [];
         }
 
+        // Issue #813: reject oversized keys before any RPC, like scan().
+        // Malformed (non-pair) ranges fall through to the scanner, which
+        // owns their InvalidArgumentException.
+        foreach ($ranges as $range) {
+            $this->validateBatchScanRangeSize($range);
+        }
+
         return $this->scanner->batchScan($ranges, $eachLimit, $keyOnly, $this->columnFamily);
     }
 
@@ -1811,7 +1849,8 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When the range is reversed
-     *         (`$startKey` sorts after a non-empty `$endKey`)
+     *         (`$startKey` sorts after a non-empty `$endKey`) or a key
+     *         exceeds the maximum key size (issue #813)
      * @throws RegionException
      * @throws GrpcException
      * @throws BatchPartialFailureException A region whose retry loop exhausted
@@ -1825,6 +1864,10 @@ final class RawKvClient
     public function deleteRange(string $startKey, string $endKey): void
     {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'deleteRange');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'deleteRange');
+        }
 
         $this->rangeOps->deleteRange($startKey, $endKey, $this->columnFamily);
     }
@@ -1863,9 +1906,10 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When the range is reversed
-     *         (`$startKey` sorts after a non-empty `$endKey`) or the client's
-     *         column family is neither `''` nor `'default'` (`RawChecksum`
-     *         has no `cf` field)
+     *         (`$startKey` sorts after a non-empty `$endKey`), a key exceeds
+     *         the maximum key size (issue #813), or the client's column
+     *         family is neither `''` nor `'default'` (`RawChecksum` has no
+     *         `cf` field)
      * @throws RegionException
      * @throws GrpcException
      * @throws BatchPartialFailureException A region whose retry loop exhausted
@@ -1879,6 +1923,10 @@ final class RawKvClient
     public function checksum(string $startKey, string $endKey): ChecksumResult
     {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'checksum');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'checksum');
+        }
 
         return $this->rangeOps->checksum($startKey, $endKey, $this->columnFamily);
     }
