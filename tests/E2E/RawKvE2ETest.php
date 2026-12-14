@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\E2E;
 
+use CrazyGoat\Proto\Kvrpcpb\SplitRegionRequest;
+use CrazyGoat\Proto\Kvrpcpb\SplitRegionResponse;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\ConnectionFactory;
@@ -15,6 +17,7 @@ use CrazyGoat\TiKV\Client\RawKv\CasResult;
 use CrazyGoat\TiKV\Client\RawKv\ChecksumResult;
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 use CrazyGoat\TiKV\Client\RawKv\RawKvSplitter;
+use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use PHPUnit\Framework\TestCase;
 
@@ -481,7 +484,9 @@ class RawKvE2ETest extends TestCase
     /**
      * Multi-region batch correctness check.
      *
-     * Writes 600 keys (well over the region size split boundary) and reads
+     * Splits the keyspace into at least three regions across the key
+     * range first (600 small keys alone would stay in one region at the
+     * default 96 MiB split size, issue #912), writes 600 keys, and reads
      * them back in a single batch operation. With the dispatch-phase refactor
      * in #81 every region's send RPC is issued before any wait begins, so
      * the cluster receives all fan-out sends together and the resulting
@@ -496,6 +501,17 @@ class RawKvE2ETest extends TestCase
             $key = $prefix . str_pad((string) $i, 4, '0', STR_PAD_LEFT);
             $pairs[$key] = "v{$i}";
         }
+
+        // Issue #912: actually split the keyspace across the key range
+        // and prove PD reports more than one region for it, so this
+        // test really exercises a cross-region fan-out.
+        $regionCount = $this->splitRawKeyspaceIntoRegions(
+            $this->pdEndpoints(),
+            $prefix,
+            $prefix . '0600',
+            [$prefix . '0200', $prefix . '0400'],
+        );
+        $this->assertGreaterThanOrEqual(3, $regionCount, 'The batch range must span at least three regions');
 
         $this->testClient->batchPut($pairs);
         foreach (array_keys($pairs) as $key) {
@@ -1411,7 +1427,9 @@ class RawKvE2ETest extends TestCase
         $this->assertNull($results['sit-ko-b']);
     }
 
-    public function testScanIteratorMultipleBatchesAcrossRegions(): void
+    // Issue #912: this covers several iterator batches (pages), not
+    // several regions — the name says exactly that now.
+    public function testScanIteratorMultipleBatches(): void
     {
         // Insert enough keys to span multiple batches
         $pairs = [];
@@ -3264,8 +3282,18 @@ class RawKvE2ETest extends TestCase
 
     public function testBatchOperationsAcrossManyRegionsWithSplitting(): void
     {
-        // Keys with different prefixes should land in different regions
-        // This tests both region-level parallelism AND sub-batch splitting
+        // Split the a..k range into at least three regions first
+        // (issue #912), so the prefix groups really land in different
+        // regions: [.., c), [c, g), [g, ..). This tests both
+        // region-level parallelism AND sub-batch splitting.
+        $regionCount = $this->splitRawKeyspaceIntoRegions(
+            $this->pdEndpoints(),
+            'a',
+            'k',
+            ['c', 'g'],
+        );
+        $this->assertGreaterThanOrEqual(3, $regionCount, 'The a..k range must span at least three regions');
+
         $pairs = [];
         $prefixes = ['a-', 'b-', 'c-', 'd-', 'e-', 'f-', 'g-', 'h-', 'i-', 'j-'];
         foreach ($prefixes as $prefix) {
@@ -3296,6 +3324,87 @@ class RawKvE2ETest extends TestCase
     // ========================================================================
     // Client lifecycle (close behavior)
     // ========================================================================
+
+    /**
+     * Split the raw keyspace so [$rangeStart, $rangeEnd) spans at least
+     * count($splitKeys) + 1 regions (issue #912), and return how many
+     * regions PD reports for the range. Mirrors the SplitRegion helper
+     * in TxnKvE2ETest: PD reports region boundaries MCE-encoded, so
+     * the lookups go through the Mode::Txn codec (boundaries come back
+     * as raw user keys) even though this is the RawKV suite — with a
+     * Mode::Raw bundle getRegion() misroutes against encoded bounds.
+     *
+     * @param string[] $pdEndpoints
+     * @param string[] $splitKeys
+     */
+    private function splitRawKeyspaceIntoRegions(
+        array $pdEndpoints,
+        string $rangeStart,
+        string $rangeEnd,
+        array $splitKeys,
+    ): int {
+        $bundle = ConnectionFactory::create($pdEndpoints, null, [], new CodecV1(Mode::Txn));
+
+        try {
+            $regionsInRange = fn(): array => $bundle->pdClient->scanRegions($rangeStart, $rangeEnd);
+            $target = count($splitKeys) + 1;
+
+            $attempt = 0;
+            while (count($regionsInRange()) < $target && $attempt < 5) {
+                $attempt++;
+                foreach ($splitKeys as $splitKey) {
+                    $region = $bundle->pdClient->getRegion($splitKey);
+                    if ($region->startKey === $splitKey) {
+                        continue;
+                    }
+                    $store = $bundle->pdClient->getStore($region->leaderStoreId);
+                    $this->assertNotNull($store, 'Leader store must be resolvable for SplitRegion');
+
+                    $request = new SplitRegionRequest();
+                    $request->setContext(RegionContextFactory::fromRegionInfo($region));
+                    $request->setSplitKey($splitKey);
+
+                    /** @var SplitRegionResponse $response */
+                    $response = $bundle->grpc->call(
+                        (string) $store->getAddress(),
+                        'tikvpb.Tikv',
+                        'SplitRegion',
+                        $request,
+                        SplitRegionResponse::class,
+                        5000,
+                    );
+
+                    if ($response->hasRegionError()) {
+                        throw new \RuntimeException(sprintf(
+                            'SplitRegion failed: %s',
+                            $response->getRegionError() !== null
+                                ? $response->getRegionError()->getMessage()
+                                : 'unknown region error',
+                        ));
+                    }
+                    usleep(200_000);
+                }
+                // Wait for PD to learn the new boundaries.
+                for ($i = 0; $i < 30; $i++) {
+                    if (count($regionsInRange()) >= $target) {
+                        break;
+                    }
+                    usleep(500_000);
+                }
+            }
+
+            return count($regionsInRange());
+        } finally {
+            $bundle->grpc->close();
+            $bundle->pdClient->close();
+        }
+    }
+
+    /** @return string[] */
+    private function pdEndpoints(): array
+    {
+        return getenv('PD_ENDPOINTS') ? explode(',', (string) getenv('PD_ENDPOINTS')) : ['pd:2379'];
+    }
 
     private function createFreshClient(): RawKvClient
     {
