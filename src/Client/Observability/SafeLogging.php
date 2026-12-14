@@ -25,9 +25,7 @@ use Throwable;
  */
 final class SafeLogging
 {
-    private function __construct()
-    {
-    }
+    private function __construct() {}
 
     /**
      * Emit one record, ignoring a logger that is unusable.

@@ -191,7 +191,7 @@ class TestSuiteSelectorGuardTest extends TestCase
 
                 $e2eSuites = array_values(array_filter(
                     $this->suiteSelectorsIn($command),
-                    fn (string $suite): bool => str_starts_with($suite, self::E2E_SUITE_PREFIX),
+                    fn(string $suite): bool => str_starts_with($suite, self::E2E_SUITE_PREFIX),
                 ));
 
                 if ($e2eSuites === []) {
@@ -613,7 +613,7 @@ class TestSuiteSelectorGuardTest extends TestCase
     private function testFileCount(string $directory, array $excludes, string $root): int
     {
         $excluded = array_map(
-            fn (string $exclude): string => rtrim($exclude, '/'),
+            fn(string $exclude): string => rtrim($exclude, '/'),
             $excludes,
         );
         $prefix = rtrim($root, '/') . '/';
@@ -689,7 +689,7 @@ class TestSuiteSelectorGuardTest extends TestCase
     {
         return array_values(array_filter(
             $this->declaredTestSuites(),
-            fn (string $suite): bool => str_starts_with($suite, self::E2E_SUITE_PREFIX),
+            fn(string $suite): bool => str_starts_with($suite, self::E2E_SUITE_PREFIX),
         ));
     }
 

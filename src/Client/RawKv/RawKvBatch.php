@@ -84,8 +84,7 @@ final readonly class RawKvBatch
          * @var (Closure(): void)|null
          */
         private ?Closure $ensureOpen = null,
-    ) {
-    }
+    ) {}
 
     /**
      * The returned map inherits PHP's array-key semantics: a canonical

@@ -99,7 +99,7 @@ final class OuterRpcDeadlineClampTest extends TestCase
         $this->pdClient->method('getTimestamp')->willReturn(9001);
         $this->pdClient->method('getLowResolutionTimestamp')->willReturn(9002);
 
-        $this->responder = static fn (string $method): Message => match ($method) {
+        $this->responder = static fn(string $method): Message => match ($method) {
             'KvPrewrite' => new PrewriteResponse(),
             'KvCommit' => new CommitResponse(),
             'KvGet' => new GetResponse(),
@@ -262,7 +262,7 @@ final class OuterRpcDeadlineClampTest extends TestCase
     {
         return array_values(array_filter(
             $this->callTimeouts,
-            static fn (array $call): bool => in_array($call['method'], $methods, true),
+            static fn(array $call): bool => in_array($call['method'], $methods, true),
         ));
     }
 
@@ -353,7 +353,7 @@ final class OuterRpcDeadlineClampTest extends TestCase
             'k1',
             $state,
             $executor,
-            static fn (): RetryVerdict => RetryVerdict::pass(),
+            static fn(): RetryVerdict => RetryVerdict::pass(),
         );
 
         $calls = $this->callsTo('KvTxnHeartBeat');

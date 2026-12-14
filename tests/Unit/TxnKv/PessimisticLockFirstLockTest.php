@@ -92,7 +92,7 @@ final class PessimisticLockFirstLockTest extends TestCase
         );
 
         $this->pdClient->method('getRegion')->willReturnCallback(
-            fn (string $key): RegionInfo => KeyOrder::lt($key, 'm')
+            fn(string $key): RegionInfo => KeyOrder::lt($key, 'm')
                 ? $this->leftRegion
                 : $this->rightRegion,
         );
@@ -198,7 +198,7 @@ final class PessimisticLockFirstLockTest extends TestCase
     {
         return array_values(array_filter(
             $this->lockRequests,
-            static fn (PessimisticLockRequest $request): bool => $request->getIsFirstLock(),
+            static fn(PessimisticLockRequest $request): bool => $request->getIsFirstLock(),
         ));
     }
 
@@ -311,7 +311,7 @@ final class PessimisticLockFirstLockTest extends TestCase
 
         $primaryRequests = array_values(array_filter(
             $this->lockRequests,
-            fn (PessimisticLockRequest $request): bool => $this->requestKeys($request) === ['a2'],
+            fn(PessimisticLockRequest $request): bool => $this->requestKeys($request) === ['a2'],
         ));
         self::assertCount(2, $primaryRequests, 'the primary batch must be retried once');
         self::assertTrue($primaryRequests[0]->getIsFirstLock());

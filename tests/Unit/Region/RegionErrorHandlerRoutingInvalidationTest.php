@@ -225,8 +225,7 @@ class RegionErrorHandlerRoutingInvalidationTest extends TestCase
             ->method('invalidate')
             ->with(self::REGION_ID, 'region_error');
 
-        $exception = $this->checkAndCatch(static function (Error $error): void {
-        });
+        $exception = $this->checkAndCatch(static function (Error $error): void {});
 
         $this->assertNull($exception->errorKind);
     }
