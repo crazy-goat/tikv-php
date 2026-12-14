@@ -72,6 +72,14 @@ final readonly class RawKvAtomic
         // The fatal verdict runs the executor's own fatal path, which also
         // closes a broken channel (issue #534).
         $classifier = static function (TiKvException $e): RetryVerdict {
+            if ($e instanceof CasIndeterminateException) {
+                // Never retried, whatever a client-level classifier says:
+                // a per-call verdict wins over options['retryClassifier']
+                // (issue #719 precedence), and re-sending a CAS whose
+                // outcome is unknown could report a false failure.
+                return RetryVerdict::fatal();
+            }
+
             if ($e instanceof GrpcException) {
                 return RetryVerdict::fatal();
             }

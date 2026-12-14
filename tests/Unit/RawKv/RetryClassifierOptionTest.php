@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\RawKv;
 
+use CrazyGoat\Proto\Errorpb\Error;
+use CrazyGoat\Proto\Errorpb\UndeterminedResult;
 use CrazyGoat\Proto\ImportSstpb\SwitchModeResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawCASResponse;
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
@@ -16,6 +19,8 @@ use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
+use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use Google\Protobuf\Internal\Message;
@@ -286,4 +291,36 @@ class RetryClassifierOptionTest extends TestCase
 
         $client->close();
     }
-}
+
+    /**
+     * Issue #853 review: a client classifier that retries everything must
+     * not re-send a CAS whose outcome is indeterminate. The per-call CAS
+     * classifier answers fatal for CasIndeterminateException, and a
+     * per-call verdict wins over the client-level one (issue #719).
+     */
+    public function testClientClassifierCannotForceRetryOfIndeterminateCas(): void
+    {
+        $error = new Error();
+        $error->setUndeterminedResult(new UndeterminedResult());
+        $response = new RawCASResponse();
+        $response->setRegionError($error);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method")
+            });
+
+        $client = new RawKvClient(
+            $this->pdClient,
+            $this->grpc,
+            $this->regionCache,
+            retryClassifier: static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss),
+        );
+        $client->setAtomicForCAS(true);
+
+        $this->expectException(CasIndeterminateException::class);
+
+        $client->compareAndSwap('key', null, 'value');
+    }}
