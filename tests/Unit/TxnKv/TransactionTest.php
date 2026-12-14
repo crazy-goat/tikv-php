@@ -4709,6 +4709,214 @@ class TransactionTest extends TestCase
     }
 
     /**
+     * Issue #849: a retried SECONDARY commit must use the refreshed
+     * region. The first secondary attempt answers NotLeader with a new
+     * leader on store 2; the retry must be re-resolved and sent to
+     * store 2. Pre-fix, commitWithRetry() captured the RegionInfo in its
+     * closure, so the retry replayed the stale leader store and the
+     * secondary locks stayed behind (the failure is swallowed, so the
+     * transaction still reads Committed — only the addresses differ).
+     */
+    public function testSecondaryCommitRetriesOnNotLeaderAndResolvesFreshRegion(): void
+    {
+        $region1 = $this->makeRegion(1, '', 'k2'); // holds the primary 'k1'
+        $region2 = $this->makeRegion(2, 'k2', ''); // holds the secondary 'k3'
+        $cache = $this->stubStatefulRegionCache([$region1, $region2]);
+        $this->regionCache->method('switchLeader')
+            ->willReturnCallback($cache->switchLeader(...));
+        $this->pdClient->method('scanRegions')->willReturn([$region1, $region2]);
+        $this->pdClient->method('getStore')->willReturnCallback(
+            function (int $storeId): Store {
+                $store = new Store();
+                $store->setId($storeId);
+                $store->setAddress('127.0.0.1:2016' . $storeId);
+                return $store;
+            },
+        );
+        $this->pdClient->method('getTimestamp')->willReturn(2000);
+
+        $leader = new Peer();
+        $leader->setId(22);
+        $leader->setStoreId(2);
+        $notLeader = new \CrazyGoat\Proto\Errorpb\NotLeader();
+        $notLeader->setRegionId(2);
+        $notLeader->setLeader($leader);
+        $regionError = new \CrazyGoat\Proto\Errorpb\Error();
+        $regionError->setMessage('not leader');
+        $regionError->setNotLeader($notLeader);
+        $staleResponse = new CommitResponse();
+        $staleResponse->setRegionError($regionError);
+
+        /** @var list<array{address: string, regionId: int, keys: list<string>}> $commitCalls */
+        $commitCalls = [];
+        $this->grpc->method('call')->willReturnCallback(
+            function (
+                string $address,
+                string $svc,
+                string $method,
+                mixed $request,
+            ) use (&$commitCalls, $staleResponse): object {
+                if ($method === 'KvCommit') {
+                    self::assertInstanceOf(CommitRequest::class, $request);
+                    $regionId = (int) $request->getContext()?->getRegionId();
+                    $keys = array_values(iterator_to_array($request->getKeys()));
+                    $commitCalls[] = ['address' => $address, 'regionId' => $regionId, 'keys' => $keys];
+                    if ($regionId === 2 && $address === '127.0.0.1:20161') {
+                        return $staleResponse;
+                    }
+                    return new CommitResponse();
+                }
+
+                return match ($method) {
+                    'KvPrewrite' => new PrewriteResponse(),
+                    default => throw new \RuntimeException("Unexpected method: " . $method),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1');
+        $txn->set('k3', 'v3');
+        $txn->commit();
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertSame(
+            [
+                ['address' => '127.0.0.1:20161', 'regionId' => 1, 'keys' => ['k1']],
+                ['address' => '127.0.0.1:20161', 'regionId' => 2, 'keys' => ['k3']],
+                ['address' => '127.0.0.1:20162', 'regionId' => 2, 'keys' => ['k3']],
+            ],
+            $commitCalls,
+        );
+        $this->assertSame(2, $cache->getById(2)?->leaderStoreId);
+    }
+
+    /**
+     * Issue #849: a split during a secondary commit retry must be handled.
+     * The retry re-resolves the region; when the fresh (post-split) region
+     * no longer covers the whole batch, the commit re-groups and sends
+     * each key to its own post-split region instead of replaying the
+     * whole batch against the stale region.
+     */
+    public function testSecondaryCommitRegroupsAfterSplitDuringRetry(): void
+    {
+        $region1 = $this->makeRegion(1, '', 'k2'); // holds the primary 'k1'
+        $stale = $this->makeRegion(2, 'k2', ''); // pre-split secondary region
+        $left = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: 'k2',
+            endKey: 'k5',
+        );
+        $right = new RegionInfo(
+            regionId: 3,
+            leaderPeerId: 3,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: 'k5',
+            endKey: '',
+        );
+
+        $cache = $this->stubStatefulRegionCache([$region1, $stale]);
+        $this->regionCache->method('invalidate')->willReturnCallback($cache->invalidate(...));
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getTimestamp')->willReturn(3000);
+        // Before the split PD serves the stale layout; once the
+        // EpochNotMatch response has been served, PD serves the
+        // post-split layout (batchResolveRegions() re-scans on a miss).
+        $splitServed = false;
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            function () use (&$splitServed, $region1, $stale, $left, $right): array {
+                return $splitServed ? [$region1, $left, $right] : [$region1, $stale];
+            },
+        );
+
+        $epoch = new RegionEpoch();
+        $epoch->setConfVer(1);
+        $epoch->setVersion(2);
+        $leftPeer = new Peer();
+        $leftPeer->setId(2);
+        $leftPeer->setStoreId(1);
+        $protoLeft = new Region();
+        $protoLeft->setId(2);
+        $protoLeft->setStartKey('k2');
+        $protoLeft->setEndKey('k5');
+        $protoLeft->setRegionEpoch($epoch);
+        $protoLeft->setPeers([$leftPeer]);
+
+        $payload = new EpochNotMatch();
+        $payload->setCurrentRegions([$protoLeft]);
+        $regionError = new \CrazyGoat\Proto\Errorpb\Error();
+        $regionError->setMessage('epoch not match');
+        $regionError->setEpochNotMatch($payload);
+        $staleResponse = new CommitResponse();
+        $staleResponse->setRegionError($regionError);
+
+        /** @var list<CommitRequest> $commitRequests */
+        $commitRequests = [];
+        $this->grpc->method('call')->willReturnCallback(
+            function (
+                string $address,
+                string $service,
+                string $method,
+                mixed $request,
+            ) use (
+                &$commitRequests,
+                $staleResponse,
+                &$splitServed,
+            ): object {
+                if ($method === 'KvCommit') {
+                    self::assertInstanceOf(CommitRequest::class, $request);
+                    $commitRequests[] = $request;
+                    if (count($commitRequests) === 2) {
+                        $splitServed = true;
+                        return $staleResponse;
+                    }
+
+                    return new CommitResponse();
+                }
+
+                return match ($method) {
+                    'KvPrewrite' => new PrewriteResponse(),
+                    default => throw new \RuntimeException("Unexpected method: " . $method),
+                };
+            },
+        );
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+        $txn->set('k1', 'v1'); // primary — region 1
+        $txn->set('k3', 'v3'); // secondary — stale region 2, then left half
+        $txn->set('k9', 'v9'); // secondary — stale region 2, then right half
+        $txn->commit();
+
+        $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertCount(4, $commitRequests);
+
+        $retriedLeft = $commitRequests[2];
+        $this->assertSame(2, $retriedLeft->getContext()?->getRegionId());
+        $this->assertSame(['k3'], array_values(iterator_to_array($retriedLeft->getKeys())));
+
+        $retriedRight = $commitRequests[3];
+        $this->assertSame(3, $retriedRight->getContext()?->getRegionId());
+        $this->assertSame(['k9'], array_values(iterator_to_array($retriedRight->getKeys())));
+
+        $expectedRanges = [1 => [$region1->startKey, $region1->endKey], 2 => [$left->startKey, $left->endKey], 3 => [$right->startKey, $right->endKey]];
+        foreach (array_slice($commitRequests, 2) as $request) {
+            $regionId = (int) $request->getContext()?->getRegionId();
+            [$start, $end] = $expectedRanges[$regionId];
+            foreach ($request->getKeys() as $key) {
+                self::assertTrue(
+                    KeyOrder::inRange($key, $start, $end),
+                    sprintf('commit key %s must be inside region %d [%s, %s)', $key, $regionId, $start, $end),
+                );
+            }
+        }
+    }
+    /**
      * Issue #326 (TEST-06): a KeyError returned by the PRIMARY region's
      * KvCommit must propagate as a TransactionConflictException — the
      * transaction's fate is undecided and the caller must know the commit

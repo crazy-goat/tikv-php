@@ -1820,7 +1820,6 @@ final readonly class TwoPhaseCommitter
          */
         $swallowedFailures = [];
         foreach ($keysByRegion as $batchIndex => $batch) {
-            $region = $batch['region'];
             $regionKeys = $batch['keys'];
             $firstKey = $regionKeys[0] ?? '';
 
@@ -1831,7 +1830,6 @@ final readonly class TwoPhaseCommitter
             // collector is captured by reference: arrow functions capture by
             // value, which would silently drop every recorded failure.
             $regionCalls[] = function () use (
-                $region,
                 $regionKeys,
                 $firstKey,
                 $state,
@@ -1841,7 +1839,6 @@ final readonly class TwoPhaseCommitter
                 &$swallowedFailures,
             ): CheckedGrpcFuture {
                 return $this->secondaryCommitSwallowing(
-                    $region,
                     $regionKeys,
                     $firstKey,
                     $state,
@@ -1920,7 +1917,6 @@ final readonly class TwoPhaseCommitter
      *        all peers have been awaited (issue #691)
      */
     private function secondaryCommitSwallowing(
-        RegionInfo $region,
         array $regionKeys,
         string $firstKey,
         TransactionState $state,
@@ -1930,7 +1926,6 @@ final readonly class TwoPhaseCommitter
         array &$swallowedFailures,
     ): CheckedGrpcFuture {
         $future = $this->commitWithRetry(
-            $region,
             $regionKeys,
             $firstKey,
             $state,
@@ -1966,7 +1961,6 @@ final readonly class TwoPhaseCommitter
      * @param string[] $keys
      */
     private function commitWithRetry(
-        RegionInfo $region,
         array $keys,
         string $firstKey,
         TransactionState $state,
@@ -1980,7 +1974,28 @@ final readonly class TwoPhaseCommitter
         $budget = $retryExecutor->currentBudget();
 
         return CheckedGrpcFuture::fromRetryableDispatch(
-            function () use ($region, $keys, $state, $budget, &$targetStoreId): CheckedGrpcFuture {
+            function () use ($keys, $firstKey, $state, $budget, &$targetStoreId): CheckedGrpcFuture {
+                // Resolve the region on every attempt so cache
+                // invalidation and leader switching performed by the
+                // retry executor take effect (issue #849): a captured
+                // region would replay the stale epoch/leader after
+                // NotLeader/EpochNotMatch and the #246 current_regions
+                // refresh could never take effect — the same
+                // stale-capture class as batchRollbackWithRetry().
+                $region = $this->regionResolver->getRegionInfo($firstKey);
+
+                if (!$this->regionCoversAllKeys($region, $keys)) {
+                    // A split since grouping left the batch spanning two
+                    // regions. Sending every key to the first key's region
+                    // puts keys at/after its exclusive end into the
+                    // request, which TiKV rejects. Re-group against the
+                    // current layout and commit each subgroup instead
+                    // (issue #849; mirrors prewriteSplitGroup()).
+                    $targetStoreId = 0;
+
+                    return $this->commitSplitGroup($keys, $state, $budget);
+                }
+
                 $targetStoreId = $region->leaderStoreId;
 
                 return $this->commitForRegionAsync($region, $keys, $state, budget: $budget);
@@ -1992,6 +2007,42 @@ final readonly class TwoPhaseCommitter
                 return $targetStoreId;
             },
         );
+    }
+
+    /**
+     * Commit a batch whose keys no longer fit in one region (issue #849):
+     * re-group against the current layout and commit each subgroup
+     * sequentially — the commit counterpart of prewriteSplitGroup().
+     * Secondary commits are swallowed by the caller on failure either way,
+     * so a sequential subgroup walk only needs to keep every key inside
+     * its own region's range.
+     *
+     * @param string[] $keys
+     */
+    private function commitSplitGroup(array $keys, TransactionState $state, ?RetryBudget $budget): CheckedGrpcFuture
+    {
+        $batches = $this->splitKeyGroups($this->groupStringsByRegion($keys));
+
+        if (count($batches) === 1) {
+            $only = $batches[0];
+
+            return $this->commitForRegionAsync($only['region'], $only['keys'], $state, budget: $budget);
+        }
+
+        return CheckedGrpcFuture::fromCallable(function () use ($batches, $state, $budget): CommitResponse {
+            $lastResponse = new CommitResponse();
+            foreach ($batches as $batch) {
+                /** @var CommitResponse $lastResponse */
+                $lastResponse = $this->commitForRegionAsync(
+                    $batch['region'],
+                    $batch['keys'],
+                    $state,
+                    budget: $budget,
+                )->waitForExecutor();
+            }
+
+            return $lastResponse;
+        });
     }
 
     /**
