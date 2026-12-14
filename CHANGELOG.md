@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- `TlsConfigBuilderTest` no longer leaks a fixed-name `outside.crt` into the system temp directory: the sandbox name is now random (`bin2hex(random_bytes(8))`), the outside fixture lives in its own sibling sandbox removed in `tearDown()`, and `removeTree()` returns early for a missing directory (issue #663).
 - `RegionScanBatch::forRowBudget()` now floors every PD regions request at four regions, so a small-limit scan over a long run of empty regions pays a quarter of the PD round trips a row-budget-sized request would (issue #674).
 - `TxnKvClient::begin()` now validates `options['priority']` against the `CommandPri` enum (`Normal|Low|High`) and throws `InvalidArgumentException` naming the accepted values for anything else, instead of putting an unknown enum value on the wire (issue #667). Non-int values (including numeric strings and null) are now rejected like the other begin() options; direct RegionContextFactory callers stay unvalidated.
 - Documentation fixes (issue #808): API V2 rejects non-default column families on requests (responses carry no column family to force), `docs/configuration.md` describes `healthCheck()` as the PD-only probe it is, and the docs use the `PdException` public properties `$method`, `$errorType` and `$pdErrorMessage` instead of getter-style names that do not exist on the class.
