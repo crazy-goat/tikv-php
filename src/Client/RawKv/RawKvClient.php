@@ -1793,8 +1793,9 @@ final class RawKvClient
      *
      * @throws ClientClosedException
      * @throws InvalidArgumentException When `eachLimit` is invalid, a range is
-     *         not a `[startKey, endKey]` pair of strings, or a range is
-     *         reversed (`$startKey` sorts after a non-empty `$endKey`)
+     *         not a `[startKey, endKey]` pair of strings, a range is
+     *         reversed (`$startKey` sorts after a non-empty `$endKey`), or a
+     *         start/end key exceeds the maximum key size (issue #813)
      * @throws BatchPartialFailureException A per-range or per-region failure —
      *     including a `RegionException`, a `GrpcException`, a region's
      *     exhausted retry budget or a missing store — is reported inside
@@ -1810,6 +1811,23 @@ final class RawKvClient
             return [];
         }
 
+        // Issue #813: reject oversized keys before any RPC, like scan().
+        // Malformed (non-pair) ranges fall through to the scanner, which
+        // owns their InvalidArgumentException.
+        foreach ($ranges as $range) {
+            if (!is_array($range)) {
+                continue;
+            }
+            $startKey = $range[0] ?? null;
+            $endKey = $range[1] ?? null;
+            if (is_string($startKey)) {
+                $this->validateKeySize($startKey, 'batchScan');
+            }
+            if (is_string($endKey) && $endKey !== '') {
+                $this->validateKeySize($endKey, 'batchScan');
+            }
+        }
+
         return $this->scanner->batchScan($ranges, $eachLimit, $keyOnly, $this->columnFamily);
     }
 
@@ -1820,7 +1838,8 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When the range is reversed
-     *         (`$startKey` sorts after a non-empty `$endKey`)
+     *         (`$startKey` sorts after a non-empty `$endKey`) or a key
+     *         exceeds the maximum key size (issue #813)
      * @throws RegionException
      * @throws GrpcException
      * @throws BatchPartialFailureException A region whose retry loop exhausted
@@ -1834,6 +1853,10 @@ final class RawKvClient
     public function deleteRange(string $startKey, string $endKey): void
     {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'deleteRange');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'deleteRange');
+        }
 
         $this->rangeOps->deleteRange($startKey, $endKey, $this->columnFamily);
     }
@@ -1872,9 +1895,10 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When the range is reversed
-     *         (`$startKey` sorts after a non-empty `$endKey`) or the client's
-     *         column family is neither `''` nor `'default'` (`RawChecksum`
-     *         has no `cf` field)
+     *         (`$startKey` sorts after a non-empty `$endKey`), a key exceeds
+     *         the maximum key size (issue #813), or the client's column
+     *         family is neither `''` nor `'default'` (`RawChecksum` has no
+     *         `cf` field)
      * @throws RegionException
      * @throws GrpcException
      * @throws BatchPartialFailureException A region whose retry loop exhausted
@@ -1888,6 +1912,10 @@ final class RawKvClient
     public function checksum(string $startKey, string $endKey): ChecksumResult
     {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'checksum');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'checksum');
+        }
 
         return $this->rangeOps->checksum($startKey, $endKey, $this->columnFamily);
     }

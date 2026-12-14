@@ -4,77 +4,228 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\RawKv;
 
+use CrazyGoat\Proto\Kvrpcpb\RawBatchScanResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawChecksumResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawDeleteRangeResponse;
+use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
+use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
+use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
+use Google\Protobuf\Internal\Message;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Issue #813: the iterator factories and scanPrefix() validate key sizes
- * before any RPC, like scan()/reverseScan() do. Extension-free: the
- * client is hand-built from mocks, and every test asserts that no gRPC
- * call was sent.
+ * Issue #813: every scan-shaped entry point validates key sizes before
+ * any RPC (PD enumeration included), like scan()/reverseScan() do.
+ * Extension-free: hand-built client from mocks.
  */
 final class RawKvClientScanKeySizeTest extends TestCase
 {
+    private PdClientInterface&MockObject $pdClient;
+
     private GrpcClientInterface&MockObject $grpc;
+
+    private RawKvClient $client;
 
     protected function setUp(): void
     {
+        $this->pdClient = $this->createMock(PdClientInterface::class);
         $this->grpc = $this->createMock(GrpcClientInterface::class);
+        $this->client = new RawKvClient(
+            $this->pdClient,
+            $this->grpc,
+            new RegionCache(),
+        );
+    }
+
+    /**
+     * A rejected argument must reach neither PD nor TiKV (issue #813 review).
+     */
+    private function expectNoRpc(): void
+    {
+        $this->pdClient->expects(self::never())->method('scanRegions');
+        $this->pdClient->expects(self::never())->method('getRegion');
+        $this->pdClient->expects(self::never())->method('getStore');
         $this->grpc->expects(self::never())->method('call');
+        $this->grpc->expects(self::never())->method('callAsync');
     }
 
     public function testScanIteratorRejectsOversizedStartKeyBeforeAnyRpc(): void
     {
+        $this->expectNoRpc();
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessageMatches('/Key size .* in scanIterator/');
 
-        $this->client()->scanIterator(str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '');
+        $this->client->scanIterator(str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '');
     }
 
     public function testScanIteratorRejectsOversizedEndKeyBeforeAnyRpc(): void
     {
+        $this->expectNoRpc();
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessageMatches('/Key size .* in scanIterator/');
 
-        $this->client()->scanIterator('a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1));
+        $this->client->scanIterator('a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1));
     }
 
-    public function testScanPrefixIteratorRejectsOversizedPrefixBeforeAnyRpc(): void
+    public function testScanIteratorAcceptsKeysAtExactlyMaxSize(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessageMatches('/Key size .* in scanPrefixIterator/');
+        $this->expectNoRpc();
 
-        $this->client()->scanPrefixIterator(str_repeat('p', RawKvClient::MAX_KEY_SIZE + 1));
-    }
-
-    public function testScanPrefixRejectsOversizedPrefixBeforeAnyRpc(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessageMatches('/Key size .* in scanPrefix/');
-
-        $this->client()->scanPrefix(str_repeat('p', RawKvClient::MAX_KEY_SIZE + 1));
-    }
-
-    public function testScanIteratorAcceptsEmptyEndKey(): void
-    {
-        // Empty end key = unbounded: no size validation, and construction
-        // alone sends no RPC (iteration would).
-        $iterator = $this->client()->scanIterator('a', '');
+        $iterator = $this->client->scanIterator(
+            str_repeat('k', RawKvClient::MAX_KEY_SIZE),
+            str_repeat('k', RawKvClient::MAX_KEY_SIZE),
+        );
 
         self::assertInstanceOf(\CrazyGoat\TiKV\Client\RawKv\ScanIterator::class, $iterator);
     }
 
-    private function client(): RawKvClient
+    public function testScanIteratorAcceptsEmptyEndKey(): void
     {
-        return new RawKvClient(
-            $this->createMock(PdClientInterface::class),
-            $this->grpc,
-            new RegionCache(),
+        $this->expectNoRpc();
+
+        $iterator = $this->client->scanIterator('a', '');
+
+        self::assertInstanceOf(\CrazyGoat\TiKV\Client\RawKv\ScanIterator::class, $iterator);
+    }
+
+    public function testScanPrefixIteratorRejectsOversizedPrefixBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in scanPrefixIterator/');
+
+        $this->client->scanPrefixIterator(str_repeat('p', RawKvClient::MAX_KEY_SIZE + 1));
+    }
+
+    public function testScanPrefixIteratorAcceptsPrefixAtExactlyMaxSize(): void
+    {
+        $this->expectNoRpc();
+
+        $iterator = $this->client->scanPrefixIterator(str_repeat('p', RawKvClient::MAX_KEY_SIZE));
+
+        self::assertInstanceOf(\CrazyGoat\TiKV\Client\RawKv\ScanIterator::class, $iterator);
+    }
+
+    public function testScanPrefixRejectsOversizedPrefixBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in scanPrefix/');
+
+        $this->client->scanPrefix(str_repeat('p', RawKvClient::MAX_KEY_SIZE + 1));
+    }
+
+    public function testScanPrefixAcceptsPrefixAtExactlyMaxSize(): void
+    {
+        $this->stubRegionPath();
+
+        self::assertSame([], $this->client->scanPrefix(str_repeat('p', RawKvClient::MAX_KEY_SIZE)));
+    }
+
+    public function testBatchScanRejectsOversizedRangeKeysBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in batchScan/');
+
+        $this->client->batchScan([[str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '']], 10);
+    }
+
+    public function testBatchScanRejectsOversizedEndKeyBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in batchScan/');
+
+        $this->client->batchScan([['a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1)]], 10);
+    }
+
+    public function testBatchScanAcceptsRangeAtExactlyMaxSize(): void
+    {
+        $this->stubRegionPath();
+
+        $result = $this->client->batchScan(
+            [[str_repeat('k', RawKvClient::MAX_KEY_SIZE), str_repeat('k', RawKvClient::MAX_KEY_SIZE)]],
+            10,
+        );
+
+        self::assertSame([[]], $result);
+    }
+
+    public function testDeleteRangeRejectsOversizedKeysBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in deleteRange/');
+
+        $this->client->deleteRange('a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1));
+    }
+
+    public function testDeleteRangeAcceptsKeysAtExactlyMaxSize(): void
+    {
+        $this->stubRegionPath();
+
+        // Equal bounds are a no-op after validation; the stubbed PD path
+        // must simply not reject the size.
+        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
+        $this->client->deleteRange($key, $key);
+
+        self::addToAssertionCount(1);
+    }
+
+    public function testChecksumRejectsOversizedKeysBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in checksum/');
+
+        $this->client->checksum(str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '');
+    }
+
+    public function testChecksumAcceptsKeysAtExactlyMaxSize(): void
+    {
+        $this->stubRegionPath();
+
+        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
+        $result = $this->client->checksum($key, $key);
+
+        self::assertSame(0, $result->checksum);
+    }
+
+    /**
+     * Happy-path wiring for one unbounded region: PD enumeration returns
+     * it and every TiKV RPC answers with an empty response.
+     */
+    private function stubRegionPath(): void
+    {
+        $region = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+        );
+        $store = new Store();
+        $store->setId(1);
+        $store->setAddress('127.0.0.1:20160');
+
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getRegion')->willReturn($region);
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->grpc->method('call')->willReturnCallback(
+            static fn(string $address, string $service, string $method, Message $request): Message => match ($method) {
+                'RawScan' => new RawScanResponse(),
+                'RawBatchScan' => new RawBatchScanResponse(),
+                'RawDeleteRange' => new RawDeleteRangeResponse(),
+                'RawChecksum' => new RawChecksumResponse(),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
         );
     }
 }
