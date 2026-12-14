@@ -391,6 +391,38 @@ class RetryExecutorStoreInvalidationTest extends TestCase
         self::assertSame(self::NEW_ADDRESS, $resolver->resolveStoreAddress(self::STORE_ID));
         self::assertSame(1, $rpcCalls, 'the next resolution must ask PD again');
     }
+
+    /**
+     * Issue #908: the broken-channel cleanup resolves the failed
+     * store's address through PD; when that resolution itself fails
+     * (PD down), the cleanup failure must be swallowed so the
+     * original fatal error is the one that propagates.
+     */
+    public function testFatalCleanupFailureDoesNotReplaceTheOriginalError(): void
+    {
+        [$storeCache, $regionCache, $resolver] = $this->cacheWithStaleAddress();
+
+        $this->pdClient->method('getStore')
+            ->willThrowException(new GrpcException('pd down', GrpcStatusCode::Unavailable->value));
+        $this->grpc->expects($this->never())->method('closeChannel');
+
+        $error = new GrpcException('connection reset', GrpcStatusCode::Unavailable->value);
+
+        $caught = null;
+        try {
+            $this->executor($regionCache, $resolver)->execute(
+                self::KEY,
+                static function () use ($error): string {
+                    throw $error;
+                },
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            );
+        } catch (TiKvException $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($error, $caught, 'the original fatal error must propagate unchanged');
+    }
     public function testServerIsBusyRetryKeepsTheStoreAddress(): void
     {
         [$storeCache, $regionCache, $resolver] = $this->cacheWithStaleAddress();
