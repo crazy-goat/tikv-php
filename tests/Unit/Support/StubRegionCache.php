@@ -207,6 +207,27 @@ final class StubRegionCache implements RegionCacheInterface
     }
 
     /**
+     * Drop every seeded region led by $storeId through invalidate(), so
+     * invalidateCalls() counts them exactly as the production cache's
+     * per-region metric does (issue #913).
+     *
+     * @return list<int>
+     */
+    public function invalidateLeaderRegions(int $storeId, string $reason = 'store_unhealthy'): array
+    {
+        $invalidated = [];
+        foreach (array_keys($this->regions) as $regionId) {
+            if ($this->regions[$regionId]->leaderStoreId !== $storeId) {
+                continue;
+            }
+            $this->invalidate($regionId, $reason);
+            $invalidated[] = $regionId;
+        }
+
+        return $invalidated;
+    }
+
+    /**
      * Move a cached region's leader to the peer on $leaderStoreId.
      *
      * The peer id comes from the region's own peer list, as the production
