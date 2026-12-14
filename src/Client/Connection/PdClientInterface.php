@@ -76,6 +76,8 @@ interface PdClientInterface
      *
      * @throws GrpcException On transport error
      * @throws TiKvException On PD error
+     * @throws InvalidArgumentException When the range is reversed
+     *         (start key sorts after a non-empty end key, issue #850)
      */
     public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array;
 

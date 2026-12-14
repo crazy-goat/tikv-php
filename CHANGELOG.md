@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- `Transaction::scan()` (and `PdClient::scanRegions()`) now reject a reversed range with `InvalidArgumentException` before any RPC, like the RawKV scanners, instead of returning an undefined empty result (issue #850).
 - `examples/ttl.php` and the TTL snippets in `docs/troubleshooting.md` now use the three-state `getKeyTTLResult()` instead of presenting `getKeyTTL() === null` as a complete answer (issue #899).
 - `docs/error-handling.md` now lists every public `RawKvClient` method in the RawKvClient Operations table — the missing `reapIdleChannels()` row plus `refreshRegionCache()`, `preloadRegions()` and `__destruct()` — and `RawKvOperationsTableGuardTest` fails if a future public method lacks a row (issue #812).
 - The BatchCommands multiplexed stream now pins its pooled channel for its whole lifetime (issue #658): `GrpcBatchCommandsTransport::forClient()` opens streams on `GrpcClient::pinChannel()` (one held in-flight slot, which both evictors already skip) and releases the pin exactly once when the stream is closed or discarded, instead of leaving an open stream's channel as an LRU/idle eviction candidate.
