@@ -12,6 +12,8 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [A `uint64` above `PHP_INT_MAX` wraps when decoded but clamps when set](#a-uint64-above-php_int_max-wraps-when-decoded-but-clamps-when-set)
+- [A reflective probe cannot pass an argument by reference with `invoke()`](#a-reflective-probe-cannot-pass-an-argument-by-reference-with-invoke)
 - [Detect the cluster mode with a V2 RawKV read — the error names the storage mode](#detect-the-cluster-mode-with-a-v2-rawkv-read--the-error-names-the-storage-mode)
 - [A test that reads a value out of the file under test pins the relation, not the value (issue #731)](#a-test-that-reads-a-value-out-of-the-file-under-test-pins-the-relation-not-the-value-issue-731)
 - [A transactional scan is a read: one timestamp for every returned key](#a-transactional-scan-is-a-read-one-timestamp-for-every-returned-key)
@@ -158,6 +160,42 @@ of the file.
 - [Destructors log best-effort and skip rollback during shutdown (#287)](#destructors-log-best-effort-and-skip-rollback-during-shutdown-287)
 <!-- index:end -->
 
+## A `uint64` above `PHP_INT_MAX` wraps when decoded but clamps when set
+
+The pure-PHP protobuf runtime treats a `uint64` field as a 64-bit PHP int, so
+the two directions of a value above `PHP_INT_MAX` are asymmetric:
+
+- **Decoding** wraps to two's complement: `2^63` becomes `PHP_INT_MIN` and
+  `2^64-1` becomes `-1`. The generated getter is annotated `int|string`, but
+  the pure-PHP runtime returns the wrapped int.
+- **Setting** a numeric string clamps: `GPBUtil::checkUint64()` runs
+  `intval()` on it, so `setClusterId('18446744073709551615')` stores
+  `PHP_INT_MAX` and encodes the wrong varint. A negative int is left alone and
+  the encoder writes the correct uint64 varint for it.
+
+Do not "fix" a wrapped decode by comparing against a positive int, and do not
+pass the canonical decimal string to a generated `uint64` setter. Convert the
+canonical value to its two's-complement form instead: `ClusterId::toSignedInt()`
+does this for cluster IDs (`-1 - (2^64-1 - value)`), and
+`PdClient::uint64ToInt()` is the fail-closed counterpart for GC safe points.
+The round trip is pinned by `ClusterIdTest` and by the request-header tests in
+`PdClientTest` / `TimestampOracleTest`: decoded `PHP_INT_MIN` / `-1`, encoded
+back to the same `08 …` varint. See `docs/configuration.md` ("Cluster Identity
+Verification") for the user-facing contract (issue #818).
+
+## A reflective probe cannot pass an argument by reference with `invoke()`
+
+`ReflectionMethod::invoke($target, $argument)` always passes `$argument` by
+value. A method that declares the parameter by reference (`isHandling(int|string &$level)`)
+therefore emits `Argument #1 ($level) must be passed by reference, value
+given` **before** the call throws, and the warning escapes to the user even
+though the probe catches the `TypeError` and falls back (issue #716).
+
+Use `ReflectionMethod::invokeArgs($target, [&$argument])` instead: the array
+element is a reference, so a by-reference parameter is satisfied, and a
+by-value parameter accepts a reference just as well. One call shape covers
+both signatures, with no warning and no need to inspect
+`getParameters()`.
 ## Detect the cluster mode with a V2 RawKV read — the error names the storage mode
 
 The per-mode end-to-end runners have to know whether the cluster is V1,
@@ -1424,6 +1462,11 @@ Three rules from issue #421 (`RegionContextFactory::resolveTarget()`):
    catches the `RegionException`, remembers the failing store id in a
    by-ref local (`$excludedStore`) and the next attempt excludes it — with
    a single follower left this degrades to the leader. Sync paths
+   (get/getKeyTTL/scan/txn reads) do this, and so does the transactional
+   `batchGet()` dispatch (issue #815): the exclusion is declared next to the
+   per-region retry wrapper and written from the wait-phase catch through a
+   callback (`TxnReader::batchGetForRegionWithRetry()`), because the response
+   error surfaces at wait time, after peer selection already ran.
    (get/getKeyTTL/scan/txn reads) do this. The async batchGet dispatch
    runs its wait phase inside the retry executor since #222 (PR #806), so
    the `RegionException` is raised inside the retry closure, but
@@ -1463,6 +1506,19 @@ incremented only inside the regroup branch is proven always-0 at the check
 site (single-pass narrowing) → `identical.alwaysFalse` / `alwaysFalse`.
 Workaround: collect regroups into an array and test
 `count($regroups) >= CAP` (same escape hatch as the by-ref-flag lesson above).
+
+The transactional `batchGet()` has the same recovery shape (issue #815):
+`TxnReader::batchGetForRegionWithRetry()` re-resolves the group's first key on
+every attempt and checks every key with `KeyOrder::inRange()`; when the fresh
+region no longer covers the group, it re-groups with
+`RegionResolver::batchResolveRegions()`, dispatches one sub-batch per fresh
+region before awaiting any of them, and merges their pairs. Without the
+containment check a split between the initial grouping and the dispatch turns
+into a fatal `KeyNotInRegion` (or a `null` for keys outside the re-resolved
+region). The replica exclusion is threaded separately: the wait-phase catch of
+`batchGetForRegionAsync()` reports the lagging store through a callback into
+the retry wrapper, so the assignment lands on a local PHPStan can follow
+instead of on a by-ref parameter it cannot connect across a future boundary.
 
 ## Channel arguments change ext-grpc's persistent-channel key (#265)
 
@@ -3091,8 +3147,12 @@ written (issue #431).
 `options['slowLog']` (shipped in #31, documented in #396) is parsed by
 `ConnectionFactory::buildSlowLogConfig()` for **both** clients, but only the
 RawKV path is instrumented: nothing under `src/Client/TxnKv/` takes a
-`SlowLogConfig`, so `TxnKvClient::create(['slowLog' => …])` accepts the option
-and never emits a warning. There is also no threshold for SST ingest:
+`SlowLogConfig`. Accepting the option there and emitting nothing was the
+bug (issue #700), so `TxnKvClient::create()` now **rejects** it with an
+`InvalidArgumentException` instead of silently ignoring it — the same
+fail-closed rule the rest of the option groups follow. An absent key and an
+explicit `null` still mean "not configured". There is also no threshold for
+SST ingest:
 `ingest()` is not measured and has no `SlowLogOperation` case.
 
 The warning itself (`Slow TiKV operation`, context `operation`, `key`,
