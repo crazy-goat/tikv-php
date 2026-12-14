@@ -25,6 +25,9 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
     /** Artificial round-trip latency in milliseconds (issue #855 deadline tests). */
     public int $delayMs = 0;
 
+    /** When set, exchanges to this address fail with a stream exception after being recorded (issue #855 review). */
+    public ?string $throwForAddress = null;
+
     public function close(): void
     {
         $this->closed = true;
@@ -105,6 +108,10 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
             'keysByRequest' => $keysByRequest,
             'shapeByRequest' => $shapeByRequest,
         ];
+
+        if ($address === $this->throwForAddress) {
+            throw new \CrazyGoat\TiKV\Client\Exception\BatchCommandsStreamException('simulated stream failure for ' . $address);
+        }
 
         if ($this->responder instanceof \Closure) {
             return ($this->responder)($address, $request, $requestIds);

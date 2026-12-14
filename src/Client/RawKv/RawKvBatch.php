@@ -165,12 +165,12 @@ final readonly class RawKvBatch
 
         if ($fallbackCalls !== []) {
             /** @var array<int, array<array-key, ?string>> $regionResults */
-            $regionResults = $batchExecutor->executeParallelCapped(
+            $regionResults = $this->executeFallbackCapped(
+                $batchExecutor,
                 $fallbackCalls,
-                $this->maxConcurrency,
-                $this->fallbackDeadlineMs($deadlineStartMs, 'batch_read', $fallbackCalls),
                 array_intersect_key($labels, $fallbackCalls),
-                $this->ensureOpen,
+                'batch_read',
+                $deadlineStartMs,
             );
 
             foreach ($regionResults as $collected) {
@@ -311,12 +311,12 @@ final readonly class RawKvBatch
         $fallbackCalls = $this->tryMultiplex($entries, $regionCalls, $multiplexed, 'batch_write', $deadlineStartMs);
 
         if ($fallbackCalls !== []) {
-            $batchExecutor->executeParallelCapped(
+            $this->executeFallbackCapped(
+                $batchExecutor,
                 $fallbackCalls,
-                $this->maxConcurrency,
-                $this->fallbackDeadlineMs($deadlineStartMs, 'batch_write', $fallbackCalls),
                 array_intersect_key($labels, $fallbackCalls),
-                $this->ensureOpen,
+                'batch_write',
+                $deadlineStartMs,
             );
         }
     }
@@ -375,12 +375,12 @@ final readonly class RawKvBatch
         $fallbackCalls = $this->tryMultiplex($entries, $regionCalls, $multiplexed, 'batch_write', $deadlineStartMs);
 
         if ($fallbackCalls !== []) {
-            $batchExecutor->executeParallelCapped(
+            $this->executeFallbackCapped(
+                $batchExecutor,
                 $fallbackCalls,
-                $this->maxConcurrency,
-                $this->fallbackDeadlineMs($deadlineStartMs, 'batch_write', $fallbackCalls),
                 array_intersect_key($labels, $fallbackCalls),
-                $this->ensureOpen,
+                'batch_write',
+                $deadlineStartMs,
             );
         }
     }
@@ -576,15 +576,33 @@ final readonly class RawKvBatch
     private function batchDeadlineExceeded(
         int $startMs,
         string $operationType,
-        int $pendingCalls,
+        array $fallbackCalls,
+        array $labels,
     ): BatchDeadlineExceededException {
         $elapsedMs = (int) (microtime(true) * 1000) - $startMs;
+
+        // Same context shape BatchAsyncExecutor uses for its own deadline
+        // exception, so consumers see one shape whichever boundary trips.
+        $pendingRegionIds = [];
+        $pendingCalls = [];
+        foreach (array_keys($fallbackCalls) as $slot) {
+            $callId = $labels[$slot] ?? null;
+            if ($callId instanceof BatchCallId) {
+                $pendingRegionIds[$callId->regionId] = true;
+                $pendingCalls[] = (string) $callId;
+            }
+        }
 
         return new BatchDeadlineExceededException(
             $this->timeoutConfig->batchDeadlineMs,
             $elapsedMs,
             [
                 'operation' => $operationType,
+                'dispatchedRegions' => [],
+                'pendingRegions' => array_values(array_unique(array_keys($fallbackCalls))),
+                'dispatchedRegionIds' => [],
+                'pendingRegionIds' => array_values(array_keys($pendingRegionIds)),
+                'dispatchedCalls' => [],
                 'pendingCalls' => $pendingCalls,
             ],
         );
@@ -596,21 +614,64 @@ final readonly class RawKvBatch
      * budget is already exhausted and unary calls are still pending.
      *
      * @param array<array-key, mixed> $fallbackCalls
+     * @param array<int, BatchCallId> $labels
      */
     private function fallbackDeadlineMs(
         int $deadlineStartMs,
         string $operationType,
         array $fallbackCalls,
+        array $labels,
     ): int {
         $remainingMs = $this->batchDeadlineRemainingMs($deadlineStartMs);
         if ($remainingMs === null) {
             return 0;
         }
         if ($remainingMs <= 0) {
-            throw $this->batchDeadlineExceeded($deadlineStartMs, $operationType, count($fallbackCalls));
+            throw $this->batchDeadlineExceeded($deadlineStartMs, $operationType, $fallbackCalls, $labels);
         }
 
         return $remainingMs;
+    }
+
+    /**
+     * Run the unary fallback fan-out under the still-remaining share of
+     * the whole-operation budget. A deadline exception from the executor
+     * reports its remaining-budget window; remap it to the configured
+     * deadline and the total elapsed time (the RawKvScanner pattern), so
+     * the public exception always names the configured budget.
+     *
+     * @param array<int, callable(): mixed> $fallbackCalls
+     * @param array<int, BatchCallId> $labels fan-out slot => descriptor (already intersected with $fallbackCalls by the caller)
+     * @return array<int, mixed>
+     */
+    private function executeFallbackCapped(
+        BatchAsyncExecutor $executor,
+        array $fallbackCalls,
+        array $labels,
+        string $operationType,
+        int $deadlineStartMs,
+    ): array {
+        $deadlineMs = $this->fallbackDeadlineMs($deadlineStartMs, $operationType, $fallbackCalls, $labels);
+
+        try {
+            return $executor->executeParallelCapped(
+                $fallbackCalls,
+                $this->maxConcurrency,
+                $deadlineMs,
+                $labels,
+                $this->ensureOpen,
+            );
+        } catch (BatchDeadlineExceededException $e) {
+            if ($deadlineStartMs <= 0) {
+                throw $e;
+            }
+
+            throw new BatchDeadlineExceededException(
+                $this->timeoutConfig->batchDeadlineMs,
+                (int) (microtime(true) * 1000) - $deadlineStartMs,
+                $e->getContext(),
+            );
+        }
     }
     // ========================================================================
     // BatchCommands multiplexing (issue #418, experimental, behind
@@ -679,10 +740,11 @@ final readonly class RawKvBatch
                 $outcome = $this->batchCommands->dispatch($group, $timeoutMs);
             } catch (\Throwable $e) {
                 // Any stream-layer failure falls back to the unary fan-out
-                // for this store: raw batch operations are idempotent,
-                // EXCEPT that a re-run batchPut re-extends per-key TTLs
-                // (absolute-from-now), so entries that were already answered
-                // get a fresh TTL.
+                // for this store only; stores already answered keep their
+                // responses. Raw batch operations are idempotent, EXCEPT
+                // that a re-run batchPut re-extends per-key TTLs
+                // (absolute-from-now) for the entries of the failed store,
+                // whose outcome is unacknowledged.
                 $this->logger->info('BatchCommands dispatch failed, falling back to unary fan-out', [
                     'operation' => $opType,
                     'error' => $e->getMessage(),
@@ -696,7 +758,7 @@ final readonly class RawKvBatch
             foreach ($outcome->responses as $groupKey => $groupResponse) {
                 $mergedResponses[$groupKey] = $groupResponse;
             }
-            foreach ($outcome->fallbackKeys as $groupKey) {
+            foreach (array_keys($outcome->fallbackKeys) as $groupKey) {
                 $mergedFallbackKeys[$groupKey] = true;
             }
         }

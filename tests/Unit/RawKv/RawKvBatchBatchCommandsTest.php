@@ -11,6 +11,7 @@ use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\Proto\Tikvpb\BatchCommandsRequest;
 use CrazyGoat\Proto\Tikvpb\BatchCommandsResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsMultiplexer;
+use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
@@ -218,8 +219,8 @@ final class RawKvBatchBatchCommandsTest extends TestCase
         $this->grpc->expects($this->never())->method('getChannel');
 
         $fake = new FakeBatchCommandsTransport();
-        $fake->delayMs = 25;
-        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake), $this->tinyTimeouts(15));
+        $fake->delayMs = 60;
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake), $this->tinyTimeouts(40));
 
         $this->expectException(BatchDeadlineExceededException::class);
 
@@ -250,6 +251,36 @@ final class RawKvBatchBatchCommandsTest extends TestCase
         self::assertSame('v:z', $results['z']);
     }
 
+    /**
+     * Issue #855 review: a stream failure on one store falls back only
+     * that store's entries; the answered store keeps its multiplexed
+     * response instead of being discarded and re-run unary.
+     */
+    public function testBatchGetSecondStoreStreamFailureFallsBackOnlyThatStore(): void
+    {
+        $this->stubTwoStoreCluster();
+
+        $fake = new FakeBatchCommandsTransport();
+        $fake->throwForAddress = 'tikv2:20160';
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake));
+
+        // Unary fallback for the failed store only: one RawBatchGet round
+        // trip answering the 'z' sub-batch.
+        $pair = new KvPair();
+        $pair->setKey('z');
+        $pair->setValue('v:z');
+        $unaryResponse = new RawBatchGetResponse();
+        $unaryResponse->setPairs([$pair]);
+        $this->grpc->method('callAsync')->willReturn(
+            GrpcFuture::fromWaiter(static fn(): RawBatchGetResponse => $unaryResponse),
+        );
+
+        $results = $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
+
+        self::assertSame('v:a', $results['a'], 'the answered store keeps its multiplexed response');
+        self::assertSame('v:z', $results['z'], 'the failed store recovers on the unary path');
+        self::assertCount(2, $fake->exchanges, 'both stores were attempted on the stream');
+    }
     private function tinyTimeouts(int $batchDeadlineMs): TimeoutConfig
     {
         // TimeoutConfig requires a positive batch deadline to be at least
