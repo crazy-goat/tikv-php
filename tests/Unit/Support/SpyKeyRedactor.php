@@ -17,9 +17,13 @@ final class SpyKeyRedactor implements KeyRedactorInterface
 {
     public int $calls = 0;
 
+    /** @var list<string> */
+    public array $keys = [];
+
     public function redactKey(string $key): string
     {
         $this->calls++;
+        $this->keys[] = $key;
 
         return 'redacted(' . $key . ')';
     }

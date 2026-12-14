@@ -116,7 +116,7 @@ final class KeyRedactor implements KeyRedactorInterface
      *
      * @param (callable(string): string)|null $callable
      *
-     * @see setRedactor()
+     * @see configureRedactor()
      */
     public static function setRedactor(?callable $callable): void
     {
@@ -126,7 +126,7 @@ final class KeyRedactor implements KeyRedactorInterface
     /**
      * Set the salt of the process-global instance.
      *
-     * @see setSalt()
+     * @see configureSalt()
      */
     public static function setSalt(?string $salt): void
     {

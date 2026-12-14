@@ -6,7 +6,6 @@ namespace CrazyGoat\TiKV\Tests\Unit\Cache;
 
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
-use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use CrazyGoat\TiKV\Tests\Unit\Support\BrokenLevelLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\DebugRecordingNullLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\DiscardingNullLogger;
@@ -23,7 +22,7 @@ use Psr\Log\NullLogger;
 
 /**
  * Issue #300 (PERF-13): the region cache built the log context — and with
- * it the `KeyRedactor::redact()` string — before every debug record, even
+ * it the redacted-key string — before every debug record, even
  * when the logger could not emit it. The redaction is now computed only
  * when the cache emits debug records at all, which is decided once at
  * construction from the logger itself: a logger that discards every
@@ -38,7 +37,16 @@ use Psr\Log\NullLogger;
  */
 class RegionCacheDebugLoggingTest extends TestCase
 {
-    private ?SpyKeyRedactor $spyRedactor = null;
+    /**
+     * Fresh spy per test (see setUp): installed before any cache is built,
+     * so the constructions below really carry it (issue #811 review).
+     */
+    private SpyKeyRedactor $spyRedactor;
+
+    protected function setUp(): void
+    {
+        $this->spyRedactor = new SpyKeyRedactor();
+    }
 
     public function testGetByKeyDoesNotRedactTheKeyWhenDebugLoggingIsOff(): void
     {
@@ -199,7 +207,7 @@ class RegionCacheDebugLoggingTest extends TestCase
         $cache->getByKey('k1x');
 
         $record = $this->debugRecord($handler, 'Region cache hit');
-        self::assertSame(KeyRedactor::redact('k1x'), $record->context['key']);
+        self::assertSame('redacted(k1x)', $record->context['key']);
         self::assertSame(42, $record->context['regionId']);
     }
 
@@ -211,7 +219,7 @@ class RegionCacheDebugLoggingTest extends TestCase
         $cache->getByKey('missing');
 
         $record = $this->debugRecord($handler, 'Region cache miss');
-        self::assertSame(KeyRedactor::redact('missing'), $record->context['key']);
+        self::assertSame('redacted(missing)', $record->context['key']);
     }
 
     public function testGetByIdEmitsTheFullContextWhenDebugLoggingIsOn(): void
@@ -235,8 +243,8 @@ class RegionCacheDebugLoggingTest extends TestCase
 
         $record = $this->debugRecord($handler, 'Region cached');
         self::assertSame(42, $record->context['regionId']);
-        self::assertSame(KeyRedactor::redact('k1'), $record->context['startKey']);
-        self::assertSame(KeyRedactor::redact('k2'), $record->context['endKey']);
+        self::assertSame('redacted(k1)', $record->context['startKey']);
+        self::assertSame('redacted(k2)', $record->context['endKey']);
         self::assertIsInt($record->context['ttl']);
     }
 

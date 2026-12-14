@@ -3393,7 +3393,7 @@ final readonly class TwoPhaseCommitter
             $mutations,
             fn(Mutation $m) => $m->getKey(),
             $this->regionResolver,
-        );
+        keyRedactor: $this->keyRedactor);
 
         $result = [];
         foreach ($grouped as $regionId => $data) {
@@ -3447,7 +3447,7 @@ final readonly class TwoPhaseCommitter
      */
     private function groupStringsByRegion(array $keys): array
     {
-        return RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+        return RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver, keyRedactor: $this->keyRedactor);
     }
 
     /**

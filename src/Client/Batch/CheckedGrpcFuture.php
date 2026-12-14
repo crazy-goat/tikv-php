@@ -8,6 +8,7 @@ use Closure;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchGetResponse;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use Google\Protobuf\Internal\Message;
@@ -76,14 +77,14 @@ final readonly class CheckedGrpcFuture
      * Wrap a real, un-waited gRPC future. The wrapper waits on it and runs
      * {@see RegionErrorHandler::check()} on the resolved response.
      */
-    public static function fromGrpcFuture(GrpcFuture $future): self
+    public static function fromGrpcFuture(GrpcFuture $future, ?KeyRedactorInterface $keyRedactor = null): self
     {
         return new self(
             inners: [$future],
             innersProvider: null,
-            waiter: static function () use ($future): Message {
+            waiter: static function () use ($future, $keyRedactor): Message {
                 $response = $future->wait();
-                RegionErrorHandler::check($response);
+                RegionErrorHandler::check($response, keyRedactor: $keyRedactor);
                 return $response;
             },
         );
@@ -104,16 +105,16 @@ final readonly class CheckedGrpcFuture
      * The future resolves to `array<array-key, ?string>`, not to the raw
      * message.
      */
-    public static function fromBatchGetFuture(GrpcFuture $future): self
+    public static function fromBatchGetFuture(GrpcFuture $future, ?KeyRedactorInterface $keyRedactor = null): self
     {
         return new self(
             inners: [$future],
             innersProvider: null,
-            waiter: static function () use ($future): array {
+            waiter: static function () use ($future, $keyRedactor): array {
                 $response = $future->wait();
                 assert($response instanceof RawBatchGetResponse);
 
-                return RegionErrorHandler::checkAndCollectBatchGet($response);
+                return RegionErrorHandler::checkAndCollectBatchGet($response, keyRedactor: $keyRedactor);
             },
         );
     }

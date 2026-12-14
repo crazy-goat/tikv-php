@@ -369,6 +369,8 @@ final class TxnKvClient
     /** Per-instance default service ID for service safe-point registrations. */
     private readonly string $serviceId;
 
+    private readonly RegionCacheInterface $regionCache;
+
     /**
      * @param string[] $pdEndpoints PD addresses; all are used for leader
      *        discovery and failover (issue #416)
@@ -480,7 +482,7 @@ final class TxnKvClient
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
-        private readonly RegionCacheInterface $regionCache = new RegionCache(),
+        ?RegionCacheInterface $regionCache = null,
         ?RegionResolver $regionResolver = null,
         private readonly int $maxBackoffMs = 20000,
         private readonly LoggerInterface $logger = new NullLogger(),
@@ -592,6 +594,7 @@ final class TxnKvClient
         ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+        $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
         if ($regionCacheRefreshMs < 0) {
             throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
         }
@@ -637,6 +640,7 @@ final class TxnKvClient
                 $this->allowedStorePorts,
                 $payloadCodec,
                 $this->storeCache,
+                keyRedactor: $this->keyRedactor,
             );
         $this->regionCacheWarmer = $regionCacheWarmer
             ?? new RegionCacheWarmer($this->pdClient, $this->regionCache, $this->logger, $regionCacheRefreshMs);

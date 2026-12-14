@@ -115,7 +115,7 @@ final readonly class RawKvBatch
         // sub-batch shares one retry budget (issue #223).
         $retryExecutor = $retryExecutor->beginOperation();
 
-        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver, keyRedactor: $this->keyRedactor);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
@@ -335,7 +335,7 @@ final readonly class RawKvBatch
         // sub-batch shares one retry budget (issue #223).
         $retryExecutor = $retryExecutor->beginOperation();
 
-        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver, keyRedactor: $this->keyRedactor);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
@@ -761,7 +761,7 @@ final readonly class RawKvBatch
                     // error check and the collection share one traversal
                     // (issue #303).
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromBatchGetFuture($inner),
+                        CheckedGrpcFuture::fromBatchGetFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchRead,
                         $key,
                     );
@@ -885,7 +885,7 @@ final readonly class RawKvBatch
                         $targetStoreId,
                     );
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        CheckedGrpcFuture::fromGrpcFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchWrite,
                         $firstKey,
                     );
@@ -996,7 +996,7 @@ final readonly class RawKvBatch
                         $targetStoreId,
                     );
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        CheckedGrpcFuture::fromGrpcFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchWrite,
                         $key,
                     );

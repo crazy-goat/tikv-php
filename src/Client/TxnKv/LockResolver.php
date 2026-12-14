@@ -645,7 +645,7 @@ final readonly class LockResolver
             $secondaries,
             $this->regionResolver,
             $this->pdTimeoutWithinBudget($deadlineAtMs),
-        );
+        keyRedactor: $this->keyRedactor);
 
         $lockTs = (int) $lock->getLockVersion();
         // client-go initializes the derived commit ts with the primary
@@ -769,7 +769,7 @@ final readonly class LockResolver
             $keys,
             $this->regionResolver,
             $this->pdTimeoutWithinBudget($deadlineAtMs),
-        );
+        keyRedactor: $this->keyRedactor);
 
         foreach ($keysByRegion as $regionData) {
             $region = $regionData['region'];
@@ -835,7 +835,7 @@ final readonly class LockResolver
             $keys,
             $this->regionResolver,
             $this->pdTimeoutWithinBudget($deadlineAtMs),
-        );
+        keyRedactor: $this->keyRedactor);
 
         foreach ($keysByRegion as $regionData) {
             $region = $regionData['region'];

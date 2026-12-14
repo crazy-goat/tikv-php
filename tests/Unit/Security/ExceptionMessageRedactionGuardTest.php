@@ -22,7 +22,10 @@ use PHPUnit\Framework\TestCase;
  * makes the check robust against the message's quoting and against the raw
  * key being passed to a *different* constructor argument (e.g.
  * `RetryBudgetExhaustedException(..., rawKey: $key)`, which is intentional and
- * must not be flagged).
+ * must not be flagged). A raw key argument next to a redacted one still
+ * counts (issue #811 review). Known limits, accepted deliberately: a key
+ * message built by concatenation (`'failed for key ' . $key`) and phrasings
+ * without a marker are outside the scan; no call site does either today.
  */
 class ExceptionMessageRedactionGuardTest extends TestCase
 {
@@ -113,6 +116,11 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             1,
             $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s", $key));'),
         );
+        // One redacted argument must not mask a raw key next to it.
+        self::assertSame(
+            1,
+            $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s %s", $key, $this->keyRedactor->redactKey($other)));'),
+        );
     }
 
     /**
@@ -150,6 +158,9 @@ class ExceptionMessageRedactionGuardTest extends TestCase
 
             $hasKeyMessage = false;
             $hasRedaction = false;
+            $hasRawKeyArg = false;
+            $redactDepth = 0;
+            $pendingRedactCall = false;
             $depth = 0;
 
             for ($k = $j; $k < $count; $k++) {
@@ -157,9 +168,18 @@ class ExceptionMessageRedactionGuardTest extends TestCase
 
                 if ($current === '(') {
                     $depth++;
+                    if ($pendingRedactCall) {
+                        $redactDepth = 1;
+                        $pendingRedactCall = false;
+                    } elseif ($redactDepth > 0) {
+                        $redactDepth++;
+                    }
                     continue;
                 }
                 if ($current === ')') {
+                    if ($redactDepth > 0) {
+                        $redactDepth--;
+                    }
                     $depth--;
                     if ($depth === 0) {
                         break;
@@ -168,6 +188,9 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                 }
                 if (!is_array($current)) {
                     continue;
+                }
+                if ($redactDepth === 0 && $current[0] === T_VARIABLE && $this->isRawKeyVariable($current[1])) {
+                    $hasRawKeyArg = true;
                 }
 
                 if ($current[0] === T_CONSTANT_ENCAPSED_STRING) {
@@ -183,10 +206,16 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                     && ($current[1] === 'KeyRedactor' || $current[1] === 'redactKey')
                 ) {
                     $hasRedaction = true;
+                    if ($current[1] === 'redactKey') {
+                        $pendingRedactCall = true;
+                    }
                 }
             }
 
-            if ($hasKeyMessage && !$hasRedaction) {
+            // A raw key argument still counts when another argument is
+            // redacted: one redactKey() call must not mask a raw $key
+            // passed next to it (issue #811 review).
+            if ($hasKeyMessage && (!$hasRedaction || $hasRawKeyArg)) {
                 $missing++;
             }
         }
@@ -262,6 +291,18 @@ class ExceptionMessageRedactionGuardTest extends TestCase
         }
 
         return $missing;
+    }
+
+    /**
+     * A sprintf argument variable holding raw key material: key-like,
+     * but not the redactor itself (`$keyRedactor` holds the policy, not
+     * a key).
+     */
+    private function isRawKeyVariable(string $name): bool
+    {
+        return $this->isKeyVariable($name)
+            && stripos($name, 'redactor') === false
+            && stripos($name, 'error') === false;
     }
 
     private function isKeyVariable(string $name): bool

@@ -27,7 +27,8 @@ final class RegionGrouper
      * `GroupKeysByRegion` propagates the resolution error instead of
      * dropping keys (issue #187).
      *
-     * The key is redacted with {@see KeyRedactor::redact()} — the message
+     * The key is redacted with the caller's redactor (the shared one by
+     * default) — the message
      * must name *which* key could not be routed without ever putting raw
      * key bytes in an exception message.
      *
@@ -82,6 +83,7 @@ final class RegionGrouper
         array $keys,
         RegionResolver $regionResolver,
         ?int $timeoutMs = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): array {
         if ($keys === []) {
             return [];
@@ -92,7 +94,7 @@ final class RegionGrouper
         $grouped = [];
         foreach ($keys as $key) {
             // Fails closed rather than skipping: see resolvedRegion().
-            $region = self::resolvedRegion($resolved, $key);
+            $region = self::resolvedRegion($resolved, $key, $keyRedactor);
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'keys' => []];
             $grouped[$regionId]['keys'][] = $key;
@@ -129,6 +131,7 @@ final class RegionGrouper
         callable $keyExtractor,
         RegionResolver $regionResolver,
         ?int $timeoutMs = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): array {
         if ($items === []) {
             return [];
@@ -141,7 +144,7 @@ final class RegionGrouper
         foreach ($items as $item) {
             $key = $keyExtractor($item);
             // Fails closed rather than skipping: see resolvedRegion().
-            $region = self::resolvedRegion($resolved, $key);
+            $region = self::resolvedRegion($resolved, $key, $keyRedactor);
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'items' => []];
             $grouped[$regionId]['items'][] = $item;

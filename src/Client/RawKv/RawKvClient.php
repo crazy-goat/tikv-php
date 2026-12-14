@@ -437,6 +437,8 @@ final class RawKvClient
 
     private readonly KeyRedactorInterface $keyRedactor;
 
+    private readonly RegionCacheInterface $regionCache;
+
     /**
      * Build a client from an existing PD client and transport.
      *
@@ -460,7 +462,7 @@ final class RawKvClient
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
-        private readonly RegionCacheInterface $regionCache = new RegionCache(),
+        ?RegionCacheInterface $regionCache = null,
         private readonly int $maxBackoffMs = 20000,
         private readonly LoggerInterface $logger = new NullLogger(),
         private readonly int $serverBusyBudgetMs = self::DEFAULT_SERVER_BUSY_BUDGET_MS,
@@ -566,6 +568,7 @@ final class RawKvClient
         ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+        $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
         if ($regionCacheRefreshMs < 0) {
             throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
         }
@@ -584,18 +587,18 @@ final class RawKvClient
         $this->retryDeadlineMs = $retryDeadlineMs;
         $this->retryClassifier = $retryClassifier !== null ? Closure::fromCallable($retryClassifier) : null;
         $this->maxConcurrency = $maxConcurrency;
-        if ($regionCache instanceof RegionCache) {
+        if ($this->regionCache instanceof RegionCache) {
             // Issue #474: regionInvalidated() is emitted from inside
             // RegionCache::invalidate() — give a user-supplied RegionCache
             // this client's metrics backend unless it already carries one.
             // A custom RegionCacheInterface implementation owns its own
             // metric behaviour and is left untouched. Mutates the shared
             // cache in place — never rebind or clone it.
-            $regionCache->attachMetricsIfAbsent($metrics);
+            $this->regionCache->attachMetricsIfAbsent($metrics);
         }
         $regionResolver ??= new RegionResolver(
             $pdClient,
-            $regionCache,
+            $this->regionCache,
             $metrics,
             $this->allowedStoreHosts,
             $this->storeHostPolicy,
@@ -608,7 +611,7 @@ final class RawKvClient
         );
         $this->regionResolver = $regionResolver;
         $this->regionCacheWarmer = $regionCacheWarmer
-            ?? new RegionCacheWarmer($pdClient, $regionCache, $this->logger, $regionCacheRefreshMs);
+            ?? new RegionCacheWarmer($pdClient, $this->regionCache, $this->logger, $regionCacheRefreshMs);
         $this->crud = $crud ?? new RawKvCrud(
             $grpc,
             $regionResolver,
@@ -657,7 +660,7 @@ final class RawKvClient
             $timeoutConfig,
             $maxBackoffMs,
             $serverBusyBudgetMs,
-            $regionCache,
+            $this->regionCache,
             $this->logger,
             $this->slowLogConfig,
             $this->retryDeadlineMs,
@@ -675,7 +678,7 @@ final class RawKvClient
             $pdClient,
             $grpc,
             $regionResolver,
-            $regionCache,
+            $this->regionCache,
             $timeoutConfig,
             $maxBackoffMs,
             $serverBusyBudgetMs,
@@ -695,7 +698,7 @@ final class RawKvClient
             $regionResolver,
             $timeoutConfig,
             $this->logger,
-            $regionCache,
+            $this->regionCache,
             $this->maxConcurrency,
             $this->maxIngestSize,
             $this->requestContext,

@@ -1362,11 +1362,13 @@ silently replace the redactor once the client is running. There is no way to
 restore the default in a running process; configure the redactor at
 bootstrap.
 
-> **The redactor is process-global.** `KeyRedactor::setRedactor()` is a
-> static method and the custom callable is held in a static property, so it
-> applies to every client, every transaction and every key in the process —
-> not to a single client instance. Set it once, before the first client is
-> created, and remember that it also covers the exception messages.
+> **The static redactor is process-global.** `KeyRedactor::setRedactor()`
+> configures the shared instance (`KeyRedactor::shared()`), so it applies to
+> every client that uses the default. A client that must redact differently
+> takes its own instance instead — a constructed `KeyRedactor` or any
+> `KeyRedactorInterface` — through the `keyRedactor` option above; that
+> client and the components it builds then use it for their log lines and
+> exception messages, and the shared instance is untouched.
 
 ### Structured Logging
 
