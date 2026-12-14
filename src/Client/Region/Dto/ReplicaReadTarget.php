@@ -18,6 +18,5 @@ final readonly class ReplicaReadTarget
     public function __construct(
         public Context $context,
         public int $storeId,
-    ) {
-    }
+    ) {}
 }

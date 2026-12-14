@@ -117,30 +117,30 @@ final class TestScriptExitCodeTest extends TestCase
     private function createProject(string $root, string $project): void
     {
         $bin = $project . '/vendor/bin';
-        self::assertTrue(mkdir($bin, 0777, true), 'Unable to create the fake project directory');
+        self::assertTrue(mkdir($bin, 0o777, true), 'Unable to create the fake project directory');
         self::assertTrue(copy($root . '/scripts/test.sh', $project . '/test.sh'), 'Unable to copy scripts/test.sh');
 
         $composerJson = "{}\n";
         self::assertSame(strlen($composerJson), file_put_contents($project . '/composer.json', $composerJson));
 
         $phpunit = <<<'BASH'
-#!/usr/bin/env bash
-case " $* " in
-    *" --testsuite Unit "*)
-        echo "fake phpunit: Unit suite"
-        exit "${STUB_UNIT_EXIT:-0}"
-        ;;
-    *" --testsuite Integration "*)
-        echo "fake phpunit: Integration suite"
-        exit "${STUB_INTEGRATION_EXIT:-0}"
-        ;;
-esac
-echo "fake phpunit: unexpected invocation: $*" >&2
-exit 99
-BASH;
+            #!/usr/bin/env bash
+            case " $* " in
+                *" --testsuite Unit "*)
+                    echo "fake phpunit: Unit suite"
+                    exit "${STUB_UNIT_EXIT:-0}"
+                    ;;
+                *" --testsuite Integration "*)
+                    echo "fake phpunit: Integration suite"
+                    exit "${STUB_INTEGRATION_EXIT:-0}"
+                    ;;
+            esac
+            echo "fake phpunit: unexpected invocation: $*" >&2
+            exit 99
+            BASH;
 
         $path = $bin . '/phpunit';
         self::assertSame(strlen($phpunit), file_put_contents($path, $phpunit));
-        self::assertTrue(chmod($path, 0755), 'Unable to make the fake phpunit executable');
+        self::assertTrue(chmod($path, 0o755), 'Unable to make the fake phpunit executable');
     }
 }

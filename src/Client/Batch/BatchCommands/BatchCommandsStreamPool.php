@@ -25,8 +25,7 @@ final class BatchCommandsStreamPool
     /** @param \Closure(string): BatchCommandsStreamInterface $factory */
     public function __construct(
         private readonly \Closure $factory,
-    ) {
-    }
+    ) {}
 
     /**
      * Get the open stream for $address, opening one on first use.

@@ -180,8 +180,7 @@ class RawKvBatchTest extends TestCase
             $this->greaterThan(0),
         )->willReturn(GrpcFuture::fromWaiter(
             static fn(): Message => new RawBatchPutResponse(),
-            static function (): void {
-            },
+            static function (): void {},
         ));
 
         $this->batch->batchPut(['k1' => 'v1'], 0, $this->createRetryExecutor(1));
@@ -242,8 +241,7 @@ class RawKvBatchTest extends TestCase
             $this->greaterThan(0),
         )->willReturn(GrpcFuture::fromWaiter(
             static fn(): Message => new RawBatchPutResponse(),
-            static function (): void {
-            },
+            static function (): void {},
         ));
 
         $this->batch->batchPut(

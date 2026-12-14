@@ -97,7 +97,7 @@ class RetryBudgetSharedAcrossRegionsTest extends TestCase
         ) use (
             &$region1Calls,
             &$region2Calls
-): RawScanResponse {
+        ): RawScanResponse {
             $key = $request->getStartKey();
             $response = new RawScanResponse();
             $pair = new KvPair();

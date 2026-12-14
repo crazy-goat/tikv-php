@@ -892,7 +892,7 @@ final class Transaction
 
         $keys = array_values(array_filter(
             array_values(array_unique($keys)),
-            fn (string $key): bool => !$this->state->hasPessimisticLock($key),
+            fn(string $key): bool => !$this->state->hasPessimisticLock($key),
         ));
         if ($keys === []) {
             return;

@@ -431,7 +431,7 @@ final class TxnKvClient
 
         $safePointCache = self::resolveSafePointValidation($options)
             ? new SafePointCache(
-                static fn (): int => $bundle->pdClient->getGCSafePoint(),
+                static fn(): int => $bundle->pdClient->getGCSafePoint(),
                 self::resolveGcSafePointRefreshMs($options),
                 $bundle->logger,
             )

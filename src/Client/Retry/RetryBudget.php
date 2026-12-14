@@ -34,8 +34,7 @@ final class RetryBudget
     public function __construct(
         private readonly int $startTimeMs,
         private readonly int $deadlineMs = 0,
-    ) {
-    }
+    ) {}
 
     public function startTimeMs(): int
     {
