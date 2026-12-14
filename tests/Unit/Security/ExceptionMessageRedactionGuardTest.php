@@ -183,6 +183,31 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             1,
             $detectConcat->invoke($this, '<?php throw new \\RuntimeException(\'failed for key \' . $key . $this->keyRedactor->redactKey($other));'),
         );
+        // Redacted first operand must not mask a later raw key either
+        // (issue #903 review).
+        self::assertSame(
+            1,
+            $detectConcat->invoke($this, '<?php throw new \RuntimeException(\'failed for key \' . $this->keyRedactor->redactKey($other) . $key);'),
+        );
+        // Boundary shapes: assignment, two-argument constructor and
+        // return must all reach evaluation (issue #903 review).
+        self::assertSame(
+            1,
+            $detectConcat->invoke($this, '<?php $m = \'failed for key \' . $key;'),
+        );
+        self::assertSame(
+            1,
+            $detectConcat->invoke($this, '<?php throw new \RuntimeException(\'failed for key \' . $key, $code);'),
+        );
+        self::assertSame(
+            1,
+            $detectConcat->invoke($this, '<?php function f(): string { return \'failed for key \' . $key; }'),
+        );
+        // Parenthesised ternary operand stays one chain (issue #903 review).
+        self::assertSame(
+            1,
+            $detectConcat->invoke($this, '<?php throw new \RuntimeException(\'failed for key \' . ($x ? $key : $y));'),
+        );
         // No marker literal, or no key variable: quiet.
         self::assertSame(
             0,
@@ -409,9 +434,16 @@ class ExceptionMessageRedactionGuardTest extends TestCase
     /**
      * Issue #903: the same check over concatenation chains
      * (`'failed for key ' . $key`). Token-level chain tracking: a stack
-     * of buffers, one per bracket nesting level, split at statement and
-     * argument boundaries. A chain counts when it carries a key-message
-     * marker literal, a `.` operator, and a raw key variable outside any
+     * of buffers, one per bracket nesting level. Each buffer is a list
+     * of segments; a segment whose tokens already produced a violation
+     * is marked counted and excluded from later evaluations, so merging
+     * a child buffer into its parent on close cannot recount the same
+     * chain. Buffers are evaluated — and cleared — at statement and
+     * argument boundaries (`;`, `,`, `=`, return/throw/echo, `=>`), at
+     * their closing bracket, and at EOF; `?`/`:` only evaluate, so a
+     * ternary operand (`'for key ' . ($x ? $key : $y)`) stays in one
+     * chain. A chain counts when it carries a key-message marker
+     * literal, a `.` operator, and a raw key variable outside any
      * redaction call — a redaction elsewhere in the chain does not mask
      * a raw key next to it, exactly like the sprintf detector.
      */
@@ -419,13 +451,21 @@ class ExceptionMessageRedactionGuardTest extends TestCase
     {
         $tokens = token_get_all($code);
         $missing = 0;
-        // Stack of [opener, tokens, hasConcat] buffers; index 0 is the
-        // top-level statement stream.
+        // Stack of [opener, segments, hasConcat]; index 0 is the
+        // top-level statement stream. A segment is [tokens, counted].
         $stack = [['', [], false]];
 
-        $evaluateTop = static function (array $buffer) use (&$missing): void {
-            if ($buffer[2] && self::bufferHasRawKeyMessage($buffer[1])) {
+        $evaluateTop = static function (bool $clear) use (&$stack, &$missing): void {
+            $top = count($stack) - 1;
+            if ($stack[$top][2] && self::bufferHasRawKeyMessage($stack[$top][1])) {
                 $missing++;
+                foreach ($stack[$top][1] as $index => $segment) {
+                    $stack[$top][1][$index][1] = true;
+                }
+            }
+            if ($clear) {
+                $stack[$top][1] = [];
+                $stack[$top][2] = false;
             }
         };
 
@@ -433,24 +473,39 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             $top = count($stack) - 1;
 
             if ($token === '(' || $token === '[') {
-                $stack[$top][1][] = $token;
+                self::appendToBuffer($stack[$top], $token);
                 $stack[] = [$token, [], false];
                 continue;
             }
 
-            if ($token === ')' || $token === ']') {
-                $stack[$top][1][] = $token;
-                $evaluateTop($stack[$top]);
-                array_pop($stack);
+            if (($token === ')' || $token === ']') && $top > 0) {
+                self::appendToBuffer($stack[$top], $token);
+                $evaluateTop(false);
+                $child = array_pop($stack);
+                // Merge the child segments (with their counted flags)
+                // and the closer into the parent, preserving order.
+                $parent = count($stack) - 1;
+                foreach ($child[1] as $segment) {
+                    $stack[$parent][1][] = $segment;
+                }
+                self::appendToBuffer($stack[$parent], $token);
+                if ($child[2]) {
+                    $stack[$parent][2] = true;
+                }
                 continue;
             }
 
             if (
-                in_array($token, [';', ',', '=', '?', ':'], true)
+                $token === ';' || $token === ',' || $token === '='
                 || (is_array($token) && in_array($token[0], [T_RETURN, T_THROW, T_ECHO, T_PRINT, T_DOUBLE_ARROW], true))
             ) {
-                $stack[$top][1] = [];
-                $stack[$top][2] = false;
+                $evaluateTop(true);
+                continue;
+            }
+
+            if ($token === '?' || $token === ':') {
+                $evaluateTop(false);
+                self::appendToBuffer($stack[$top], $token);
                 continue;
             }
 
@@ -460,69 +515,92 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                 $stack[$top][2] = true;
             }
 
-            $stack[$top][1][] = $token;
+            self::appendToBuffer($stack[$top], $token);
         }
 
         foreach ($stack as $buffer) {
-            $evaluateTop($buffer);
+            if ($buffer[2] && self::bufferHasRawKeyMessage($buffer[1])) {
+                $missing++;
+            }
         }
 
         return $missing;
     }
 
     /**
-     * Whether one concatenation buffer carries a key-message marker and
-     * a raw key variable outside any redaction call.
+     * Append a token to a buffer's last (uncounted) segment.
      *
-     * @param list<array{int, string, int}|string> $tokens
+     * @param array{string, list<array{list<array{int, string, int}|string>, bool}>, bool} $buffer
+     * @param array{int, string, int}|string $token
      */
-    private static function bufferHasRawKeyMessage(array $tokens): bool
+    private static function appendToBuffer(array &$buffer, array|string $token): void
+    {
+        $last = count($buffer[1]) - 1;
+        if ($last < 0 || $buffer[1][$last][1]) {
+            $buffer[1][] = [[$token], false];
+            return;
+        }
+        $buffer[1][$last][0][] = $token;
+    }
+
+    /**
+     * Whether one concatenation buffer carries a key-message marker and
+     * a raw key variable outside any redaction call. Counted segments
+     * (already reported at a lower nesting level) are excluded.
+     *
+     * @param list<array{list<array{int, string, int}|string>, bool}> $segments
+     */
+    private static function bufferHasRawKeyMessage(array $segments): bool
     {
         $hasKeyMessage = false;
         $hasRawKey = false;
         $redactDepth = 0;
         $pendingRedactCall = false;
 
-        foreach ($tokens as $current) {
-            if ($current === '(') {
-                if ($pendingRedactCall) {
-                    $redactDepth = 1;
-                    $pendingRedactCall = false;
-                } elseif ($redactDepth > 0) {
-                    $redactDepth++;
+        foreach ($segments as [$tokens, $counted]) {
+            if ($counted) {
+                continue;
+            }
+            foreach ($tokens as $current) {
+                if ($current === '(') {
+                    if ($pendingRedactCall) {
+                        $redactDepth = 1;
+                        $pendingRedactCall = false;
+                    } elseif ($redactDepth > 0) {
+                        $redactDepth++;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if ($current === ')' && $redactDepth > 0) {
-                $redactDepth--;
-                continue;
-            }
-            if (!is_array($current)) {
-                continue;
-            }
-            if ($current[0] === T_STRING && ($current[1] === 'redactKey' || $current[1] === 'redact')) {
-                $pendingRedactCall = true;
-                continue;
-            }
-            if ($redactDepth > 0) {
-                continue;
-            }
-            if ($current[0] === T_CONSTANT_ENCAPSED_STRING || $current[0] === T_ENCAPSED_AND_WHITESPACE) {
-                foreach (self::KEY_MESSAGE_MARKERS as $marker) {
-                    if (str_contains($current[1], $marker)) {
-                        $hasKeyMessage = true;
-                        break;
+                if ($current === ')' && $redactDepth > 0) {
+                    $redactDepth--;
+                    continue;
+                }
+                if (!is_array($current)) {
+                    continue;
+                }
+                if ($current[0] === T_STRING && ($current[1] === 'redactKey' || $current[1] === 'redact')) {
+                    $pendingRedactCall = true;
+                    continue;
+                }
+                if ($redactDepth > 0) {
+                    continue;
+                }
+                if ($current[0] === T_CONSTANT_ENCAPSED_STRING || $current[0] === T_ENCAPSED_AND_WHITESPACE) {
+                    foreach (self::KEY_MESSAGE_MARKERS as $marker) {
+                        if (str_contains($current[1], $marker)) {
+                            $hasKeyMessage = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if ($current[0] === T_VARIABLE && self::isRawKeyVariableName($current[1])) {
-                $hasRawKey = true;
+                if ($current[0] === T_VARIABLE && self::isRawKeyVariableName($current[1])) {
+                    $hasRawKey = true;
+                }
             }
         }
 
         return $hasKeyMessage && $hasRawKey;
     }
-
     /**
      * Static twin of {@see isRawKeyVariable()} for the buffer evaluator.
      */
