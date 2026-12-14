@@ -62,8 +62,7 @@ final class BatchCommandsMultiplexer
 
     public function __construct(
         private readonly BatchCommandsTransportInterface $transport,
-    ) {
-    }
+    ) {}
 
     /**
      * Close the transport (and with it every pooled stream and its

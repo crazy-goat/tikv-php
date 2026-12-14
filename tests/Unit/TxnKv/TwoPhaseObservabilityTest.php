@@ -59,7 +59,7 @@ class TwoPhaseObservabilityTest extends TestCase
             epochVersion: 1,
         );
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): ?RegionInfo => KeyOrder::inRange($key, '', '') ? $region : null,
+            static fn(string $key): ?RegionInfo => KeyOrder::inRange($key, '', '') ? $region : null,
         );
         $store = new Store();
         $store->setId(1);

@@ -54,7 +54,7 @@ final class GrpcClientTlsReconnectTest extends TestCase
         $client = new GrpcClient(
             tlsConfig: new TlsConfig(self::CA_PEM, self::CERT_PEM, self::KEY_PEM),
             idleTtlMs: self::IDLE_TTL_MS,
-            clock: fn (): float => $this->now,
+            clock: fn(): float => $this->now,
             credentialsFactory: function (?string $ca, ?string $cert, ?string $key) use (&$seen): ChannelCredentials {
                 $seen[] = [$ca, $cert, $key];
 

@@ -111,7 +111,7 @@ final readonly class ApiV2GrpcClient implements GrpcClientInterface
         );
 
         return GrpcFuture::fromWaiter(
-            fn (): Message => $this->transformer->transformResponse($innerFuture->wait(), $service),
+            fn(): Message => $this->transformer->transformResponse($innerFuture->wait(), $service),
             static function () use ($innerFuture): void {
                 $innerFuture->cancel();
             },

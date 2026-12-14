@@ -316,7 +316,7 @@ final class RawKvClient
     private readonly RawKvScanner $scanner;
     private readonly RawKvRangeOps $rangeOps;
     private readonly SstIngestor $ingestor;
-        /** Wall-clock deadline (ms) applied to every RetryExecutor this client builds. */
+    /** Wall-clock deadline (ms) applied to every RetryExecutor this client builds. */
     private readonly int $retryDeadlineMs;
 
     /**

@@ -28,8 +28,7 @@ final readonly class PeerInfo
         public int $storeId,
         public int $role = self::ROLE_VOTER,
         public bool $isWitness = false,
-    ) {
-    }
+    ) {}
 
     /**
      * Whether this peer may serve as the region leader (issue #258, REG-27).
