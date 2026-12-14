@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Pdpb\TsoRequest;
 use CrazyGoat\Proto\Pdpb\TsoResponse;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
+use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Observability\DebugLogging;
@@ -95,10 +96,12 @@ final class TimestampOracle
     /** Wall-clock milliseconds at which the current pool was fetched. */
     private ?int $poolFetchedAtMs = null;
     /** Cluster ID observed when the pool was fetched (null = not yet learned). */
-    private ?int $poolClusterId = null;
+    private ?string $poolClusterId = null;
     /** PID that fetched the pool; a fork invalidates the pool. */
     private ?int $poolPid = null;
 
+    /** Canonical unsigned decimal expected cluster ID (issue #818). */
+    private readonly ?string $expectedClusterId;
     /**
      * Whether this oracle emits its debug records at all.
      *
@@ -114,8 +117,8 @@ final class TimestampOracle
     private readonly ClusterIdGuard $clusterIdGuard;
 
     /**
-     * @param \Closure(): ?int $getClusterId
-     * @param \Closure(int): void $setClusterId
+     * @param \Closure(): (int|string|null) $getClusterId
+     * @param \Closure(int|string): void $setClusterId
      * @param int|null $lowResMaxStalenessMs maximum allowed staleness (ms) of the
      *                                       low-resolution timestamp cache;
      *                                       null = no caching (default), 0 = a
@@ -140,18 +143,22 @@ final class TimestampOracle
      *        address so TSO follows the same leader (issue #416, GAP-02);
      *         a plain string is accepted for standalone/test use.
      * @param (\Closure(): void)|null $onTransportFailure invoked when a TSO
-     *        RPC fails on transport level (after cluster-id handling), so
-     *        the owning PdClient can fail over before the failure propagates
+     *        RPC fails at transport level or when its cluster ID does not
+     *        match this client's cluster (issue #819), after cluster-id
+     *        handling and before the failure propagates, so the owning
+     *        PdClient can fail over
      * @param int $tsoTimeoutMs deadline for every `Tso` RPC this oracle
      *        issues when the caller does not pass one explicitly (issue
      *        #260). Added last so the #292 positional signature stays
      *        stable; {@see TimeoutConfig} supplies the value, whose default
      *        is {@see self::DEFAULT_TSO_TIMEOUT_MS}
-     * @param int|null $expectedClusterId cluster ID every TSO response must
-     *        report (issue #308, SEC-05). null = learn and adopt the ID PD
+     * @param int|string|null $expectedClusterId cluster ID every TSO response
+     *        must report (issue #308, SEC-05). null = learn and adopt the ID PD
      *        reports (the historical behaviour). A non-null value must be a
-     *        positive int; a response header or a cluster-id mismatch error
-     *        naming another ID throws before a timestamp is served.
+     *        positive int or its canonical unsigned decimal string, so a
+     *        uint64 above `PHP_INT_MAX` can be pinned (issue #818); a response
+     *        header or a cluster-id mismatch error naming another ID throws
+     *        before a timestamp is served.
      */
     public function __construct(
         private readonly GrpcClientInterface $grpc,
@@ -166,7 +173,7 @@ final class TimestampOracle
         ?\Closure $pid = null,
         private readonly ?\Closure $onTransportFailure = null,
         private readonly int $tsoTimeoutMs = self::DEFAULT_TSO_TIMEOUT_MS,
-        private readonly ?int $expectedClusterId = null,
+        int|string|null $expectedClusterId = null,
     ) {
         $this->pdAddress = $pdAddress instanceof \Closure
             ? $pdAddress
@@ -204,6 +211,7 @@ final class TimestampOracle
         $this->pid = $pid ?? static fn(): int => (int) getmypid();
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
 
+        $this->expectedClusterId = ClusterId::normalizeExpected($expectedClusterId);
         $this->clusterIdGuard = new ClusterIdGuard(
             $this->getClusterId,
             $this->setClusterId,
@@ -344,19 +352,16 @@ final class TimestampOracle
 
         try {
             $response = $this->callTso($request, $timeoutMs ?? $this->tsoTimeoutMs);
-
-            return $this->extractTimestampRange($response, $count);
         } catch (GrpcException $e) {
-            if (ClusterIdGuard::extractFromError($e->getMessage()) === null) {
-                // Transport-level failure: let the owning PdClient fail over
-                // to another endpoint before this failure propagates. The
-                // closure is bound to its owning PdClient already — do NOT
-                // rebind it to $this (a TimestampOracle) via ->call($this):
-                // that is a PHP warning now and a fatal error in PHP 9.
-                if ($this->onTransportFailure instanceof \Closure) {
-                    ($this->onTransportFailure)();
-                }
-            }
+            // Let the owning PdClient fail over to another endpoint before
+            // this failure propagates: the endpoint is unusable whether the
+            // gRPC call failed at transport level or the failure is a
+            // cluster-ID mismatch error string that survived callTso()'s one
+            // retry (issue #819). The closure is bound to its owning PdClient
+            // already — do NOT rebind it to $this (a TimestampOracle) via
+            // ->call($this): that is a PHP warning now and a fatal error in
+            // PHP 9.
+            $this->notifyEndpointUnusable();
 
             $this->logger->error('TSO request failed; refusing to fabricate a local timestamp', [
                 'error' => $e->getMessage(),
@@ -368,6 +373,35 @@ final class TimestampOracle
                 $e->grpcStatusCode,
                 $e,
             );
+        } catch (InvalidStateException $e) {
+            // A closed transport is not an endpoint failure worth rotating
+            // away from: every endpoint would fail the same way (#819).
+            throw $e;
+        } catch (TiKvException $e) {
+            // A TSO response header naming another cluster (or carrying none
+            // while an expected ID is configured) is a cluster-ID failure,
+            // not a transport one, so it reaches this branch. The endpoint
+            // cannot serve this oracle; rotate before failing the request
+            // closed (issue #819). Deliberately only around the RPC: an
+            // invalid payload detected by extractTimestampRange() below is a
+            // server bug, not a reason to mark the endpoint bad.
+            $this->notifyEndpointUnusable();
+
+            throw $e;
+        }
+
+        return $this->extractTimestampRange($response, $count);
+    }
+
+    /**
+     * Tell the owning PdClient that the endpoint used by this oracle is
+     * unusable, so the next PD or TSO call targets another configured
+     * endpoint.
+     */
+    private function notifyEndpointUnusable(): void
+    {
+        if ($this->onTransportFailure instanceof \Closure) {
+            ($this->onTransportFailure)();
         }
     }
 
@@ -393,7 +427,7 @@ final class TimestampOracle
         if ($range !== []) {
             $this->timestampPool = $range;
             $this->poolFetchedAtMs = $fetchedAtMs;
-            $this->poolClusterId = ($this->getClusterId)();
+            $this->poolClusterId = $this->establishedClusterId();
             $this->poolPid = ($this->pid)();
         }
 
@@ -441,7 +475,7 @@ final class TimestampOracle
             return;
         }
 
-        if ($this->poolClusterId !== ($this->getClusterId)()) {
+        if ($this->poolClusterId !== $this->establishedClusterId()) {
             if ($this->debugEnabled) {
                 $this->logger->debug('Discarding TSO pool after cluster ID change');
             }
@@ -507,12 +541,31 @@ final class TimestampOracle
     private function createHeader(): RequestHeader
     {
         $header = new RequestHeader();
-        $clusterId = ($this->getClusterId)();
+        $clusterId = $this->establishedClusterId();
         if ($clusterId !== null) {
-            $header->setClusterId($clusterId);
+            // The generated setter clamps a numeric string above PHP_INT_MAX
+            // through intval(); the two's-complement int keeps the encoder's
+            // uint64 varint correct (issue #818).
+            $header->setClusterId(ClusterId::toSignedInt($clusterId));
         }
 
         return $header;
+    }
+
+    /**
+     * Canonical unsigned decimal form of the established cluster ID, or null
+     * when none is known yet. Reported zeros mean "not reported".
+     */
+    private function establishedClusterId(): ?string
+    {
+        $value = ($this->getClusterId)();
+        if (!is_int($value) && !is_string($value)) {
+            return null;
+        }
+
+        $canonical = ClusterId::normalizeReported($value);
+
+        return $canonical === '0' ? null : $canonical;
     }
 
     /**
@@ -588,7 +641,7 @@ final class TimestampOracle
     private function learnClusterId(TsoResponse $response): void
     {
         $header = $response->getHeader();
-        $this->clusterIdGuard->check($header === null ? null : (int) $header->getClusterId());
+        $this->clusterIdGuard->check($header?->getClusterId());
     }
 
     /**

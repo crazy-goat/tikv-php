@@ -123,9 +123,12 @@ $options = [
     // Expected PD cluster ID (issue #308, SEC-05). When set, every PD/TSO
     // response must carry a cluster ID equal to this value; a mismatch or a
     // missing cluster-ID header throws TiKvException before any data-path
-    // request. Independently of this option, an established cluster ID can
-    // never be overwritten by a value parsed out of an error string. Default:
-    // unset = learn and adopt the first ID PD reports. Must be a positive int.
+    // request (with several PD endpoints, the client first rotates through
+    // the remaining ones, issue #819). Independently of this option, an
+    // established cluster ID can never be overwritten by a value parsed out
+    // of an error string. Default: unset = learn and adopt the first ID PD
+    // reports. Accepts a positive int or its canonical unsigned decimal
+    // string, so a uint64 above PHP_INT_MAX can be pinned.
     // See "Cluster Identity Verification" below.
     'expectedClusterId' => 123456789,
     // Replica read preference (issue #421): an instance of
@@ -248,14 +251,17 @@ one fails on transport level (issue #416). Since issue #234 it also rotates on
 a **not-leader** answer from PD — including the application-level form, where
 PD replies with a gRPC `OK` status and an error inside
 `pdpb.ResponseHeader.error` — retrying at most once per configured endpoint.
-Every PD response header is checked at a single choke point, so a PD
-application-level error (`NOT_BOOTSTRAPPED`, `INVALID_VALUE`, `ErrNotLeader`,
-…) raises `PdException` (carrying `getErrorType()`) instead of degrading into
-an empty result: `scanRegions()` can no longer answer `[]` for a failed
-`ScanRegions`, so a `deleteRange()` that reports success now means the range
-really was deleted. A leader URL PD advertises that is not one of the
-configured endpoints is ignored, so a rogue or rewritten PD member list cannot
-redirect traffic.
+Since issue #819 it rotates the same way when an endpoint reports a different
+cluster ID (see [Cluster Identity Verification](#cluster-identity-verification-issue-308-sec-05)),
+so one stale or misconfigured PD cannot take down a multi-endpoint
+deployment. Every PD response header is checked at a single choke point, so a
+PD application-level error (`NOT_BOOTSTRAPPED`, `INVALID_VALUE`,
+`ErrNotLeader`, …) raises `PdException` (carrying `getErrorType()`) instead of
+degrading into an empty result: `scanRegions()` can no longer answer `[]` for
+a failed `ScanRegions`, so a `deleteRange()` that reports success now means
+the range really was deleted. A leader URL PD advertises that is not one of
+the configured endpoints is ignored, so a rogue or rewritten PD member list
+cannot redirect traffic.
 
 ### Cluster Identity Verification (issue #308, SEC-05)
 
@@ -291,6 +297,16 @@ example from `pd-ctl cluster` or a trusted client. When it is set:
   cluster-id mismatch errors, so the timestamp path cannot be redirected
   either.
 
+A mismatch is endpoint-specific, not call-fatal: when several PD endpoints are
+configured, the client marks the offending endpoint bad, re-discovers the
+leader among the remaining endpoints and retries the call there, at most once
+per endpoint (issue #819). The checks above run on every attempt, so only an
+endpoint that really serves the expected cluster can answer; when none does,
+the call throws the mismatch. TSO follows the same rule — a mismatching header
+or a mismatch error string that survives its one retry invokes the same
+rotation, so the next timestamp request targets another endpoint. A
+single-endpoint client still fails closed with the mismatch.
+
 Independently of the option, once a cluster ID has been established, every
 later PD response header must report the same ID; a different ID throws
 `TiKvException` (`Cluster ID mismatch: established X, server reported Y`)
@@ -307,15 +323,28 @@ REG-19).
 An absent or explicitly `null` option keeps the historical initial
 learn-and-adopt behaviour: the first non-zero cluster ID PD reports is
 adopted. Existing deployments that relied on an error string replacing an
-already established ID do change — intentionally. The option must be a
-positive integer; any other type, `0` or a negative value throws
-`InvalidArgumentException` at client creation. The value must fit in a PHP
-`int`: PD cluster IDs are `uint64`, and the protobuf runtime clamps a decoded
-value above `PHP_INT_MAX` to `PHP_INT_MAX`, so a cluster whose ID exceeds
-that bound cannot be pinned through this option. This is a partial control on
-its own: it detects a wrong cluster but does not authenticate the server —
-genuine server authentication comes from TLS (`allowInsecure: false` plus a
-verified CA, see the TLS section below).
+already established ID do change — intentionally.
+
+PD cluster IDs are `uint64`. The option accepts a positive `int` or the same
+value as a decimal string; a canonical unsigned decimal string is the only
+way to pin an ID above `PHP_INT_MAX` (`9,223,372,036,854,775,807`), for
+example `'expectedClusterId' => '9223372036854775808'`. Strings are validated
+as decimal digits, stripped of leading zeros and range-checked against
+`2^64-1`; `0`, negative values, non-numeric strings and values above
+`18446744073709551615` throw `InvalidArgumentException` at client creation.
+
+The pure-PHP protobuf runtime decodes a `uint64` above `PHP_INT_MAX` into a
+negative PHP int using two's complement (`2^63` becomes `PHP_INT_MIN` and
+`2^64-1` becomes `-1`); it does not clamp the value to `PHP_INT_MAX`. The
+client normalises both the configured ID and every reported ID to the
+canonical unsigned decimal string, so a decode that wrapped negative still
+matches the pinned value. The same range applies to the learned ID:
+`getClusterId()` and `healthCheck()` return an `int` while the ID fits in
+`PHP_INT_MAX`, and the canonical decimal string for an ID above that bound
+(`(string) $id` is always safe). This is a partial control on its own: it
+detects a wrong cluster but does not authenticate the server — genuine
+server authentication comes from TLS (`allowInsecure: false` plus a verified
+CA, see the TLS section below).
 
 ### Timestamp Batching and Pooling (issues #420, #292)
 
