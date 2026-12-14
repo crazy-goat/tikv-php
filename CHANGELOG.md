@@ -26,6 +26,9 @@ policy now classifies as internal.
 ### Added
 
 <<<<<<< HEAD
+- `TxnKvClient::begin()` now validates `options['priority']` against the `CommandPri` enum (`Normal|Low|High`) and throws `InvalidArgumentException` naming the accepted values for anything else, instead of putting an unknown enum value on the wire (issue #667). Non-int values (including numeric strings and null) are now rejected like the other begin() options; direct RegionContextFactory callers stay unvalidated.
+=======
+<<<<<<< HEAD
 - Documentation fixes (issue #808): API V2 rejects non-default column families on requests (responses carry no column family to force), `docs/configuration.md` describes `healthCheck()` as the PD-only probe it is, and the docs use the `PdException` public properties `$method`, `$errorType` and `$pdErrorMessage` instead of getter-style names that do not exist on the class.
 =======
 <<<<<<< HEAD
@@ -40,6 +43,7 @@ policy now classifies as internal.
 <<<<<<< HEAD
 - Documented limitation (issue #672): `batchScan()` bounds every PD response but still materialises the whole region list of each sub-range before dispatching (one send per region); the retained list is proportional to the sub-range's region count. The `batchScan()` path remains the region-list-unbounded path named in the #282 entry below; split very wide ranges into several sub-ranges.
 =======
+>>>>>>> origin/master
 - PHP-CS-Fixer replaces PHP_CodeSniffer as the code-style check: `bin/lint.sh` and the `cs`/`cs-fix` composer scripts now run `php-cs-fixer` with the org-standard `@PER-CS2x0` rule set (plus strict-types, ordered imports and trailing commas in multi-line arrays), `phpcs.xml.dist`, `squizlabs/php_codesniffer` and `slevomat/coding-standard` are removed, and the tree is reformatted to the PER-CS style (issue #624).
 - `bin/pick-issue.sh`: `title` no longer leaks into the global scope, `json_escape()` escapes tab and the remaining C0 control characters (and the double quote), and the issue loop processes a last line without a trailing newline (issue #660).
 >>>>>>> origin/master
