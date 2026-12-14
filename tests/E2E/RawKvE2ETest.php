@@ -21,7 +21,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * End-to-end tests requiring running TiKV cluster.
  *
- * Run with: docker-compose --profile test up --build php-test
+ * Run with: docker compose --profile test up --build php-test
  *
  * Reverse scan semantics (per kvrpcpb.proto and Go client-go):
  *   reverseScan(startKey, endKey) scans [endKey, startKey) in descending order

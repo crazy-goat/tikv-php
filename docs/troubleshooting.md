@@ -164,7 +164,7 @@ GrpcException: Connection refused
    make up
    
    # Or check Docker
-   docker-compose ps
+   docker compose ps
    ```
 
 2. **Wrong endpoint:**
@@ -315,7 +315,7 @@ RegionException: EpochNotMatch
 - If persistent, check TiKV cluster health:
   ```bash
   # Check PD logs
-  docker-compose logs pd
+  docker compose logs pd
   ```
 
 #### NotLeader
@@ -332,7 +332,7 @@ RegionException: NotLeader
 - If persistent, check region health:
   ```bash
   # Check TiKV logs
-  docker-compose logs tikv1
+  docker compose logs tikv1
   ```
 
 #### RegionNotFound
@@ -540,7 +540,7 @@ expire" instead of an exception.
 2. Restart TiKV with a wiped data directory:
    ```bash
    make down
-   make up   # repo docker-compose mounts tikv.toml with enable-ttl = true
+   make up   # the repo Compose setup mounts tikv.toml with enable-ttl = true
    ```
 
 3. Verify:
@@ -864,7 +864,7 @@ StoreNotFoundException: Store <storeId> not found in PD
 **Likely cause:** A TiKV node is down/restarting, or was removed from the
 cluster while the region cache still points at it.
 
-**Solution:** Check cluster health (`docker-compose ps`, TiKV metrics).
+**Solution:** Check cluster health (`docker compose ps`, TiKV metrics).
 Do not retry blindly: transient only after PD restores the store or the
 stale cache entry expires — inspect the public `$e->storeId` property first. See
 [Caller Retryability](error-handling.md#caller-retryability).
@@ -882,7 +882,7 @@ underlying transport/proto error is available via `getPrevious()`.
 **Likely cause:** PD down, wrong endpoint, TLS or network problem.
 
 **Solution:** Verify PD endpoints and connectivity (`telnet <pd-host>
-2379`, `docker-compose logs pd`). This is a probe result — no user data was
+2379`, `docker compose logs pd`). This is a probe result — no user data was
 touched; re-probe after an interval rather than tight-looping.
 
 #### Retry Budget Exhausted

@@ -10,7 +10,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * E2E test for PD failover under a mid-workload PD outage (issue #416).
  *
- * LIMITATION: the local docker-compose cluster runs a SINGLE PD node, so
+ * LIMITATION: the local Compose cluster runs a SINGLE PD node, so
  * this test cannot kill a PD *leader* while other PD followers take over.
  * Instead it restarts that single PD node in the middle of a workload and
  * asserts the workload completes once PD comes back — i.e. the client

@@ -685,7 +685,7 @@ milestone, severity labels decide: `severity:critical` → `high` → `medium` �
 CI's `e2e-tests` job first boots a V1ttl cluster (`docker-compose.yml`)
 for RawKV, tears it down with `-v`, then boots a V1 cluster
 (`docker-compose.txnkv.yml`) for TxnKV. Locally the TxnKV setup is also
-available via `docker-compose -f docker-compose.yml -f
+available via `docker compose -f docker-compose.yml -f
 docker-compose.txnkv.yml up`.
 
 ## Coverage is enforced: the floor lives in `bin/check-coverage.php`

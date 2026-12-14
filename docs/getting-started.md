@@ -503,7 +503,7 @@ Now that you have the basics working, explore more features:
 
 If you get "Connection refused" errors:
 
-1. Check if TiKV is running: `docker-compose ps`
+1. Check if TiKV is running: `docker compose ps`
 2. Verify PD endpoint is correct
 3. Check firewall rules
 

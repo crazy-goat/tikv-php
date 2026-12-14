@@ -13,9 +13,9 @@ use PHPUnit\Framework\TestCase;
  * End-to-end tests for replica reads and stale reads (issue #421).
  *
  * Requires a running TiKV cluster with at least 3 replicas per region
- * (the docker-compose cluster provides tikv1/tikv2/tikv3).
+ * (the Compose cluster provides tikv1/tikv2/tikv3).
  *
- * Note: the docker-compose cluster has no region/store labels configured,
+ * Note: the Compose cluster has no region/store labels configured,
  * so label-matching tests assert the fallback-to-leader behaviour of a
  * policy whose labels no store carries — which still exercises the full
  * selection path (label filter → no candidate → leader).
