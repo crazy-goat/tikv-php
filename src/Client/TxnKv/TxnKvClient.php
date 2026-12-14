@@ -209,7 +209,7 @@ final class TxnKvClient
     /**
      * begin() options[] key for the optimistic lock TTL baseline in
      * milliseconds (issue #429). The prewrite adds 10 ms per mutation to it
-     * and caps the result at 120000 ms. Default: 3000. Must be between 1 and
+     * and caps the result at 120000 ms. Default: 10000 (issue #851). Must be between 1 and
      * 120000.
      */
     public const OPT_OPTIMISTIC_LOCK_TTL_MS = 'optimisticLockTtlMs';
