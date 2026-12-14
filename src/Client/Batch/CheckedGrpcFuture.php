@@ -66,8 +66,7 @@ final readonly class CheckedGrpcFuture
         private mixed $inner,
         private bool $hasInnerFuture,
         private mixed $waiter,
-    ) {
-    }
+    ) {}
 
     /**
      * Wrap a real, un-waited gRPC future. The wrapper waits on it and runs

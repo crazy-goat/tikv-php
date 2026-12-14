@@ -154,7 +154,7 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
             10,
             new TransactionState(),
             $this->executor(),
-            static fn (): RetryVerdict => RetryVerdict::pass(),
+            static fn(): RetryVerdict => RetryVerdict::pass(),
         );
     }
 
@@ -190,7 +190,7 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
         $this->assertCount(1, $this->resolves, 'one KvResolveLock for the whole transaction');
 
         return array_values(array_map(
-            static fn (string $key): string => $key,
+            static fn(string $key): string => $key,
             iterator_to_array($this->resolves[0]->getKeys()),
         ));
     }
@@ -315,7 +315,7 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
                 10,
                 new TransactionState(),
                 $this->executor(500),
-                static fn (): RetryVerdict => RetryVerdict::pass(),
+                static fn(): RetryVerdict => RetryVerdict::pass(),
             );
         } catch (TxnRetryableException) {
             // Expected: the lock was resolved and the read must be retried.
@@ -323,7 +323,7 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
 
         $lockCalls = array_values(array_filter(
             $this->callTimeouts,
-            static fn (array $call): bool => in_array($call['method'], ['KvCheckTxnStatus', 'KvResolveLock'], true),
+            static fn(array $call): bool => in_array($call['method'], ['KvCheckTxnStatus', 'KvResolveLock'], true),
         ));
         self::assertNotEmpty($lockCalls);
         foreach ($lockCalls as $call) {

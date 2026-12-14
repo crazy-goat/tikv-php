@@ -101,7 +101,7 @@ class RetryExecutorStoreInvalidationTest extends TestCase
 
     private function zeroSleepClassifier(): \Closure
     {
-        return static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        return static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
     }
 
     /**
@@ -491,7 +491,7 @@ class RetryExecutorStoreInvalidationTest extends TestCase
                 return 'ok';
             },
             $this->zeroSleepClassifier(),
-            targetStoreId: static fn (): int => $targetStoreId,
+            targetStoreId: static fn(): int => $targetStoreId,
         );
 
         $this->assertSame('ok', $result);
@@ -537,7 +537,7 @@ class RetryExecutorStoreInvalidationTest extends TestCase
                 return 'ok';
             },
             $this->zeroSleepClassifier(),
-            targetStoreId: static fn (): int => self::STORE_ID,
+            targetStoreId: static fn(): int => self::STORE_ID,
         );
 
         $this->assertSame('ok', $result);

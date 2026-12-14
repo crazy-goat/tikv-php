@@ -220,7 +220,7 @@ class RegionGrouperTest extends TestCase
         $this->expectExceptionMessage(KeyRedactor::redact('z'));
         RegionGrouper::groupItemsByRegion(
             [(object) ['key' => 'a'], (object) ['key' => 'z']],
-            fn (object $item): string => $item->key,
+            fn(object $item): string => $item->key,
             $resolver,
         );
     }

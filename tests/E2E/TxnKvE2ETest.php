@@ -534,45 +534,45 @@ class TxnKvE2ETest extends TestCase
         $environment['TXKV_TEST_AUTOLOAD'] = $projectRoot . '/vendor/autoload.php';
         $environment['TXKV_TEST_KEY'] = $key;
         $childScript = <<<'PHP'
-require (string) getenv('TXKV_TEST_AUTOLOAD');
-try {
-    $logger = new class extends \Psr\Log\AbstractLogger {
-        public function log($level, string|\Stringable $message, array $context = []): void
-        {
-            if ((string) $message === 'PessimisticLock') {
-                fwrite(STDOUT, "locking\n");
-                fflush(STDOUT);
+            require (string) getenv('TXKV_TEST_AUTOLOAD');
+            try {
+                $logger = new class extends \Psr\Log\AbstractLogger {
+                    public function log($level, string|\Stringable $message, array $context = []): void
+                    {
+                        if ((string) $message === 'PessimisticLock') {
+                            fwrite(STDOUT, "locking\n");
+                            fflush(STDOUT);
+                        }
+                    }
+                };
+                $client = \CrazyGoat\TiKV\Client\TxnKv\TxnKvClient::create(
+                    explode(',', (string) getenv('PD_ENDPOINTS')),
+                    $logger,
+                );
+                try {
+                    $txn = $client->begin(['pessimistic' => true]);
+                    fwrite(STDOUT, "set-start\n");
+                    fflush(STDOUT);
+                    try {
+                        $txn->set((string) getenv('TXKV_TEST_KEY'), 'child');
+                        fwrite(STDOUT, "set-returned\n");
+                        fflush(STDOUT);
+                        $txn->commit();
+                        fwrite(STDOUT, "success\n");
+                    } catch (\CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException) {
+                        // A waiter may observe a write conflict when the holder rolls
+                        // back; that is still a valid serialized outcome. The important
+                        // assertion is that set() did not complete before release.
+                        fwrite(STDOUT, "conflict\n");
+                    }
+                } finally {
+                    $client->close();
+                }
+            } catch (\Throwable $e) {
+                fwrite(STDERR, $e->getMessage());
+                exit(1);
             }
-        }
-    };
-    $client = \CrazyGoat\TiKV\Client\TxnKv\TxnKvClient::create(
-        explode(',', (string) getenv('PD_ENDPOINTS')),
-        $logger,
-    );
-    try {
-        $txn = $client->begin(['pessimistic' => true]);
-        fwrite(STDOUT, "set-start\n");
-        fflush(STDOUT);
-        try {
-            $txn->set((string) getenv('TXKV_TEST_KEY'), 'child');
-            fwrite(STDOUT, "set-returned\n");
-            fflush(STDOUT);
-            $txn->commit();
-            fwrite(STDOUT, "success\n");
-        } catch (\CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException) {
-            // A waiter may observe a write conflict when the holder rolls
-            // back; that is still a valid serialized outcome. The important
-            // assertion is that set() did not complete before release.
-            fwrite(STDOUT, "conflict\n");
-        }
-    } finally {
-        $client->close();
-    }
-} catch (\Throwable $e) {
-    fwrite(STDERR, $e->getMessage());
-    exit(1);
-}
-PHP;
+            PHP;
 
         $process = null;
         $pipes = [];

@@ -42,7 +42,7 @@ class RegionResolverStoreHealthTest extends TestCase
         $this->regionCache = new RegionCache(metrics: $this->metrics);
         $this->tracker = new StoreHealthTracker(
             metrics: $this->metrics,
-            clockMs: fn (): int => $this->now,
+            clockMs: fn(): int => $this->now,
         );
         $this->resolver = new RegionResolver(
             $this->pdClient,

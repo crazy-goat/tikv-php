@@ -158,12 +158,12 @@ class BatchFanOutTimeoutGuardTest extends TestCase
     public function testTheScanStillFindsTimeoutConfigReads(): void
     {
         $code = <<<'PHP'
-        <?php
-        $read = $this->timeoutConfig->batchReadTimeoutMs;
-        $new = $this->timeoutConfig->brandNewFanOutTimeoutMs;
-        // $this->timeoutConfig->commentedOutTimeoutMs is not a read
-        /* $this->timeoutConfig->alsoCommentedOutMs */
-        PHP;
+            <?php
+            $read = $this->timeoutConfig->batchReadTimeoutMs;
+            $new = $this->timeoutConfig->brandNewFanOutTimeoutMs;
+            // $this->timeoutConfig->commentedOutTimeoutMs is not a read
+            /* $this->timeoutConfig->alsoCommentedOutMs */
+            PHP;
 
         $fields = [];
         foreach ($this->timeoutConfigReads($code) as [, $field]) {
@@ -362,7 +362,7 @@ class BatchFanOutTimeoutGuardTest extends TestCase
             }
         }
 
-        usort($files, static fn (array $a, array $b): int => $a[1] <=> $b[1]);
+        usort($files, static fn(array $a, array $b): int => $a[1] <=> $b[1]);
 
         return $files;
     }
