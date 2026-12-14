@@ -46,11 +46,20 @@
 #   2  usage error (bad option, unknown milestone)
 #   3  RELEASE NEEDED: the target milestone has no open issues left —
 #      stop the workflow, cut the release, close the milestone, re-run
+#   4  MILESTONE EMPTY: the target milestone has no issues at all, open or
+#      closed — there is nothing to release and nothing to pick; assign
+#      issues to it, or close it so the next one is picked. With an explicit
+#      --milestone, closing it does not advance the selection.
 #
 # Release rule: the workflow works milestone-by-milestone, lowest first.
-# An empty milestone ends the picking loop — do not silently move to the
-# next one. Cut a release for the finished milestone, close it, then the
-# next run will pick the next one.
+# A milestone with work finished (0 open, at least 1 closed) ends the picking
+# loop — do not silently move to the next one. Cut a release for it, close it,
+# then the next run will pick the next one.
+#
+# A milestone with NO issues at all (0 open, 0 closed) is a different case and
+# gets its own exit code: nothing was ever done under it, so there is nothing
+# to release. Report that and stop; the milestone needs issues assigned to it
+# (see docs/workflow.md, "Pick an issue").
 #
 # Scoring (additive, all components shown in the breakdown). Labels follow the
 # crazy-goat standard (https://github.com/crazy-goat/.github):
@@ -111,6 +120,7 @@ EXIT_OK=0
 EXIT_GH_ERROR=1
 EXIT_USAGE=2
 EXIT_RELEASE_NEEDED=3
+EXIT_MILESTONE_EMPTY=4
 
 TOP=5
 REPO="$DEFAULT_REPO"
@@ -201,6 +211,8 @@ Exit codes:
   2  usage error
   3  RELEASE NEEDED: target milestone has no open issues left —
      cut the release, close the milestone, re-run
+  4  MILESTONE EMPTY: target milestone has no issues at all —
+     assign issues to it, or close it; nothing to release
 EOF
 }
 
@@ -486,14 +498,69 @@ main() {
         picked_reason="lowest open milestone by version"
     fi
 
-    # 4. Release rule: an empty milestone ends the workflow — stop here.
+    # 4. Release rule: a milestone with all its work finished ends the
+    #    workflow — stop here. A milestone with NO issues at all is a
+    #    different case: nothing was ever done under it, so there is no
+    #    release to cut, and saying "RELEASE NEEDED" would send a caller
+    #    off to tag a version with nothing in it.
     if [ "$target_open" -eq 0 ]; then
+        local message
+        if [ "$target_closed" -eq 0 ]; then
+            # Print the milestone number the script already has, so the
+            # command can be pasted as it is. And when --milestone was
+            # given explicitly, say what closing it actually does: only
+            # OPEN milestones are selected, so a closed one drops out of
+            # the list. The next run then exits EXIT_USAGE (2) as an
+            # unknown milestone, or EXIT_GH_ERROR (1) with "No open
+            # milestones found." if it was the only one open — it does not
+            # move the caller on to another milestone.
+            local number="$target_number"
+            [ -n "$number" ] || number="<number>"
+            # A milestone title is free text: it can contain ", $, a backtick
+            # or an apostrophe. Paste the command below verbatim and an
+            # unescaped title either breaks the shell or runs something the
+            # user did not type. Wrap it in single quotes, which is the only
+            # quoting that is byte-for-byte safe for a non-ASCII title: bash
+            # 3.2's printf %q rewrites UTF-8 as $'\342\200\223', and in --json
+            # mode that truncation also cuts the message off mid-command.
+            # Single quotes suppress everything, so only the apostrophe needs
+            # care: close the quote, emit an escaped one, reopen. Escape it
+            # before wrapping, and do it in sed rather than in a nested
+            # parameter expansion, which shellcheck cannot parse.
+            local quoted_title
+            # shellcheck disable=SC1003  # the '\'' below is intended
+            quoted_title="'$(printf '%s' "$target_title" | sed "s/'/'\\\\''/g")'"
+            local after
+            if [ -n "$MILESTONE" ]; then
+                after="$(printf 'You asked for --milestone=%s, so closing it does not make this script pick another one: drop the flag, or name a milestone that has issues.\n' "$MILESTONE")"
+            else
+                after='Closing it is safe: the next run picks the next milestone, if another one is open. With none left it stops instead, and that is a separate thing to fix.
+'
+            fi
+            message="$(printf 'Milestone %s (#%s) has no issues at all (0 open, 0 closed) — there is nothing to release and nothing to pick. Either assign issues to it, or close it:\n\n  1. Assign issues:  gh issue edit <N> --milestone %s\n  2. Or close it:     gh api --method PATCH repos/%s/milestones/%s -f state=closed\n  3. Re-run this script afterwards.\n\n%s' \
+                "$target_title" "$number" "$quoted_title" "$REPO" "$number" "$after")"
+            if [ "$JSON_OUT" -eq 1 ]; then
+                local escaped_message escaped_title
+                escaped_message="$(json_escape "$message")"
+                escaped_title="$(json_escape "$target_title")"
+                printf '{\n  "milestone_empty": true,\n  "release_needed": false,\n  "message": "%s",\n  "milestone": {\n    "title": "%s",\n    "open_issues": 0,\n    "closed_issues": 0\n  }\n}\n' \
+                    "$escaped_message" "$escaped_title"
+            else
+                echo "MILESTONE EMPTY — workflow stopped."
+                echo
+                echo "$message"
+            fi
+            exit "$EXIT_MILESTONE_EMPTY"
+        fi
         local message
         message="$(printf 'Milestone %s is complete (0 open issues left). STOP the workflow — cut the release:\n  1. Follow docs/release-workflow.md (CHANGELOG PR, annotated tag %s)\n  2. Close milestone %s\n  3. Re-run this script to pick the next milestone\n' \
             "$target_title" "$target_title" "$target_title")"
         if [ "$JSON_OUT" -eq 1 ]; then
+            local escaped_message escaped_title
+            escaped_message="$(json_escape "$message")"
+            escaped_title="$(json_escape "$target_title")"
             printf '{\n  "release_needed": true,\n  "message": "%s",\n  "milestone": {\n    "title": "%s",\n    "open_issues": 0,\n    "closed_issues": %s\n  }\n}\n' \
-                "$(json_escape "$message")" "$(json_escape "$target_title")" "$target_closed"
+                "$escaped_message" "$escaped_title" "$target_closed"
         else
             echo "RELEASE NEEDED — workflow stopped."
             echo

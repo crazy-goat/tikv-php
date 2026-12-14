@@ -25,6 +25,8 @@ policy now classifies as internal.
 
 ### Added
 
+- `bin/pick-issue.sh` matches `standard/pick-issue.sh` in crazy-goat/.github again (issue #661): it gains exit code 4 (MILESTONE EMPTY — a milestone with no issues at all, nothing to release), and the lint job now fails when the two copies differ.
+
 - A zeroed `NoAction`/`MinCommitTSPushed` transaction status (issue #846) is no longer resolved as rolled back: `LockResolver` throws `TxnRetryableException` so the caller re-checks, matching the documented rule that only an explicit rollback action (`TTLExpireRollback` / `LockNotExistRollback`) proves a rollback.
 - `Transaction::scan()` (and `PdClient::scanRegions()`) now reject a reversed range with `InvalidArgumentException` before any RPC, like the RawKV scanners, instead of returning an undefined empty result (issue #850).
 - `examples/ttl.php` and the TTL snippets in `docs/troubleshooting.md` now use the three-state `getKeyTTLResult()` instead of presenting `getKeyTTL() === null` as a complete answer (issue #899).

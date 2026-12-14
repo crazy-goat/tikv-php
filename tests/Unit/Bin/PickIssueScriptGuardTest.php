@@ -221,6 +221,48 @@ class PickIssueScriptGuardTest extends TestCase
             @unlink($tmp);
         }
     }
+    public function testEmptyMilestoneHasItsOwnExitCode(): void
+    {
+        $code = $this->codeWithoutComments();
+
+        self::assertStringContainsString(
+            'EXIT_MILESTONE_EMPTY=4',
+            $code,
+            'bin/pick-issue.sh must define exit code 4 for a milestone with no issues at all (issue #661).',
+        );
+        self::assertStringContainsString(
+            'exit "$EXIT_MILESTONE_EMPTY"',
+            $code,
+            'The empty-milestone branch must exit with EXIT_MILESTONE_EMPTY (issue #661).',
+        );
+        self::assertStringContainsString(
+            '"milestone_empty": true',
+            $code,
+            'The empty-milestone JSON branch must emit milestone_empty (issue #661).',
+        );
+        self::assertStringContainsString(
+            '[ "$target_closed" -eq 0 ]',
+            $code,
+            'The empty-milestone branch must key on 0 open AND 0 closed issues (issue #661).',
+        );
+    }
+
+    public function testEmptyMilestoneCheckPrecedesReleaseNeeded(): void
+    {
+        $code = $this->codeWithoutComments();
+
+        $emptyPos = strpos($code, 'exit "$EXIT_MILESTONE_EMPTY"');
+        $releasePos = strpos($code, 'exit "$EXIT_RELEASE_NEEDED"');
+
+        self::assertNotFalse($emptyPos, 'The empty-milestone exit must exist (issue #661).');
+        self::assertNotFalse($releasePos, 'The release-needed exit must exist (issue #661).');
+        self::assertLessThan(
+            $releasePos,
+            $emptyPos,
+            'A milestone with no issues at all must exit 4 before the release-needed exit 3 (issue #661).',
+        );
+    }
+
     #[DataProvider('stripCommentProvider')]
     public function testStripCommentFollowsTheShellQuotingRules(string $line, string $expected): void
     {

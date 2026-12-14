@@ -76,6 +76,16 @@ jobs:
       - name: Audit dependencies
         run: composer audit --locked
 
+      # The fetch follows upstream main on purpose: this step detects drift
+      # between the two copies, so a pin would defeat it. The file is
+      # only diffed, never executed.
+      - name: Check pick-issue.sh matches the upstream standard
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 30 -o "$RUNNER_TEMP/pick-issue-upstream.sh" \
+            https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh
+          diff -u "$RUNNER_TEMP/pick-issue-upstream.sh" bin/pick-issue.sh
+
       - name: Lint
         run: bin/lint.sh
 
