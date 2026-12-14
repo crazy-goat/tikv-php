@@ -23,6 +23,8 @@ use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
+use CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException;
+use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnAbortedByGcException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
@@ -239,27 +241,54 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
         $this->assertBatchResolved();
     }
 
-    public function testScanLockWinsOverANonLockPairError(): void
+    /**
+     * Issue #847 (from #221): a fatal pair pre-empts lock resolution. A
+     * response with one abort pair and locked pairs surfaces the typed
+     * abort immediately — no KvResolveLock RPC, no retry first.
+     */
+    public function testScanFatalAbortPairPreemptsLockResolution(): void
     {
         $response = new ScanResponse();
-        $response->setPairs([$this->conflictPair(), $this->lockedPair('k1'), $this->lockedPair('k2')]);
+        $response->setPairs([$this->abortPair(), $this->lockedPair('k1'), $this->lockedPair('k2')]);
         $this->readResponse = $response;
 
-        $this->expectException(TxnRetryableException::class);
         try {
             $this->scanAll();
-        } finally {
-            $this->assertSame(['k1', 'k2'], $this->resolvedKeys());
+            $this->fail('Expected the typed GC abort');
+        } catch (TxnAbortedByGcException) {
         }
+
+        $this->assertSame([], $this->resolves, 'no KvResolveLock may be sent for a fatal pair');
+        $this->assertNotContains('KvCheckTxnStatus', $this->methods);
     }
 
-    public function testBatchGetLockWinsOverANonLockPairError(): void
+    /**
+     * Issue #847 concrete order: a locked pair first, then the fatal
+     * abort pair. The abort still pre-empts: no status check and no
+     * resolve RPC run at all.
+     */
+    public function testScanLockedFirstThenFatalAbortStillPreemptsResolution(): void
+    {
+        $response = new ScanResponse();
+        $response->setPairs([$this->lockedPair('k1'), $this->abortPair(), $this->lockedPair('k2')]);
+        $this->readResponse = $response;
+
+        try {
+            $this->scanAll();
+            $this->fail('Expected the typed GC abort');
+        } catch (TxnAbortedByGcException) {
+        }
+
+        $this->assertSame([], $this->resolves, 'no KvResolveLock may be sent for a fatal pair');
+        $this->assertNotContains('KvCheckTxnStatus', $this->methods);
+        $this->assertNotContains('KvResolveLock', $this->methods);
+    }
+    public function testBatchGetRetryablePairPreemptsLockResolution(): void
     {
         $response = new BatchGetResponse();
         $response->setPairs([$this->conflictPair(), $this->lockedPair('k1'), $this->lockedPair('k2')]);
         $this->readResponse = $response;
 
-        $this->expectException(TxnRetryableException::class);
         try {
             $this->reader()->batchGet(
                 ['k0', 'k1', 'k2'],
@@ -267,9 +296,21 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
                 $this->executor(),
                 $this->classifier(),
             );
-        } finally {
-            $this->assertSame(['k1', 'k2'], $this->resolvedKeys());
+            $this->fail('Expected a transaction conflict');
+        } catch (TransactionConflictException) {
         }
+
+        $this->assertSame([], $this->resolves, 'no KvResolveLock may be sent for a fatal pair');
+    }
+
+    private function abortPair(): KvPair
+    {
+        $error = new KeyError();
+        $error->setAbort('GC life time is shorter than the transaction start ts');
+        $pair = new KvPair();
+        $pair->setError($error);
+
+        return $pair;
     }
 
     /**
