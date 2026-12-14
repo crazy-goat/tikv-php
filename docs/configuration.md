@@ -513,9 +513,9 @@ $options = [
     'grpc' => [
         'maxReceiveMessageBytes'      => 67108864, // default: 64 MB (gRPC core default: 4 MB)
         'maxSendMessageBytes'         => 67108864, // default: 64 MB
-        'keepaliveTimeMs'             => 10000,    // default: 10 s — ping interval on idle connections
+        'keepaliveTimeMs'             => 10000,    // default: 10 s — ping interval while a call is in flight
         'keepaliveTimeoutMs'          => 3000,     // default: 3 s
-        'keepalivePermitWithoutCalls' => true,     // default: true — ping while no call is in flight
+        'keepalivePermitWithoutCalls' => false,    // default: false — ping while no call is in flight (issue #909)
         'compression'                 => 'none',   // default: none; 'gzip' or 'deflate' to compress requests
         'initialWindowSizeBytes'      => 0,        // default: 0 = let the gRPC core auto-tune
     ],
@@ -531,11 +531,22 @@ The byte limits and keepalive timings must be ints `>= 1`;
 `keepalivePermitWithoutCalls` must be a bool, `compression` one of `none`,
 `gzip` or `deflate`, and `initialWindowSizeBytes` an int `>= 0`.
 
-Keepalive pings (sent every `keepaliveTimeMs`, even without in-flight calls
-when `keepalivePermitWithoutCalls` is true) keep idle connections alive behind
-stateful firewalls / NAT gateways — which typically drop idle flows after
-~5 minutes — so a dead connection is detected rather than blocking until TCP
-retransmission gives up.
+Keepalive pings run every `keepaliveTimeMs` while a call is in flight, so a
+flow that dies mid-call is detected at the next ping — within
+`keepaliveTimeMs` + `keepaliveTimeoutMs` — instead of blocking until TCP
+retransmission gives up. Idle pings are **off by default**
+(`keepalivePermitWithoutCalls`): the servers enforce ping-abuse policies
+against connections pinged while idle — PD's Go server allows one idle ping
+per two hours and disconnects (`too_many_pings` GOAWAY) after two strikes,
+and TiKV's C-core server likewise refuses frequent pings without data — so
+the former default of pinging every 10 s on an idle connection got
+long-idle workers disconnected by the server (issue #909). A flow that died
+while idle is detected by the next call, which fails and reconnects. Set
+`keepalivePermitWithoutCalls` to `true` only together with matching
+server-side overrides that accept frequent idle pings: loosening PD's gRPC
+ping enforcement policy (a lower minimum time between pings, and permitting
+pings without streams) and lowering TiKV's
+`grpc.http2.min_ping_interval_without_data_ms`.
 
 `maxReceiveMessageBytes` is enforced by grpc-core as the
 `grpc.max_receive_message_length` channel argument, so an oversized response
@@ -595,8 +606,9 @@ is built by hand (`GrpcClient::DEFAULT_MAX_CHANNELS`,
 
 Lower the idle TTL when the network drops idle flows earlier than the
 10-minute default — a cloud NAT gateway typically does so after ~350 seconds,
-which is exactly the case the keepalive pings above cannot cover (they keep
-the *connection* alive, not the *entry* in the cache). Lowering the cap
+which is exactly the case the keepalive pings above cannot cover (by default
+they do not run while idle at all, and even when enabled they keep the
+*connection* alive, not the *entry* in the cache). Lowering the cap
 limits the memory the channel cache can use; a channel is evicted only when
 another one is needed, so the cap never breaks a request.
 
