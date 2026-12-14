@@ -93,7 +93,7 @@ final class ClientOptionsTableGuardTest extends TestCase
         }
 
         $keys = array_keys($keys);
-        sort($keys);
+        sort($keys, SORT_STRING);
 
         self::assertNotEmpty($keys, 'No client option was derived from the source — the guard would be vacuous.');
 
@@ -148,7 +148,7 @@ final class ClientOptionsTableGuardTest extends TestCase
         }
 
         $keys = array_keys($keys);
-        sort($keys);
+        sort($keys, SORT_STRING);
 
         return $keys;
     }
@@ -184,7 +184,7 @@ final class ClientOptionsTableGuardTest extends TestCase
         }
 
         $keys = array_keys($keys);
-        sort($keys);
+        sort($keys, SORT_STRING);
 
         return $keys;
     }
@@ -324,7 +324,7 @@ final class ClientOptionsTableGuardTest extends TestCase
         }
 
         $keys = array_keys($keys);
-        sort($keys);
+        sort($keys, SORT_STRING);
 
         self::assertNotEmpty($keys, 'No option row was found in the README table — the guard would be vacuous.');
 

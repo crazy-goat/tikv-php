@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\Phpstan;
 
+use CrazyGoat\TiKV\Client\Util\KeyOrder;
+
 /**
  * Negative fixture for the custom PHPStan rule
  * `CrazyGoat\TiKV\Phpstan\KeyOrderComparisonRule` (issue #186) — the shapes
@@ -36,5 +38,49 @@ final class KeyOrderRuleNarrownessFixture
     public static function comparesKeyToInt(string $key, int $limit): bool
     {
         return $key < $limit;
+    }
+
+    /**
+     * sort() with SORT_STRING is bytewise and stays quiet (issue #900).
+     *
+     * @param string[] $keys
+     */
+    public static function sortsKeysWithStringFlag(array $keys): void
+    {
+        sort($keys, SORT_STRING);
+    }
+
+    /**
+     * ksort() with SORT_STRING stays quiet (issue #900).
+     *
+     * @param array<string, string> $keyValuePairs
+     */
+    public static function ksortsKeyValuePairsWithStringFlag(array $keyValuePairs): void
+    {
+        ksort($keyValuePairs, SORT_STRING);
+    }
+
+    /**
+     * usort() delegating to KeyOrder::cmp() is bytewise and stays quiet
+     * (issue #900).
+     *
+     * @param string[] $keys
+     */
+    public static function usortsKeysWithKeyOrderComparator(array $keys): void
+    {
+        usort($keys, KeyOrder::cmp(...));
+    }
+
+    /**
+     * sort() on a non-key array stays quiet even without flags: store IDs
+     * are ints, labels are not TiKV keys (issue #900).
+     *
+     * @param int[] $regionIds
+     * @param string[] $labels
+     */
+    public static function sortsNonKeyArrays(array $regionIds, array $labels): void
+    {
+        sort($regionIds);
+        sort($labels);
     }
 }

@@ -6538,7 +6538,9 @@ class TransactionTest extends TestCase
         // One lock RPC per region, each carrying only its own region's keys:
         // k1/k2 sit in region 1 and k4 in region 2.
         $this->assertCount(2, $lockRequests);
-        $keysByRegion = [];
+        // Region IDs are ints, not keys: $groupedByRegionId keeps the
+        // KeyOrder sort rule (issue #900) out of this ksort.
+        $groupedByRegionId = [];
         foreach ($lockRequests as $lockRequest) {
             $this->assertInstanceOf(PessimisticLockRequest::class, $lockRequest);
             $context = $lockRequest->getContext();
@@ -6547,11 +6549,11 @@ class TransactionTest extends TestCase
             foreach ($lockRequest->getMutations() as $mutation) {
                 $keys[] = $mutation->getKey();
             }
-            sort($keys);
-            $keysByRegion[$context->getRegionId()] = $keys;
+            sort($keys, SORT_STRING);
+            $groupedByRegionId[$context->getRegionId()] = $keys;
         }
-        ksort($keysByRegion);
-        $this->assertSame([1 => ['k1', 'k2'], 2 => ['k4']], $keysByRegion);
+        ksort($groupedByRegionId);
+        $this->assertSame([1 => ['k1', 'k2'], 2 => ['k4']], $groupedByRegionId);
     }
 
     public function testPessimisticLockSetsIsFirstLockTrueOnFirstBatchOnly(): void

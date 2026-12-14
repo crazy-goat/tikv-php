@@ -9,6 +9,7 @@ use PhpParser\Node\Expr\BinaryOp\Greater;
 use PhpParser\Node\Expr\BinaryOp\GreaterOrEqual;
 use PhpParser\Node\Expr\BinaryOp\Smaller;
 use PhpParser\Node\Expr\BinaryOp\SmallerOrEqual;
+use PhpParser\Node\Expr\FuncCall;
 use PHPStan\Analyser\Scope;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleErrorBuilder;
@@ -16,7 +17,10 @@ use PHPStan\Rules\RuleErrorBuilder;
 /**
  * Forbids PHP's relational operators (`<`, `<=`, `>`, `>=`) between two
  * key-like strings, so TiKV keys can never be ordered numerically by
- * accident (issue #186).
+ * accident (issue #186). The same goes for `sort()`/`ksort()`/`rsort()`/`krsort()` on a
+ * key-like array without `SORT_STRING` and for `usort()` with a raw
+ * `<=>` comparator (issue #900): default sort flags compare numeric
+ * strings numerically, which is the same wrong order for TiKV keys.
  *
  * PHP 8 compares two strings bytewise *except* when both operands are
  * "numeric strings", in which case it compares them numerically. TiKV always
@@ -58,7 +62,7 @@ use PHPStan\Rules\RuleErrorBuilder;
  * after editing this file run `vendor/bin/phpstan clear-result-cache`, or the
  * next run may serve stale results and the rule looks like it does not fire.
  *
- * @implements Rule<Node\Expr\BinaryOp>
+ * @implements Rule<Node\Expr>
  */
 final class KeyOrderComparisonRule implements Rule
 {
@@ -71,14 +75,20 @@ final class KeyOrderComparisonRule implements Rule
 
     public function getNodeType(): string
     {
-        // PHPStan's own comparison rules subscribe to BinaryOp and filter by
-        // instanceof, so that is what this rule does too — subscribing to
-        // Node\Expr would run it on every expression in every analysed file.
-        return Node\Expr\BinaryOp::class;
+        // The rule also checks sort()/ksort()/rsort()/krsort()/usort() calls (issue #900),
+        // which are FuncCall nodes, not BinaryOp — so it subscribes to the
+        // common Expr parent and filters by instanceof first thing. The
+        // instanceof guards are cheap; PHPStan still visits every node, but
+        // only relational ops and plain function calls do further work.
+        return Node\Expr::class;
     }
 
     public function processNode(Node $node, Scope $scope): array
     {
+        if ($node instanceof FuncCall) {
+            return $this->checkSortCall($node, $scope);
+        }
+
         if (
             !$node instanceof Greater
             && !$node instanceof GreaterOrEqual
@@ -114,6 +124,68 @@ final class KeyOrderComparisonRule implements Rule
                 KeyOrderComparisonHeuristic::helperMethodFor($operator),
             ))
                 ->identifier(KeyOrderComparisonHeuristic::IDENTIFIER)
+                ->line($node->getStartLine())
+                ->build(),
+        ];
+    }
+
+    /**
+     * sort()/ksort() on a key-like array without SORT_STRING order numeric
+     * strings numerically, exactly like the relational operators above
+     * (issue #900). usort() has no flags argument; its risk shape is a
+     * comparator ordering by a raw PHP comparison. Both stay quiet unless the array
+     * argument itself reads like a key array, by the same name heuristic
+     * as the comparison check.
+     *
+     * @return array<int, \PHPStan\Rules\RuleError>
+     */
+    private function checkSortCall(FuncCall $node, Scope $scope): array
+    {
+        $function = KeyOrderComparisonHeuristic::sortFunctionName($node);
+        if (!in_array($function, ['sort', 'ksort', 'rsort', 'krsort', 'usort'], true)) {
+            return [];
+        }
+
+        $args = $node->getArgs();
+        $arrayArg = KeyOrderComparisonHeuristic::argumentAt($args, 0, 'array');
+        if (!$arrayArg instanceof \PhpParser\Node\Arg) {
+            return [];
+        }
+
+        if (!KeyOrderComparisonHeuristic::isKeyLikeOperand($arrayArg->value)) {
+            return [];
+        }
+
+        if (!$scope->getType($arrayArg->value)->isArray()->yes()) {
+            return [];
+        }
+
+        if ($function === 'usort') {
+            $comparator = KeyOrderComparisonHeuristic::argumentAt($args, 1, 'value_compare_func');
+            if (!KeyOrderComparisonHeuristic::usortComparatorUsesPhpComparison($comparator)) {
+                return [];
+            }
+
+            $message = 'usort() on a key array with a raw PHP comparison comparator orders numeric '
+                . 'strings numerically, while TiKV orders keys bytewise — compare with '
+                . 'CrazyGoat\TiKV\Client\Util\KeyOrder::cmp() instead (issue #900).';
+        } else {
+            $flagsArg = KeyOrderComparisonHeuristic::argumentAt($args, 1, 'flags');
+            if ($flagsArg instanceof \PhpParser\Node\Arg && KeyOrderComparisonHeuristic::isSortStringFlag($flagsArg->value)) {
+                return [];
+            }
+
+            $message = sprintf(
+                '%s() on a key array without exactly SORT_STRING orders numeric strings numerically, '
+                . 'while TiKV orders keys bytewise ("20" sorts before "100" numerically) — '
+                . 'pass SORT_STRING or use CrazyGoat\TiKV\Client\Util\KeyOrder instead (issue #900).',
+                $function,
+            );
+        }
+
+        return [
+            RuleErrorBuilder::message($message)
+                ->identifier(KeyOrderComparisonHeuristic::SORT_IDENTIFIER)
                 ->line($node->getStartLine())
                 ->build(),
         ];

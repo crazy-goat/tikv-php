@@ -30,7 +30,7 @@ class TimeoutOptionKeysDocumentationGuardTest extends TestCase
         self::assertNotEmpty($fields, 'TimeoutConfig must have timeout fields');
 
         $documentedKeys = array_keys($documented);
-        sort($documentedKeys);
+        sort($documentedKeys, SORT_STRING);
         sort($fields);
 
         self::assertSame(

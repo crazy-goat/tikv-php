@@ -84,6 +84,118 @@ final class KeyOrderComparisonHeuristic
         return $expr instanceof String_ || $expr instanceof ConstFetch;
     }
 
+
+    /**
+     * PHPStan error identifier for a key-array sort without `SORT_STRING`
+     * (issue #900). Separate from {@see self::IDENTIFIER} so the fixture's
+     * `reportUnmatched` pin covers the sort check on its own: breaking the
+     * comparison check must not silence a broken sort check.
+     */
+    public const SORT_IDENTIFIER = 'tikv.keyOrder.sortWithoutSortString';
+
+    /**
+     * Normalised short name of a plain function call (`sort`, `ksort`,
+     * `usort`, …), or null for variable/dynamic calls. Fully qualified
+     * `\sort()` and namespaced fallbacks both normalise to `sort`.
+     */
+    public static function sortFunctionName(Expr\FuncCall $node): ?string
+    {
+        if (!$node->name instanceof Node\Name) {
+            return null;
+        }
+
+        $code = strtolower($node->name->toCodeString());
+        $separator = strrpos($code, '\\');
+
+        return $separator === false ? $code : substr($code, $separator + 1);
+    }
+
+    /**
+     * The argument at a position, honouring named arguments (`flags:` on
+     * sort/ksort, `value_compare_func:` on usort).
+     *
+     * @param array<int, Node\Arg>|array<string, Node\Arg> $args
+     */
+    public static function argumentAt(array $args, int $position, string $name): ?Node\Arg
+    {
+        $positional = 0;
+        foreach ($args as $arg) {
+            if ($arg->name !== null) {
+                if ($arg->name->name === $name) {
+                    return $arg;
+                }
+                continue;
+            }
+            if ($positional === $position) {
+                return $arg;
+            }
+            ++$positional;
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the expression is exactly the `SORT_STRING` constant fetch.
+     * A wider expression (`SORT_STRING | SORT_FLAG_CASE`, a variable) is
+     * not bytewise `strcmp` ordering, so it does not count.
+     */
+    public static function isSortStringFlag(Expr $expr): bool
+    {
+        return $expr instanceof ConstFetch
+            && strcasecmp(ltrim($expr->name->toCodeString(), '\\'), 'SORT_STRING') === 0;
+    }
+
+    /**
+     * Whether a `usort()` comparator orders by a raw PHP comparison
+     * (`$a <=> $b`, or a relational ternary like `$a < $b ? -1 : 1`),
+     * which compares numeric strings numerically. A comparator delegating
+     * to `KeyOrder` contains no such comparison and stays quiet. Named or
+     * variable comparators carry no visible comparison and stay quiet —
+     * the same blind spot the operand heuristic documents for function
+     * results (issue #900 review).
+     */
+    public static function usortComparatorUsesPhpComparison(?Node\Arg $arg): bool
+    {
+        if (!$arg instanceof Node\Arg) {
+            return false;
+        }
+
+        $comparator = $arg->value;
+        if (!$comparator instanceof Expr\Closure && !$comparator instanceof Expr\ArrowFunction) {
+            return false;
+        }
+
+        return self::containsPhpComparison($comparator);
+    }
+
+    private static function containsPhpComparison(Node $node): bool
+    {
+        if (
+            $node instanceof Expr\BinaryOp\Spaceship
+            || $node instanceof Expr\BinaryOp\Greater
+            || $node instanceof Expr\BinaryOp\GreaterOrEqual
+            || $node instanceof Expr\BinaryOp\Smaller
+            || $node instanceof Expr\BinaryOp\SmallerOrEqual
+        ) {
+            return true;
+        }
+
+        foreach ($node->getSubNodeNames() as $name) {
+            $sub = $node->{$name};
+            if (is_array($sub)) {
+                foreach ($sub as $item) {
+                    if ($item instanceof Node && self::containsPhpComparison($item)) {
+                        return true;
+                    }
+                }
+            } elseif ($sub instanceof Node && self::containsPhpComparison($sub)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
     /**
      * The `KeyOrder` method expressing the same ordering as the operator.
      *
