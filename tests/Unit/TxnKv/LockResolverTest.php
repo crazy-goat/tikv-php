@@ -132,9 +132,9 @@ class LockResolverTest extends TestCase
             $this->pdClient,
             $callerStartTs,
             logger: $logger ?? $this->logger,
-            priority: $priority,
             metrics: $metrics ?? new InMemoryMetrics(),
             tracer: $tracer ?? new InMemoryTracer(),
+            priority: $priority,
         );
     }
 

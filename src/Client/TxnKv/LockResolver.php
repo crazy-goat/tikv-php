@@ -488,9 +488,9 @@ final readonly class LockResolver
         $request = new CheckTxnStatusRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
-            priority: $this->priority,
         ));
         $request->setPrimaryKey($primaryKey);
         $request->setLockTs($lockTs);
@@ -634,9 +634,9 @@ final readonly class LockResolver
             $request = new CheckSecondaryLocksRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
-                priority: $this->priority,
             ));
             $request->setKeys($regionKeys);
             $request->setStartVersion((int) $lock->getLockVersion());
@@ -750,9 +750,9 @@ final readonly class LockResolver
             $request = new ResolveLockRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
-                priority: $this->priority,
             ));
             $request->setStartVersion($lockTs);
             $request->setCommitVersion($commitTs);
@@ -815,9 +815,9 @@ final readonly class LockResolver
             $request = new ResolveLockRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
-                priority: $this->priority,
             ));
             $request->setStartVersion($lockTs);
             $request->setCommitVersion($commitTs);
@@ -883,9 +883,9 @@ final readonly class LockResolver
         $request = new ResolveLockRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
-            priority: $this->priority,
         ));
         $request->setStartVersion($lockTs);
         $request->setCommitVersion($commitTs);
@@ -936,9 +936,9 @@ final readonly class LockResolver
         $request = new ResolveLockRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
-            priority: $this->priority,
         ));
         $request->setStartVersion($lockTs);
         $request->setCommitVersion(0);

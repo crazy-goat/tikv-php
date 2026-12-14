@@ -973,12 +973,12 @@ final class TxnKvClient
             $startTs,
             timeoutConfig: $this->timeoutConfig,
             logger: $this->logger,
-            priority: $priority,
             statusCache: $this->resolvedStatusCache,
             requestContext: $requestContext,
             resourceControl: $resourceControl,
             metrics: $this->metrics,
             tracer: $this->tracer,
+            priority: $priority,
         );
 
         $transaction = new Transaction(

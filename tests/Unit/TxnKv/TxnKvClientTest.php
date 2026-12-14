@@ -934,6 +934,7 @@ class TxnKvClientTest extends TestCase
 
         $resolverProperty = new \ReflectionProperty(Transaction::class, 'lockResolver');
         $lockResolver = $resolverProperty->getValue($txn);
+        $this->assertIsObject($lockResolver);
         $priorityProperty = new \ReflectionProperty($lockResolver, 'priority');
 
         $this->assertSame(
@@ -941,6 +942,7 @@ class TxnKvClientTest extends TestCase
             $priorityProperty->getValue($lockResolver),
         );
     }
+
     public function testBeginRejectsUnknownPriority(): void
     {
         $client = new TxnKvClient(
