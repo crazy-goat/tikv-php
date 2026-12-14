@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\Connection;
 
-use CrazyGoat\Proto\Pdpb\GetGCSafePointRequest;
-use CrazyGoat\Proto\Pdpb\GetGCSafePointResponse;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Observability\DebugLogging;
 use Psr\Log\LoggerInterface;

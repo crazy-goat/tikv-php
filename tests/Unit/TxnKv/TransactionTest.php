@@ -511,7 +511,7 @@ class TransactionTest extends TestCase
     {
         return [
             'get()' => [
-                static fn (Transaction $txn): ?string => $txn->get('key'),
+                static fn(Transaction $txn): ?string => $txn->get('key'),
             ],
             'batchGet()' => [
                 static function (Transaction $txn): ?string {
@@ -619,7 +619,7 @@ class TransactionTest extends TestCase
 
         $scanResponse = $this->makeScanResponse(['k1' => 'v1', 'k2' => 'v2', 'k3' => 'stale']);
         $this->grpc->method('call')->willReturnCallback(
-            static fn (string $addr, string $service, string $method): object => match ($method) {
+            static fn(string $addr, string $service, string $method): object => match ($method) {
                 'KvScan' => $scanResponse,
                 default => throw new \RuntimeException("Unexpected method: $method"),
             },
@@ -1260,7 +1260,7 @@ class TransactionTest extends TestCase
     {
         $this->setUpRollbackRegionMocking();
         $this->grpc->method('call')->willReturnCallback(
-            static fn (string $addr, string $svc, string $method): object => match ($method) {
+            static fn(string $addr, string $svc, string $method): object => match ($method) {
                 'KvBatchRollback' => new \CrazyGoat\Proto\Kvrpcpb\BatchRollbackResponse(),
                 default => throw new \RuntimeException("Unexpected method: $method"),
             },
@@ -1923,11 +1923,11 @@ class TransactionTest extends TestCase
         $emptyResponse = $this->makeScanResponse([]);
         // The mock has no range filter; the second scan (endKey "\x00b")
         // gets an empty TiKV batch so only the in-range write-set key shows.
-        $respond = static fn (ScanRequest $request): object => $request->getEndKey() === "\x00b"
+        $respond = static fn(ScanRequest $request): object => $request->getEndKey() === "\x00b"
             ? $emptyResponse
             : $scanResponse;
         $this->grpc->method('call')->willReturnCallback(
-            static fn (string $addr, string $svc, string $method, ScanRequest $request): object => match ($method) {
+            static fn(string $addr, string $svc, string $method, ScanRequest $request): object => match ($method) {
                 'KvScan' => $respond($request),
                 default => throw new \RuntimeException("Unexpected method: $method"),
             },
@@ -3499,7 +3499,7 @@ class TransactionTest extends TestCase
     {
         $this->assertInstanceOf(ResolveLockRequest::class, $request);
         $this->assertSame($expectedKeys, array_map(
-            static fn (string $key): string => $key,
+            static fn(string $key): string => $key,
             iterator_to_array($request->getKeys()),
         ));
 
@@ -4850,7 +4850,7 @@ class TransactionTest extends TestCase
             'other',
             $state,
             $retryExecutor,
-            static fn (): RetryVerdict => RetryVerdict::pass(),
+            static fn(): RetryVerdict => RetryVerdict::pass(),
         );
     }
 
@@ -4911,7 +4911,7 @@ class TransactionTest extends TestCase
             regionResolver: $this->regionResolver,
             logger: new \Psr\Log\NullLogger(),
         );
-        $committer->rollback($state, $retryExecutor, static fn (): RetryVerdict => RetryVerdict::pass());
+        $committer->rollback($state, $retryExecutor, static fn(): RetryVerdict => RetryVerdict::pass());
     }
 
     public function testCommitWithNumericStringKeySucceeds(): void
@@ -5033,7 +5033,7 @@ class TransactionTest extends TestCase
             ) use (
                 &$rpcMethods,
                 $prewriteResponse
-): object {
+            ): object {
                 $rpcMethods[] = $method;
                 return match ($method) {
                     'KvPrewrite' => $prewriteResponse,

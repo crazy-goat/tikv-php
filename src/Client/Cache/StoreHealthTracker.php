@@ -87,7 +87,7 @@ final class StoreHealthTracker
             throw new \InvalidArgumentException('failureWindowMs must be >= 1');
         }
 
-        $this->clockMs = $clockMs ?? static fn (): int => (int) (hrtime(true) / 1_000_000);
+        $this->clockMs = $clockMs ?? static fn(): int => (int) (hrtime(true) / 1_000_000);
     }
 
     /**
