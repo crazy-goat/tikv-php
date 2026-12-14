@@ -26,8 +26,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
     public function __construct(
         private BatchCommandsStreamPool $pool,
         private ?ApiV2MessageTransformer $transformer = null,
-    ) {
-    }
+    ) {}
 
     public function exchange(
         string $address,
@@ -43,7 +42,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
 
             $responses = BatchCommandsCorrelator::drain(
                 $requestIds,
-                fn (): ?BatchCommandsResponse => $stream->recv(),
+                fn(): ?BatchCommandsResponse => $stream->recv(),
                 $timeoutMs,
             );
             if (!$this->transformer instanceof ApiV2MessageTransformer) {
@@ -51,7 +50,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
             }
 
             return array_map(
-                fn (BatchCommandsResponse $response): BatchCommandsResponse => $this->transformer->transformResponse(
+                fn(BatchCommandsResponse $response): BatchCommandsResponse => $this->transformer->transformResponse(
                     $response,
                     'tikvpb.BatchCommands',
                 ),
@@ -88,7 +87,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
     {
         return new self(
             new BatchCommandsStreamPool(
-                static fn (string $address): BatchCommandsStreamInterface =>
+                static fn(string $address): BatchCommandsStreamInterface =>
                     BatchCommandsConnection::open($grpc->getChannel($address)),
             ),
             $grpc instanceof ApiV2GrpcClient && $grpc->isApiV2Enabled()

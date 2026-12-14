@@ -77,7 +77,7 @@ final class BatchCommandsCorrelatorTest extends TestCase
 
         $received = BatchCommandsCorrelator::drain(
             [1, 2, 3],
-            static fn (): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => array_shift($queue),
+            static fn(): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => array_shift($queue),
         );
 
         self::assertCount(1, $received);
@@ -108,7 +108,7 @@ final class BatchCommandsCorrelatorTest extends TestCase
 
         BatchCommandsCorrelator::drain(
             [1],
-            static fn (): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => self::wireResponse([999 => 'unsolicited']),
+            static fn(): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => self::wireResponse([999 => 'unsolicited']),
             1,
         );
     }
@@ -122,7 +122,7 @@ final class BatchCommandsCorrelatorTest extends TestCase
 
         BatchCommandsCorrelator::drain(
             [1],
-            static fn (): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => self::wireResponse([1 => 'a']),
+            static fn(): \CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => self::wireResponse([1 => 'a']),
             -5,
         );
     }

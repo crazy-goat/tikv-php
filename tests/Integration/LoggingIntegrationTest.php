@@ -363,7 +363,7 @@ class LoggingIntegrationTest extends TestCase
 
         $warningRecords = array_filter(
             $this->testHandler->getRecords(),
-            fn (\Monolog\LogRecord $record): bool => $record->level === Level::Warning
+            fn(\Monolog\LogRecord $record): bool => $record->level === Level::Warning
                 && str_contains($record->message, 'Retrying'),
         );
 
@@ -416,7 +416,7 @@ class LoggingIntegrationTest extends TestCase
 
         $infoRecords = array_filter(
             $this->testHandler->getRecords(),
-            fn (\Monolog\LogRecord $record): bool => $record->level === Level::Info
+            fn(\Monolog\LogRecord $record): bool => $record->level === Level::Info
                 && str_contains($record->message, 'Invalidated region'),
         );
 

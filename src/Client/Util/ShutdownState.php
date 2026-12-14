@@ -26,9 +26,7 @@ final class ShutdownState
 
     private static bool $registered = false;
 
-    private function __construct()
-    {
-    }
+    private function __construct() {}
 
     /**
      * Register the shutdown callback once for the whole process.

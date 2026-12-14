@@ -13,8 +13,7 @@
     "require-dev": {
         "infection/infection": "^0.32.6",
         "phpunit/phpunit": "^11.0",
-        "squizlabs/php_codesniffer": "^3.13.6 || ^4.0.2",
-        "slevomat/coding-standard": "^8.15",
+                "friendsofphp/php-cs-fixer": "^3.68",
         "rector/rector": "^2.3",
         "phpstan/phpstan": "^2.1",
         "monolog/monolog": "^3.10"
@@ -29,8 +28,7 @@
         },
         "process-timeout": 3600,
         "allow-plugins": {
-            "dealerdirect/phpcodesniffer-composer-installer": true,
-            "infection/extension-installer": false
+                        "infection/extension-installer": false
         }
     },
     "autoload": {
@@ -49,8 +47,8 @@
         "lint": "bash bin/lint.sh",
         "lint:fix": "bash bin/lint.sh --fix",
         "phpstan": "phpstan analyse --memory-limit=1G",
-        "cs": "phpcs --standard=phpcs.xml.dist",
-        "cs-fix": "phpcbf --standard=phpcs.xml.dist",
+        "cs": "php-cs-fixer fix --dry-run --diff",
+        "cs-fix": "php-cs-fixer fix",
         "test": "phpunit --testsuite Unit,Grpc,Integration --fail-on-empty-test-suite --no-coverage",
         "test:unit": "phpunit --testsuite Unit --fail-on-empty-test-suite --no-coverage",
         "test:grpc": "phpunit --testsuite Grpc --fail-on-skipped --fail-on-empty-test-suite --no-coverage",

@@ -16,10 +16,10 @@ step() {
 
 if [ "$FIX" = 1 ]; then
     vendor/bin/rector process
-    vendor/bin/phpcbf --standard=phpcs.xml.dist || true  # phpcbf exits 1 after fixing
+    vendor/bin/php-cs-fixer fix
 fi
 
-step "phpcs" vendor/bin/phpcs --standard=phpcs.xml.dist
+step "php-cs-fixer" vendor/bin/php-cs-fixer fix --dry-run --diff
 step "rector" vendor/bin/rector process --dry-run
 step "phpstan" vendor/bin/phpstan analyse --memory-limit=1G --no-progress
 step "shellcheck" bash -c 'git ls-files -z "*.sh" | xargs -0 -r shellcheck'

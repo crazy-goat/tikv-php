@@ -192,7 +192,7 @@ class PessimisticLockWaitTimeoutTest extends TestCase
     private function capturedWaitTimeouts(): array
     {
         return array_map(
-            static fn (PessimisticLockRequest $request): int => (int) $request->getWaitTimeout(),
+            static fn(PessimisticLockRequest $request): int => (int) $request->getWaitTimeout(),
             $this->lockRequests,
         );
     }
@@ -237,7 +237,7 @@ class PessimisticLockWaitTimeoutTest extends TestCase
 
         $lockCall = array_values(array_filter(
             $this->callTimeouts,
-            static fn (array $call): bool => $call['method'] === 'KvPessimisticLock',
+            static fn(array $call): bool => $call['method'] === 'KvPessimisticLock',
         ));
         $this->assertSame(1000, $lockCall[0]['timeoutMs']);
     }
@@ -299,7 +299,7 @@ class PessimisticLockWaitTimeoutTest extends TestCase
 
         $lockCalls = array_values(array_filter(
             $this->callTimeouts,
-            static fn (array $call): bool => in_array($call['method'], ['KvCheckTxnStatus', 'KvResolveLock'], true),
+            static fn(array $call): bool => in_array($call['method'], ['KvCheckTxnStatus', 'KvResolveLock'], true),
         ));
         self::assertNotEmpty($lockCalls);
         foreach ($lockCalls as $call) {

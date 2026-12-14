@@ -30,7 +30,5 @@ final class TraceCategory
      */
     public const REGION_CACHE = 'region_cache';
 
-    private function __construct()
-    {
-    }
+    private function __construct() {}
 }

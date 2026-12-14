@@ -33,6 +33,5 @@ final readonly class ReplicaReadPolicy
         public ReplicaReadMode $mode = ReplicaReadMode::Leader,
         public array $matchStoreLabels = [],
         public bool $staleRead = false,
-    ) {
-    }
+    ) {}
 }

@@ -228,13 +228,13 @@ class ErrorClassifierTest extends TestCase
     public function testErrorKindMappingCoversEveryCase(): void
     {
         $covered = array_map(
-            static fn (array $row): string => $row[0]->name,
+            static fn(array $row): string => $row[0]->name,
             self::provideErrorKindMapping(),
         );
         sort($covered);
 
         $cases = array_map(
-            static fn (ErrorKind $kind): string => $kind->name,
+            static fn(ErrorKind $kind): string => $kind->name,
             ErrorKind::cases(),
         );
         sort($cases);
@@ -425,7 +425,7 @@ class ErrorClassifierTest extends TestCase
     #[DataProvider('provideGrpcStatusCodes')]
     public function testGrpcExceptionClassifiedByStatusCode(int $code, ?BackoffType $expected): void
     {
-        $this->assertVerdict($expected, ErrorClassifier::classify(new GrpcException('status details', $code)),);
+        $this->assertVerdict($expected, ErrorClassifier::classify(new GrpcException('status details', $code)), );
     }
 
     #[DataProvider('provideGrpcStatusCodes')]
@@ -438,7 +438,7 @@ class ErrorClassifierTest extends TestCase
     {
         // gRPC details text must not be able to smuggle a message-based
         // classification: status-code classification runs first.
-        $this->assertVerdict(null, ErrorClassifier::classify(new GrpcException('NotLeader for UNAVAILABLE', 16)),);
+        $this->assertVerdict(null, ErrorClassifier::classify(new GrpcException('NotLeader for UNAVAILABLE', 16)), );
     }
 
     public function testRegionExceptionWithoutKindGetsBoundedRegionMissRetry(): void
@@ -532,7 +532,7 @@ class ErrorClassifierTest extends TestCase
             'RawCompareAndSwap failed for key EpochNotMatch NotLeader ServerIsBusy;'
                 . ' the swap outcome is indeterminate',
             new GrpcException('Deadline Exceeded', 4),
-        )),);
+        )), );
     }
 
     // ========================================================================

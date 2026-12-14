@@ -67,7 +67,7 @@ class RetryExecutorStoreHealthTest extends TestCase
 
         $this->tracker = new StoreHealthTracker(
             metrics: $this->metrics,
-            clockMs: fn (): int => $this->now,
+            clockMs: fn(): int => $this->now,
         );
         $this->resolver = new RegionResolver(
             $this->pdClient,
@@ -100,7 +100,7 @@ class RetryExecutorStoreHealthTest extends TestCase
                 self::KEY,
                 $this->failingOperation(0),
                 $this->zeroSleepClassifier(),
-                static fn (): int => self::STORE_ID,
+                static fn(): int => self::STORE_ID,
             );
             $this->fail('Expected the retry attempt cap to be exhausted');
         } catch (RetryBudgetExhaustedException) {
@@ -131,7 +131,7 @@ class RetryExecutorStoreHealthTest extends TestCase
             self::KEY,
             $this->operationFailingFirst(3),
             $this->zeroSleepClassifier(),
-            static fn (): int => self::STORE_ID,
+            static fn(): int => self::STORE_ID,
         );
 
         $this->assertSame('ok', $result);
@@ -152,7 +152,7 @@ class RetryExecutorStoreHealthTest extends TestCase
                 self::KEY,
                 $this->failingOperation(400),
                 $this->zeroSleepClassifier(),
-                static fn (): int => self::STORE_ID,
+                static fn(): int => self::STORE_ID,
             );
             $this->fail('Expected the retry attempt cap to be exhausted');
         } catch (RetryBudgetExhaustedException) {
@@ -186,7 +186,7 @@ class RetryExecutorStoreHealthTest extends TestCase
                         );
                     },
                     null,
-                    static fn (): int => self::STORE_ID,
+                    static fn(): int => self::STORE_ID,
                 );
             } catch (GrpcException) {
                 $thrown++;
@@ -255,7 +255,7 @@ class RetryExecutorStoreHealthTest extends TestCase
      */
     private function zeroSleepClassifier(): \Closure
     {
-        return static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        return static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
     }
 
     private function region(int $regionId, string $startKey, string $endKey): RegionInfo
