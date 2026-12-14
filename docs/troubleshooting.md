@@ -547,7 +547,9 @@ expire" instead of an exception.
    ```php
    $client->put('test', 'value', ttl: 60);
    $result = $client->getKeyTTLResult('test');
-   echo "TTL: {$result->ttlSeconds} seconds";  // Should show seconds
+   echo $result->exists && $result->ttlSeconds !== null
+       ? "TTL: {$result->ttlSeconds} seconds"  // Should show seconds
+       : "TTL lookup did not confirm the write";
    ```
 
 > **Note:** The repo ships both configs: `tikv.toml` (with
@@ -1335,7 +1337,9 @@ $ttlKey = 'debug:ttl:' . uniqid();
 try {
     $client->put($ttlKey, 'value', ttl: 60);
     $result = $client->getKeyTTLResult($ttlKey);
-    echo "   ✓ TTL: {$result->ttlSeconds} seconds\n";
+    echo $result->exists && $result->ttlSeconds !== null
+        ? "   ✓ TTL: {$result->ttlSeconds} seconds\n"
+        : "   ✗ TTL not confirmed (exists: " . ($result->exists ? 'yes' : 'no') . ", ttl: " . ($result->ttlSeconds ?? 'null') . ")\n";
     $client->delete($ttlKey);
 } catch (Exception $e) {
     echo "   ✗ TTL not supported or error: {$e->getMessage()}\n";
