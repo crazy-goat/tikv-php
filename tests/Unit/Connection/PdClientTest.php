@@ -2225,4 +2225,31 @@ class PdClientTest extends TestCase
         $expected = (1715000000000 << 18) | 1;
         $this->assertSame($expected, $result);
     }
+
+    /**
+     * Issue #902: dropping the client must free it by refcount alone.
+     * The stored ClusterIdGuard used to close a
+     * PdClient -&gt; guard -&gt; $this-bound-closure cycle, and the lazily
+     * built TimestampOracle closed a second one through its callbacks;
+     * both needed gc_collect_cycles(). The oracle is forced into
+     * existence here so its leg of the cycle is pinned too.
+     */
+    public function testClientIsReclaimedWithoutCycleGc(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $client = new PdClient($grpc, 'pd:2379');
+        $reference = \WeakReference::create($client);
+
+        $oracleMethod = new \ReflectionMethod($client, 'oracle');
+        $oracle = $oracleMethod->invoke($client);
+
+        unset($client);
+
+        self::assertNull(
+            $reference->get(),
+            'dropping the client must free it without gc_collect_cycles()',
+        );
+
+        unset($oracle);
+    }
 }
