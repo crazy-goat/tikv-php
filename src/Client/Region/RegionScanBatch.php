@@ -27,6 +27,12 @@ final class RegionScanBatch
     /**
      * Maximum number of regions requested per PD `ScanRegions` call.
      *
+     * Batch resolution (`RegionResolver`) pages the same RPC at 128
+     * because it consumes the whole envelope it asks for; a scan stops
+     * at its row budget and would never read most of a 128-region page,
+     * so the scan paths keep the smaller bound (issue #675, see
+     * docs/helpers/decisions.md).
+     *
      * A region that contributes to a scan holds at least one row, so a scan
      * never needs more regions than it has rows left to return. The value
      * is a ceiling for the wide scans that do span many regions: it keeps a
