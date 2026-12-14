@@ -65,6 +65,16 @@ final class BatchCommandsMultiplexer
     ) {}
 
     /**
+     * Close the transport (and with it every pooled stream and its
+     * channel pin, issue #658). The owning client calls this on shutdown;
+     * exchanges after close fail and the caller falls back to unary.
+     */
+    public function close(): void
+    {
+        $this->transport->close();
+    }
+
+    /**
      * Multiplex the entries over the per-store streams.
      *
      * @param array<array-key, BatchCommandsEntry> $entries fan-out entry key => entry
