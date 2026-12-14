@@ -9,7 +9,6 @@ use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsMultiplexer;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
-use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\CodecV2;
@@ -421,7 +420,6 @@ final class RawKvClient
             codec: $bundle->codec,
             regionCacheRefreshMs: self::resolveRegionCacheRefreshMs($options),
             maxIngestSize: self::resolveMaxIngestSize($options),
-            storeCache: $bundle->storeCache,
             requestContext: self::resolveRequestContext($options),
             resourceControl: self::resolveResourceControl($options),
             // ConnectionFactory always builds the PD client, even when the
@@ -527,13 +525,6 @@ final class RawKvClient
          */
         private readonly int $maxIngestSize = 0,
         /**
-         * Store-address cache the retry executor drops when a StoreNotMatch
-         * or a transport failure proves the cached address wrong (issue
-         * #247). Null for a hand-built client: the resolver then has no
-         * store cache to invalidate.
-         */
-        private readonly ?StoreCacheInterface $storeCache = null,
-        /**
          * Optional Context control fields applied to every request
          * (issue #426). Null (the default) leaves the serialized Context
          * byte-for-byte unchanged.
@@ -606,7 +597,6 @@ final class RawKvClient
             $this->pdEndpoints,
             $this->allowedStorePorts,
             $this->epochNotMatchCodec(),
-            $this->storeCache,
             keyRedactor: $this->keyRedactor,
         );
         $this->regionResolver = $regionResolver;

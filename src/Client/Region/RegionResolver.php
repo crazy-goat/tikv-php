@@ -10,7 +10,6 @@ use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\Proto\Metapb\Region;
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
-use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
 use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
@@ -135,11 +134,9 @@ final readonly class RegionResolver
      *     means the boundaries are already in user-key space: API V2's
      *     ApiV2GrpcClient decodes every response region boundary before the
      *     error reaches this class.
-     * @param StoreCacheInterface|null $storeCache Store-address cache to
-     *     drop on evidence that a cached address is wrong (issue #247).
-     *     Optional so hand-built resolvers and tests stay valid; when null
-     *     the address is re-resolved only when PdClient itself invalidates
-     *     its cache.
+     * Store-address invalidation needs no cache here: it delegates to
+     * {@see PdClientInterface::invalidateStore()}, so the PD client's own
+     * cache is always the one dropped (issue #854).
      */
     public function __construct(
         private PdClientInterface $pdClient,
@@ -151,7 +148,6 @@ final readonly class RegionResolver
         private array $pdEndpoints = [],
         private ?array $allowedStorePorts = null,
         private ?CodecInterface $codec = null,
-        private ?StoreCacheInterface $storeCache = null,
         /**
          * Per-store health state. Null builds a tracker that reports to this
          * resolver's metrics backend; callers that share a resolver across a
@@ -788,21 +784,24 @@ final readonly class RegionResolver
      * immediately reopens one to the same endpoint.
      *
      * A store ID <= 0 is ignored: an unset protobuf field must not evict an
-     * unrelated entry. `$reason` is logged only after a real drop, so a
-     * hand-built resolver without a store cache (or an ID that is not cached)
-     * does not log an invalidation that did not happen. `$reason` matches the
-     * cause next to the region invalidation reason.
+     * unrelated entry. `$reason` is logged only after a real drop (the PD
+     * client reports whether an entry was cached), so an uncached ID does
+     * not log an invalidation that did not happen. `$reason` matches the
+     * cause next to the region invalidation reason. The drop itself runs
+     * on the PD client's cache (issue #854).
      */
     public function invalidateStore(int $storeId, string $reason): void
     {
-        if ($storeId <= 0 || !$this->storeCache instanceof StoreCacheInterface) {
-            return;
-        }
-        if (!$this->storeCache->get($storeId) instanceof Store) {
+        if ($storeId <= 0) {
             return;
         }
 
-        $this->storeCache->invalidate($storeId);
+        // Delegate to the PD client, which owns the authoritative store
+        // cache (issue #854): a resolver-local cache instance could differ
+        // from the PD client's and would silently drop nothing there.
+        if (!$this->pdClient->invalidateStore($storeId)) {
+            return;
+        }
 
         $this->logger->info('Invalidated store address cache', [
             'storeId' => $storeId,

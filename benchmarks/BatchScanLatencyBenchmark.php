@@ -219,6 +219,11 @@ final readonly class BenchPd implements PdClientInterface
         return $store;
     }
 
+    public function invalidateStore(int $storeId): bool
+    {
+        return false;
+    }
+
     public function scanRegions(
         string $startKey,
         string $endKey,

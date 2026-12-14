@@ -107,6 +107,11 @@ $pdClient = /** @param list<RegionInfo> $regions */ static function (array $regi
             throw new LogicException('not used by the benchmark');
         }
 
+        public function invalidateStore(int $storeId): bool
+        {
+            return false;
+        }
+
         public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
         {
             $this->scanCalls++;

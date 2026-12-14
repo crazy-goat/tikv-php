@@ -9,7 +9,6 @@ use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
-use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\CodecV2;
@@ -466,7 +465,6 @@ final class TxnKvClient
             ownsGrpcClient: $bundle->ownsGrpcClient,
             codec: $bundle->codec,
             regionCacheRefreshMs: self::resolveRegionCacheRefreshMs($options),
-            storeCache: $bundle->storeCache,
             requestContext: self::resolveRequestContext($options),
             resourceControl: ResourceControl::fromOptions($options),
             lockWaitTimeMs: self::resolveLockWaitTimeMs($options, Transaction::DEFAULT_LOCK_WAIT_TIME_MS),
@@ -543,13 +541,6 @@ final class TxnKvClient
          * its PD client, region cache and logger.
          */
         ?RegionCacheWarmer $regionCacheWarmer = null,
-        /**
-         * Store-address cache the retry executor drops when a StoreNotMatch
-         * or a transport failure proves the cached address wrong (issue
-         * #247). Null for a hand-built client: the resolver then has no
-         * store cache to invalidate.
-         */
-        private readonly ?StoreCacheInterface $storeCache = null,
         /**
          * Optional Context control fields applied to every request of every
          * transaction (issue #426). Null (the default) leaves the serialized
@@ -639,7 +630,6 @@ final class TxnKvClient
                 $this->pdEndpoints,
                 $this->allowedStorePorts,
                 $payloadCodec,
-                $this->storeCache,
                 keyRedactor: $this->keyRedactor,
             );
         $this->regionCacheWarmer = $regionCacheWarmer
