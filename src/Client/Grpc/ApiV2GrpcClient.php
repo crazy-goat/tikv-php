@@ -174,4 +174,22 @@ final readonly class ApiV2GrpcClient implements GrpcClientInterface
     {
         return $this->inner->getChannel($address);
     }
+
+    /**
+     * Pin a channel for a long-lived stream (issue #658), delegating to
+     * the inner client when it supports pinning.
+     */
+    public function pinChannel(string $address): Channel
+    {
+        return $this->inner instanceof GrpcClient
+            ? $this->inner->pinChannel($address)
+            : $this->inner->getChannel($address);
+    }
+
+    public function releasePinnedChannel(Channel $channel): void
+    {
+        if ($this->inner instanceof GrpcClient) {
+            $this->inner->releasePinnedChannel($channel);
+        }
+    }
 }
