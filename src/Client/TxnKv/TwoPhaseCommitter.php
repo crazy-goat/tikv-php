@@ -2847,11 +2847,11 @@ final readonly class TwoPhaseCommitter
                                     // arm throws (fail-closed, issue #454).
                                     $outcome = KeyErrorMapper::map($keyError, KeyErrorProfile::PessimisticLock, 'pessimistic lock');
 
-                                    if ($outcome->kind === KeyErrorOutcomeKind::Deadlock && $outcome->deadlock !== null) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Deadlock && $outcome->deadlock instanceof \CrazyGoat\Proto\Kvrpcpb\Deadlock) {
                                         $this->throwDeadlock($outcome->deadlock, 'Deadlock detected during pessimistic lock');
                                     }
 
-                                    if ($outcome->kind === KeyErrorOutcomeKind::Locked && $outcome->locked !== null) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Locked && $outcome->locked instanceof \CrazyGoat\Proto\Kvrpcpb\LockInfo) {
                                         $locked = $outcome->locked;
                                         $rawPrimary = $locked->getPrimaryLock();
                                         $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
