@@ -1613,10 +1613,15 @@ final readonly class TwoPhaseCommitter
 
             switch ($outcome->kind) {
                 case KeyErrorOutcomeKind::Deadlock:
-                    // $outcome->deadlock is set exactly for this kind.
-                    $this->throwDeadlock($outcome->deadlock, 'Deadlock detected during prewrite');
+                    // The mapper sets the payload exactly for this kind;
+                    // the null arm is unreachable defense in depth.
+                    $deadlock = $outcome->deadlock
+                        ?? throw new TiKvException('Prewrite failed: internal mapper invariant broken');
+                    $this->throwDeadlock($deadlock, 'Deadlock detected during prewrite');
+                    // no break
                 case KeyErrorOutcomeKind::Locked:
-                    $locked = $outcome->locked;
+                    $locked = $outcome->locked
+                        ?? throw new TiKvException('Prewrite failed: internal mapper invariant broken');
                     $rawPrimary = $locked->getPrimaryLock();
                     $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
                     $this->lockResolver->resolveLock(
@@ -2357,7 +2362,8 @@ final readonly class TwoPhaseCommitter
 
         switch ($outcome->kind) {
             case KeyErrorOutcomeKind::Locked:
-                $locked = $outcome->locked;
+                $locked = $outcome->locked
+                    ?? throw new TiKvException('Rollback failed: internal mapper invariant broken');
                 $rawPrimary = $locked->getPrimaryLock();
                 $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
                 // Active locks propagate a retryable exception; after they expire,
@@ -2841,11 +2847,11 @@ final readonly class TwoPhaseCommitter
                                     // arm throws (fail-closed, issue #454).
                                     $outcome = KeyErrorMapper::map($keyError, KeyErrorProfile::PessimisticLock, 'pessimistic lock');
 
-                                    if ($outcome->kind === KeyErrorOutcomeKind::Deadlock) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Deadlock && $outcome->deadlock !== null) {
                                         $this->throwDeadlock($outcome->deadlock, 'Deadlock detected during pessimistic lock');
                                     }
 
-                                    if ($outcome->kind === KeyErrorOutcomeKind::Locked) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Locked && $outcome->locked !== null) {
                                         $locked = $outcome->locked;
                                         $rawPrimary = $locked->getPrimaryLock();
                                         $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());

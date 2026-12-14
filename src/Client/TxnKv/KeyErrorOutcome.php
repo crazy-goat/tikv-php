@@ -21,6 +21,5 @@ final readonly class KeyErrorOutcome
         public ?LockInfo $locked = null,
         public ?Deadlock $deadlock = null,
         public string $detail = '',
-    ) {
-    }
+    ) {}
 }

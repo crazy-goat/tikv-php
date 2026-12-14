@@ -1007,7 +1007,7 @@ final readonly class TxnReader
             // spending a resolve RPC and a retry first. Any non-locked
             // outcome goes through the single-error handler, which throws.
             $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Read, $operation);
-            if ($outcome->kind !== KeyErrorOutcomeKind::Locked) {
+            if ($outcome->kind !== KeyErrorOutcomeKind::Locked || $outcome->locked === null) {
                 $this->handleReadKeyError($error, $fallbackKey, $operation, $budget);
             }
             $locked = $outcome->locked;
@@ -1041,7 +1041,7 @@ final readonly class TxnReader
         // abort → retryable → fail-closed unknown.
         $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Read, strtolower($operation));
 
-        if ($outcome->kind === KeyErrorOutcomeKind::Locked) {
+        if ($outcome->kind === KeyErrorOutcomeKind::Locked && $outcome->locked !== null) {
             $locked = $outcome->locked;
             $rawPrimary = $locked->getPrimaryLock();
             $primary = $rawPrimary !== ''
