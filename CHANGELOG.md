@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- `scanIterator()`, `scanPrefixIterator()` and `scanPrefix()` now reject an oversized start/end key or prefix with the same `InvalidArgumentException` as `scan()`/`reverseScan()`, before any RPC (issue #813).
 - Key redaction can now be scoped per client (issue #811): a new `KeyRedactorInterface` is accepted by the clients, caches and executors that redact keys — through the `create()` option `keyRedactor` (`RawKvClient::OPT_KEY_REDACTOR`, `TxnKvClient::OPT_KEY_REDACTOR`) or the component constructors. `KeyRedactor` itself is now instance-based (custom callable and salt per instance, one-shot setters per instance) and implements the interface; the static `redact()` / `setRedactor()` / `setSalt()` API delegates to the process-global `KeyRedactor::shared()` instance, so existing users see no behaviour change. `LockWaitTimeoutException` and `KeyOutOfBoundsException::forKey()` accept the redactor as an optional parameter. The reflection helper `KeyRedactorState` and the `setRedactor()`-based `SpyRedactor` test seams are gone; tests pass a `SpyKeyRedactor` instance instead, and the unit suite is order-independent.
 - `bin/pick-issue.sh` matches `standard/pick-issue.sh` in crazy-goat/.github again (issue #661): it gains exit code 4 (MILESTONE EMPTY — a milestone with no issues at all, nothing to release), and the lint job now fails when the two copies differ.
 

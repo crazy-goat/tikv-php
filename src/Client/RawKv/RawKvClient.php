@@ -1547,10 +1547,11 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When batchSize is below 1 or above
-     *         MAX_SCAN_LIMIT, or when the range is reversed (`$startKey` sorts
-     *         after a non-empty `$endKey`). The scan RPCs run during
-     *         iteration; the exceptions they raise are documented on
-     *         {@see ScanIterator}.
+     *         MAX_SCAN_LIMIT, when the range is reversed (`$startKey` sorts
+     *         after a non-empty `$endKey`), or when `$startKey` (or a
+     *         non-empty `$endKey`) exceeds the maximum key size (issue
+     *         #813). The scan RPCs run during iteration; the exceptions
+     *         they raise are documented on {@see ScanIterator}.
      */
     public function scanIterator(
         string $startKey,
@@ -1559,6 +1560,10 @@ final class RawKvClient
         bool $keyOnly = false,
     ): ScanIterator {
         $this->ensureOpen();
+        $this->validateKeySize($startKey, 'scanIterator');
+        if ($endKey !== '') {
+            $this->validateKeySize($endKey, 'scanIterator');
+        }
 
         return $this->scanner->scanIterator(
             $startKey,
@@ -1573,12 +1578,14 @@ final class RawKvClient
     /**
      * @throws ClientClosedException
      * @throws InvalidArgumentException When batchSize is below 1 or above
-     *         MAX_SCAN_LIMIT. The scan RPCs run during iteration; the
+     *         MAX_SCAN_LIMIT, or when `$prefix` exceeds the maximum key
+     *         size (issue #813). The scan RPCs run during iteration; the
      *         exceptions they raise are documented on {@see ScanIterator}.
      */
     public function scanPrefixIterator(string $prefix, int $batchSize = 1024, bool $keyOnly = false): ScanIterator
     {
         $this->ensureOpen();
+        $this->validateKeySize($prefix, 'scanPrefixIterator');
 
         return $this->scanner->scanPrefixIterator(
             $prefix,
@@ -1656,7 +1663,8 @@ final class RawKvClient
      * instead of truncating (issue #440). A bounded scan (`limit > 0`)
      * returns at most `limit` rows, so a result whose count equals the limit
      * may be truncated. A negative `limit` throws `InvalidArgumentException`
-     * before any RPC.
+     * before any RPC, as does a `$prefix` above the maximum key size
+     * (issue #813).
      *
      * For large prefixes prefer {@see RawKvClient::scanPrefixIterator()},
      * which pages the prefix with constant memory and has no row cap.
@@ -1682,6 +1690,7 @@ final class RawKvClient
     public function scanPrefix(string $prefix, int $limit = 0, bool $keyOnly = false): array
     {
         $this->ensureOpen();
+        $this->validateKeySize($prefix, 'scanPrefix');
 
         return $this->scanner->scanPrefix($prefix, $limit, $keyOnly, $this->columnFamily);
     }
