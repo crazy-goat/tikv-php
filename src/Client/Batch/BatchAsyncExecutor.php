@@ -582,9 +582,13 @@ final readonly class BatchAsyncExecutor
     private function cancelAll(array $futures): void
     {
         foreach ($futures as $remaining) {
-            $inner = $remaining instanceof CheckedGrpcFuture ? $remaining->inner() : $remaining;
-            if ($inner instanceof GrpcFuture && !$inner->isCompleted()) {
-                $inner->cancel();
+            // Through the wrapper's public API (issue #655): a checked
+            // future cancels every in-flight send it carries, including
+            // the current attempt of a retryable dispatch.
+            if ($remaining instanceof CheckedGrpcFuture) {
+                $remaining->cancel();
+            } elseif ($remaining instanceof GrpcFuture && !$remaining->isCompleted()) {
+                $remaining->cancel();
             }
         }
     }
