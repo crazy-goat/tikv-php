@@ -918,6 +918,13 @@ work, fail the request. See
 
 **Symptom:** Operations taking >1 second
 
+The client has a built-in slow-operation log: set `options['slowLog']` in
+`create()` (see [Slow Operation Logging](configuration.md#slow-operation-logging))
+and every operation slower than the configured threshold is logged with
+its duration — no manual timing needed. An invalid `slowLog` or `timeout`
+value fails `create()` with `InvalidArgumentException` instead of being
+silently ignored (issue #698).
+
 **Diagnosis:**
 
 ```php
