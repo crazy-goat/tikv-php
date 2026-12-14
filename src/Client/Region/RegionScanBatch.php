@@ -27,6 +27,12 @@ final class RegionScanBatch
     /**
      * Maximum number of regions requested per PD `ScanRegions` call.
      *
+     * Batch resolution (`RegionResolver`) pages the same RPC at 128
+     * because it consumes the whole envelope it asks for; a scan stops
+     * at its row budget and would never read most of a 128-region page,
+     * so the scan paths keep the smaller bound (issue #675, see
+     * docs/helpers/decisions.md).
+     *
      * A region that contributes to a scan holds at least one row, so a scan
      * never needs more regions than it has rows left to return. The value
      * is a ceiling for the wide scans that do span many regions: it keeps a
@@ -40,13 +46,17 @@ final class RegionScanBatch
      * $rowBudget rows.
      *
      * The row budget bounds the request from above (a scan cannot use more
-     * regions than it has rows left to return) and the floor of one region
-     * bounds it from below, so a narrow scan asks PD for a narrow region
-     * list.
+     * regions than it has rows left to return), with one correction: a
+     * floor of four regions bounds it from below (issue #674). A
+     * `limit = 1` scan over a long run of **empty** regions would
+     * otherwise pay one PD round trip per region — the pre-#282 cost
+     * shape in miniature. Asking for four regions costs a slightly wider
+     * PD response on the narrow-scan fast path and quarters that worst
+     * case.
      */
     public static function forRowBudget(int $rowBudget): int
     {
-        return max(1, min($rowBudget, self::MAX_REGIONS));
+        return max(4, min($rowBudget, self::MAX_REGIONS));
     }
 
     /**

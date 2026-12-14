@@ -497,6 +497,14 @@ function parallelScan(
     // region and sent as one RawBatchScan per region; requests to distinct
     // regions are dispatched concurrently, capped by
     // options['maxConcurrency'] (default 16, must be >= 1).
+    //
+    // Known limitation (issue #672): batchScan() bounds every PD
+    // response (RegionScanBatch::MAX_REGIONS per ScanRegions call), but
+    // it still materialises the whole region list of each sub-range
+    // before dispatching, because it sends one scan per region. The
+    // retained list is proportional to the number of regions in the
+    // sub-range. Split very wide ranges into several batchScan()
+    // sub-ranges when the region count is large.
     $results = $client->batchScan($ranges, eachLimit: $limitPerRange);
     
     // Merge results
