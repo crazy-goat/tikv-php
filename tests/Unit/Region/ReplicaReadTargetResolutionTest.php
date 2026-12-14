@@ -287,7 +287,7 @@ class ReplicaReadTargetResolutionTest extends TestCase
             $this->region(),
             new ReplicaReadPolicy(mode: ReplicaReadMode::Follower),
             $this->storeLookup(),
-            storeAvailable: static fn (int $storeId): bool => $storeId !== 4,
+            storeAvailable: static fn(int $storeId): bool => $storeId !== 4,
         );
 
         self::assertSame(5, $target->storeId);
@@ -299,7 +299,7 @@ class ReplicaReadTargetResolutionTest extends TestCase
             $this->region(),
             new ReplicaReadPolicy(mode: ReplicaReadMode::Follower),
             $this->storeLookup(),
-            storeAvailable: static fn (int $storeId): bool => $storeId === 3,
+            storeAvailable: static fn(int $storeId): bool => $storeId === 3,
         );
 
         // No healthy replica exists: degrade to the leader, which is still
@@ -313,7 +313,7 @@ class ReplicaReadTargetResolutionTest extends TestCase
             $this->region(),
             new ReplicaReadPolicy(mode: ReplicaReadMode::PreferLeader),
             $this->storeLookup(),
-            storeAvailable: static fn (int $storeId): bool => $storeId !== 3,
+            storeAvailable: static fn(int $storeId): bool => $storeId !== 3,
         );
 
         self::assertContains($target->storeId, [4, 5]);

@@ -14,6 +14,10 @@ COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.apiv2.yml)
 # fallback for installations that still have it.
 # shellcheck source=scripts/lib/compose.sh
 . "$(dirname "$0")/lib/compose.sh"
+# Shared readiness gate (issue #905): services running, every store Up and
+# the region layout settled — the same gate the V1 lane uses.
+# shellcheck source=scripts/lib/wait-for-cluster.sh
+. "$(dirname "$0")/lib/wait-for-cluster.sh"
 
 # A second, non-default keyspace: the suite proves that identical user keys
 # stay isolated once the keyspace ID becomes part of the encoded key.
@@ -46,13 +50,6 @@ create_keyspace() {
         http://127.0.0.1:2379/pd/api/v2/keyspaces
 }
 
-up_store_count() {
-    # PD pretty-prints its JSON, so the count is taken on whitespace-free
-    # input; each store entry carries exactly one state_name.
-    compose exec -T pd wget -qO- http://127.0.0.1:2379/pd/api/v1/stores 2>/dev/null |
-        tr -d ' \n' | grep -o '"state_name":"Up"' | wc -l
-}
-
 trap cleanup EXIT
 
 echo -e "${YELLOW}Step 1: Starting API V2 TiKV cluster...${NC}"
@@ -60,27 +57,11 @@ compose up -d pd tikv1 tikv2 tikv3
 
 echo ""
 echo -e "${YELLOW}Step 2: Waiting for cluster to be ready...${NC}"
-RETRIES=90
-COUNT=0
-while [ "$COUNT" -lt "$RETRIES" ]; do
-    # Both conditions matter: PD's healthcheck only covers PD itself, and a
-    # test that starts before the stores register would fail region lookups.
-    # `compose_running_services` works under both Compose v2 and the v1
-    # fallback, where `ps --format` does not exist.
-    if compose_running_services 2>/dev/null | grep -qx 'pd' &&
-        [ "$(up_store_count)" -ge 3 ]; then
-        break
-    fi
-    sleep 2
-    COUNT=$((COUNT + 1))
-done
-if [ "$COUNT" -eq "$RETRIES" ]; then
-    echo "Timeout waiting for cluster"
+if ! wait_for_cluster "cluster"; then
     compose ps
     compose logs --tail=50
     exit 1
 fi
-echo -e "${GREEN}Cluster is ready!${NC}"
 
 echo ""
 echo -e "${YELLOW}Step 3: Installing dependencies...${NC}"

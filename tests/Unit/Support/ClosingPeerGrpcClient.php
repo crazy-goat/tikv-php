@@ -27,8 +27,7 @@ final class ClosingPeerGrpcClient implements GrpcClientInterface
         private readonly GrpcClientInterface $inner,
         private readonly GrpcClientInterface $peer,
         private readonly int $closeOnChannel = 2,
-    ) {
-    }
+    ) {}
 
     public function getChannel(string $address): Channel
     {

@@ -18,6 +18,5 @@ final readonly class RegionInfo
         public string $startKey = '',
         public string $endKey = '',
         public array $peers = [],
-    ) {
-    }
+    ) {}
 }

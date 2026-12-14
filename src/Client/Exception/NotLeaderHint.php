@@ -32,6 +32,5 @@ final readonly class NotLeaderHint
         public int $regionId,
         public ?int $leaderPeerId = null,
         public ?int $leaderStoreId = null,
-    ) {
-    }
+    ) {}
 }

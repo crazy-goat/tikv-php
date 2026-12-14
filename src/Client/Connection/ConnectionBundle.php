@@ -75,6 +75,5 @@ final readonly class ConnectionBundle
          * does not inspect it; otherwise derived from {@see self::$tlsConfig}.
          */
         public TlsState $tlsState = TlsState::Unknown,
-    ) {
-    }
+    ) {}
 }
