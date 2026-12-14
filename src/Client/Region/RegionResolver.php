@@ -519,6 +519,11 @@ final readonly class RegionResolver
             $cursor = $lastEndKey;
         }
 
+        // The merged pages must stay start-key ordered for the binary
+        // search in findRegionForKey() (issue #901); PdClient guards each
+        // page, this guards the concatenation across pages.
+        RegionRangeClipper::assertRegionStartsOrdered($regions, 'scanRegions paging');
+
         return $regions;
     }
 

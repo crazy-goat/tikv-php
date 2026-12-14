@@ -337,6 +337,10 @@ final class PdClient implements PdClientInterface
             $regions[] = RegionInfoMapper::fromProto($region, $leader, $this->codec);
         }
 
+        // Fail closed on a misordered page (issue #901): every consumer
+        // binary-searches or clips against this list in start-key order.
+        RegionRangeClipper::assertRegionStartsOrdered($regions, 'ScanRegions');
+
         return $regions;
     }
 

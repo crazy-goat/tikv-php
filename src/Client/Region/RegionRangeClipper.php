@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Client\Region;
 
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 
@@ -42,6 +43,34 @@ final readonly class RegionRangeClipper
                 'Invalid range in %s: start key must not sort after end key',
                 $method,
             ));
+        }
+    }
+
+    /**
+     * Reject a PD region list whose start keys are not monotonic
+     * (issue #901).
+     *
+     * Binary-search consumers (`RegionResolver::findRegionForKey()`) assume
+     * start-key order; an out-of-order page would silently assign keys to
+     * the wrong region. Equal adjacent starts stay legal: PD merging the
+     * last region of a page with the next one can repeat a start key
+     * across pages, and binary search still lands on the wider, later
+     * copy. The exception message carries no key material.
+     *
+     * @param RegionInfo[] $regions
+     */
+    public static function assertRegionStartsOrdered(array $regions, string $context): void
+    {
+        $previousStartKey = null;
+        foreach ($regions as $region) {
+            if ($previousStartKey !== null && KeyOrder::lt($region->startKey, $previousStartKey)) {
+                throw new TiKvException(sprintf(
+                    'PD %s returned regions out of order (start keys are not monotonic); '
+                    . 'refusing to serve a misordered region list',
+                    $context,
+                ));
+            }
+            $previousStartKey = $region->startKey;
         }
     }
 
