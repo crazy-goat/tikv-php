@@ -591,7 +591,11 @@ an earlier group already landed (issue #197).
 | `getClusterId(): int|string|null` | `ClientClosedException` | Returns `null` when unknown; returns the canonical unsigned decimal string for a uint64 above `PHP_INT_MAX`; throws after `close()` |
 | `healthCheck(): int|string|null` | `ClientClosedException`, `HealthCheckException` | Wraps any PD failure into `HealthCheckException` |
 | `getMetrics(): MetricsInterface` | — | Pure accessor |
+| `reapIdleChannels(): void` | — | Local only: drops the cached gRPC channels that were idle past `idleTtlMs`, sends no RPC. A no-op after `close()` |
+| `refreshRegionCache(bool $force = false): int` | — | Local cache maintenance through PD; returns the number of regions refreshed. A no-op returning `0` after `close()` |
+| `preloadRegions(array $ranges): int` | `InvalidArgumentException` | Resolves and caches the regions of the given ranges through PD without serving a read; returns the number cached. A malformed or reversed range is rejected before any PD call; a PD failure only abandons its range. A no-op returning `0` after `close()` |
 | `close(): void` | — | Swallows and logs shutdown errors |
+| `__destruct()` | — | Delegates to `close()`; never throws |
 
 ## Transaction Operations
 
