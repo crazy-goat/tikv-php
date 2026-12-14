@@ -220,7 +220,7 @@ class TlsConfigBuilderTest extends TestCase
         // The outside fixture lives in its own sibling sandbox, removed in
         // tearDown(); it must never land directly in sys_get_temp_dir().
         $this->outsideDir = $this->tempDir . '-outside';
-        mkdir($this->outsideDir, 0777, true);
+        mkdir($this->outsideDir, 0o777, true);
         $outsidePath = $this->outsideDir . '/outside.crt';
         file_put_contents($outsidePath, 'outside-content');
 
