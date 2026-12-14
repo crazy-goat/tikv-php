@@ -47,7 +47,6 @@ final class PdClient implements PdClientInterface
     private ?string $clusterId = null;
     /** Canonical unsigned decimal expected cluster ID (issue #818). */
     private readonly ?string $expectedClusterId;
-    private readonly ClusterIdGuard $clusterIdGuard;
     private ?TimestampOracle $tso = null;
 
     /** Whether leader discovery has already run for this client. */
@@ -122,7 +121,21 @@ final class PdClient implements PdClientInterface
         $this->currentAddress = $addresses[0];
         $this->expectedClusterId = ClusterId::normalizeExpected($expectedClusterId);
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
-        $this->clusterIdGuard = new ClusterIdGuard(
+    }
+
+    /**
+     * Build the cluster-ID guard for one check (issue #902).
+     *
+     * The guard is deliberately not stored: it takes `$this`-bound
+     * closures, and a stored guard would close a
+     * PdClient -&gt; guard -&gt; closure -&gt; PdClient cycle that only
+     * `gc_collect_cycles()` reclaims. The guard holds no state beyond
+     * the expected ID and the closures, so rebuilding it per check is
+     * behaviour-identical.
+     */
+    private function clusterIdGuard(): ClusterIdGuard
+    {
+        return new ClusterIdGuard(
             $this->getClusterId(...),
             $this->setClusterId(...),
             $this->expectedClusterId,
@@ -158,15 +171,27 @@ final class PdClient implements PdClientInterface
     private function oracle(): TimestampOracle
     {
         if (!$this->tso instanceof TimestampOracle) {
+            // The oracle's callbacks must not bind $this (issue #902): a
+            // callback stored in the oracle that captures the client
+            // closes a PdClient -&gt; oracle -&gt; closure -&gt; PdClient cycle
+            // reclaimed only by gc_collect_cycles(). Static closures over
+            // a WeakReference break the cycle; the oracle is reachable
+            // only through this client, so a dead reference means the
+            // callbacks are unreachable too.
+            $self = \WeakReference::create($this);
             $this->tso = new TimestampOracle(
                 $this->grpc,
-                fn(): string => $this->currentAddress,
-                $this->getClusterId(...),
-                $this->setClusterId(...),
+                static fn(): string => $self->get()?->currentAddress ?? '',
+                static fn(): int|string|null => $self->get()?->getClusterId(),
+                static function (int|string $clusterId) use ($self): void {
+                    $self->get()?->setClusterId($clusterId);
+                },
                 $this->logger,
                 $this->lowResMaxStalenessMs,
                 poolSize: $this->tsoPoolSize,
-                onTransportFailure: $this->markAddressBad(...),
+                onTransportFailure: static function () use ($self): void {
+                    $self->get()?->markAddressBad();
+                },
                 tsoTimeoutMs: $this->timeoutConfig->tsoTimeoutMs,
                 expectedClusterId: $this->expectedClusterId,
             );
@@ -1036,7 +1061,7 @@ final class PdClient implements PdClientInterface
                 // The error string is server-controlled: validate it before
                 // adopting it, so it cannot override an expected or an
                 // already-established cluster ID (issue #308, SEC-05).
-                $this->clusterIdGuard->checkReportedInError($extractedId);
+                $this->clusterIdGuard()->checkReportedInError($extractedId);
 
                 $this->logger->warning(
                     'Cluster ID mismatch, retrying',
@@ -1083,13 +1108,13 @@ final class PdClient implements PdClientInterface
         $header = method_exists($response, 'getHeader') ? $response->getHeader() : null;
 
         if (!is_object($header) || !method_exists($header, 'getClusterId')) {
-            $this->clusterIdGuard->check(null);
+            $this->clusterIdGuard()->check(null);
 
             return;
         }
 
         /** @var int|string $clusterId */
         $clusterId = $header->getClusterId();
-        $this->clusterIdGuard->check($clusterId);
+        $this->clusterIdGuard()->check($clusterId);
     }
 }

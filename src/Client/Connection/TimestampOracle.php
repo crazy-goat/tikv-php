@@ -113,9 +113,6 @@ final class TimestampOracle
      */
     private readonly bool $debugEnabled;
 
-    /** Shared cluster-ID learning/verification rules (issue #250, REG-19). */
-    private readonly ClusterIdGuard $clusterIdGuard;
-
     /**
      * @param \Closure(): (int|string|null) $getClusterId
      * @param \Closure(int|string): void $setClusterId
@@ -212,7 +209,19 @@ final class TimestampOracle
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
 
         $this->expectedClusterId = ClusterId::normalizeExpected($expectedClusterId);
-        $this->clusterIdGuard = new ClusterIdGuard(
+    }
+
+    /**
+     * Build the cluster-ID guard for one check (issue #902).
+     *
+     * Not stored: the guard takes closures that may bind their owner,
+     * and a stored guard would keep a reference cycle alive past the
+     * owner's refcount drop. The guard is stateless given the closures
+     * and the expected ID, so rebuilding per check changes nothing.
+     */
+    private function clusterIdGuard(): ClusterIdGuard
+    {
+        return new ClusterIdGuard(
             $this->getClusterId,
             $this->setClusterId,
             $this->expectedClusterId,
@@ -605,7 +614,7 @@ final class TimestampOracle
             // The error text is server-controlled: validate the ID before it
             // is adopted, so it cannot override an expected or an
             // already-established cluster ID (issue #308, SEC-05).
-            $this->clusterIdGuard->checkReportedInError($extractedId);
+            $this->clusterIdGuard()->checkReportedInError($extractedId);
 
             $this->logger->warning(
                 'Cluster ID mismatch on TSO, retrying',
@@ -641,7 +650,7 @@ final class TimestampOracle
     private function learnClusterId(TsoResponse $response): void
     {
         $header = $response->getHeader();
-        $this->clusterIdGuard->check($header?->getClusterId());
+        $this->clusterIdGuard()->check($header?->getClusterId());
     }
 
     /**
