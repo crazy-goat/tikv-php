@@ -38,7 +38,7 @@ final class RawKvOperationsTableGuardTest extends TestCase
             if (!str_starts_with($line, '| ')) {
                 continue;
             }
-            $cells = explode('|', $line);
+            $cells = $this->splitRowCells($line);
             $firstCell = $cells[1] ?? '';
             $throwsCell = trim($cells[2] ?? '');
             $notesCell = trim($cells[3] ?? '');
@@ -83,5 +83,40 @@ final class RawKvOperationsTableGuardTest extends TestCase
             $missing,
             'public RawKvClient methods without a row in the RawKvClient Operations table',
         );
+    }
+    /**
+     * Split a markdown table row on pipes outside backtick spans, so a
+     * signature like `foo(int|string)` does not shift the Throws/Notes
+     * cells (issue #812 review). Escaped pipes (\|) also stay in-cell.
+     *
+     * @return list<string>
+     */
+    private function splitRowCells(string $line): array
+    {
+        $cells = [];
+        $current = '';
+        $inBackticks = false;
+        $length = strlen($line);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $line[$i];
+            if ($ch === '\\' && $i + 1 < $length && $line[$i + 1] === '|') {
+                $current .= $ch;
+                continue;
+            }
+            if ($ch === '`') {
+                $inBackticks = !$inBackticks;
+                $current .= $ch;
+                continue;
+            }
+            if ($ch === '|' && !$inBackticks) {
+                $cells[] = $current;
+                $current = '';
+                continue;
+            }
+            $current .= $ch;
+        }
+        $cells[] = $current;
+
+        return $cells;
     }
 }
