@@ -75,7 +75,7 @@ final class KeyOrderComparisonRule implements Rule
 
     public function getNodeType(): string
     {
-        // The rule also checks sort()/ksort()/usort() calls (issue #900),
+        // The rule also checks sort()/ksort()/rsort()/krsort()/usort() calls (issue #900),
         // which are FuncCall nodes, not BinaryOp — so it subscribes to the
         // common Expr parent and filters by instanceof first thing. The
         // instanceof guards are cheap; PHPStan still visits every node, but
@@ -133,7 +133,7 @@ final class KeyOrderComparisonRule implements Rule
      * sort()/ksort() on a key-like array without SORT_STRING order numeric
      * strings numerically, exactly like the relational operators above
      * (issue #900). usort() has no flags argument; its risk shape is a
-     * comparator ordering by raw `<=>`. Both stay quiet unless the array
+     * comparator ordering by a raw PHP comparison. Both stay quiet unless the array
      * argument itself reads like a key array, by the same name heuristic
      * as the comparison check.
      *
