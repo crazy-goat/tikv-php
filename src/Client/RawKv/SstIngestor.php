@@ -39,6 +39,7 @@ use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
@@ -199,14 +200,17 @@ final readonly class SstIngestor
                 // (split/merge), so the last resolved ID is reported.
                 $failedRegionId = $region->regionId;
                 try {
-                    $appliedRegionIds[] = $this->ingestRegionKeysWithRetry(
-                        $executor,
-                        $regionKeys,
-                        $keyValuePairs,
-                        $ttl,
-                        $columnFamily,
-                        $failedRegionId,
-                    );
+                    $appliedRegionIds = [
+                        ...$appliedRegionIds,
+                        ...$this->ingestRegionKeysWithRetry(
+                            $executor,
+                            $regionKeys,
+                            $keyValuePairs,
+                            $ttl,
+                            $columnFamily,
+                            $failedRegionId,
+                        ),
+                    ];
                 } catch (TiKvException $e) {
                     if ($appliedRegionIds === []) {
                         throw $e;
@@ -422,12 +426,22 @@ final readonly class SstIngestor
      * refreshed region (and its new epoch) before the SST is rebuilt
      * (issue #197).
      *
+     * A shrinking split is recovered here as well (issue #895): the keys
+     * are sorted, so when the freshly resolved region no longer covers
+     * the group's last key, the fitting prefix is ingested into it and
+     * the remainder goes through this method recursively against its own
+     * region — instead of re-sending an out-of-region SST until the retry
+     * budget is exhausted. Each recursive level consumes at least the
+     * group's first key (the resolver returns the region containing it),
+     * so the recursion terminates.
+     *
      * @param string[] $keys
      * @param array<string, string> $keyValuePairs
      * @param int $lastResolvedRegionId Set to the region ID of the last
      *     resolution attempt, so a failure reports the region that actually
      *     rejected the SST rather than the grouping-time one
-     * @return int The region ID the successful attempt ingested into
+     * @return list<int> Region IDs the successful attempts ingested into,
+     *     in application order (more than one after a split re-group)
      *
      * @throws TiKvException
      */
@@ -438,19 +452,20 @@ final readonly class SstIngestor
         ?int $ttl,
         string $columnFamily,
         int &$lastResolvedRegionId,
-    ): int {
+    ): array {
         $targetStoreId = null;
 
         return $executor->execute(
             $keys[0],
             function () use (
+                $executor,
                 $keys,
                 $keyValuePairs,
                 $ttl,
                 $columnFamily,
                 &$targetStoreId,
                 &$lastResolvedRegionId,
-            ): int {
+            ): array {
                 // Reset per attempt: a failure inside getRegionInfo() must
                 // not report the previous attempt's store (issue #197).
                 $targetStoreId = null;
@@ -460,16 +475,56 @@ final readonly class SstIngestor
                 $region = $this->regionResolver->getRegionInfo($keys[0]);
                 $targetStoreId = $region->leaderStoreId;
                 $lastResolvedRegionId = $region->regionId;
-                $this->ingestRegionKeys($region, $keys, $keyValuePairs, $ttl, $columnFamily);
 
-                return $region->regionId;
+                // Split shrink check (issue #895): keys are sorted, so the
+                // keys this region still covers form a prefix. The first
+                // key's region contains it by construction; the last key
+                // may sit outside after a split.
+                $fittingKeys = [];
+                $remainingKeys = [];
+                foreach ($keys as $key) {
+                    if ($region->endKey === '' || KeyOrder::lt($key, $region->endKey)) {
+                        $fittingKeys[] = $key;
+                    } else {
+                        $remainingKeys[] = $key;
+                    }
+                }
+
+                if ($remainingKeys === []) {
+                    $this->ingestRegionKeys($region, $keys, $keyValuePairs, $ttl, $columnFamily);
+
+                    return [$region->regionId];
+                }
+
+                $appliedRegionIds = [];
+                if ($fittingKeys !== []) {
+                    $this->ingestRegionKeys($region, $fittingKeys, $keyValuePairs, $ttl, $columnFamily);
+                    $appliedRegionIds[] = $region->regionId;
+                }
+
+                // The remainder is a fresh group for its own region. A
+                // failure here propagates through this closure, so the
+                // outer execute() may retry the whole attempt (including
+                // the fitting prefix, which re-ingests idempotently) —
+                // the same re-run shape a retryable failure after a
+                // partial write already had.
+                return [
+                    ...$appliedRegionIds,
+                    ...$this->ingestRegionKeysWithRetry(
+                        $executor,
+                        $remainingKeys,
+                        $keyValuePairs,
+                        $ttl,
+                        $columnFamily,
+                        $lastResolvedRegionId,
+                    ),
+                ];
             },
             targetStoreId: static function () use (&$targetStoreId): ?int {
                 return $targetStoreId;
             },
         );
     }
-
     /**
      * Write the keys of a single region via SST Write RPC and ingest.
      *
