@@ -646,6 +646,52 @@ class PdClientTest extends TestCase
         $this->assertSame('a', $result[0]->startKey);
         $this->assertSame('b', $result[0]->endKey);
     }
+    /**
+     * Issue #901: a ScanRegions page whose start keys are not monotonic is
+     * a PD contract violation; PdClient refuses it instead of handing
+     * consumers a list their binary searches would misread.
+     */
+    public function testScanRegionsThrowsOnOutOfOrderPage(): void
+    {
+        $epoch = new RegionEpoch();
+        $epoch->setConfVer(1);
+        $epoch->setVersion(1);
+
+        $secondRange = new Region();
+        $secondRange->setId(2);
+        $secondRange->setStartKey('m');
+        $secondRange->setEndKey('');
+        $secondRange->setRegionEpoch($epoch);
+
+        $firstRange = new Region();
+        $firstRange->setId(1);
+        $firstRange->setStartKey('');
+        $firstRange->setEndKey('m');
+        $firstRange->setRegionEpoch($epoch);
+
+        $header = new ResponseHeader();
+        $header->setClusterId(100);
+
+        $response = new \CrazyGoat\Proto\Pdpb\ScanRegionsResponse();
+        $response->setHeader($header);
+        $response->setRegionMetas([$secondRange, $firstRange]);
+        $response->setLeaders([]);
+
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->method('call')->willReturnCallback(
+            fn(string $addr, string $service, string $method): object => match ($method) {
+                'ScanRegions' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $client = new PdClient($grpc, 'pd:2379');
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('out of order');
+
+        $client->scanRegions('', '');
+    }
 
     public function testScanRegionsReturnsMultipleRegions(): void
     {

@@ -156,6 +156,24 @@ class RegionResolverTest extends TestCase
         $result = $this->resolver->batchResolveRegions(['a']);
         $this->assertSame(['a' => $region], $result);
     }
+    /**
+     * Issue #901: scanRun() concatenates PD pages; a merged list whose
+     * start keys go backwards must be rejected before findRegionForKey()'s
+     * binary search assigns keys to the wrong region. PdClient is mocked
+     * here, so this pins the resolver-side merged-list guard.
+     */
+    public function testBatchResolveRegionsThrowsOnOutOfOrderScanPage(): void
+    {
+        $secondRange = new RegionInfo(2, 1, 1, 1, 1, startKey: 'm', endKey: '');
+        $firstRange = new RegionInfo(1, 1, 1, 1, 1, startKey: '', endKey: 'm');
+
+        $this->pdClient->method('scanRegions')->willReturn([$secondRange, $firstRange]);
+
+        $this->expectException(TiKvException::class);
+        $this->expectExceptionMessage('out of order');
+
+        $this->resolver->batchResolveRegions(['a']);
+    }
 
     public function testBatchResolveRegionsMultipleKeysSameRegion(): void
     {
