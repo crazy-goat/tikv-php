@@ -39,7 +39,10 @@ class CheckedGrpcFutureTest extends TestCase
         );
 
         $this->assertNull($checked->inner());
-        $this->assertTrue($checked->isCompleted(), 'fromCallable without inner future is always completed');
+        $this->assertSame([], $checked->inners());
+        // Issue #655: a synthetic waiter that has not run yet is not
+        // completed — it may still be doing I/O behind the callable.
+        $this->assertFalse($checked->isCompleted());
     }
 
     public function testWaitForExecutorRunsUnderlyingWaitAndCheck(): void
@@ -171,6 +174,40 @@ class CheckedGrpcFutureTest extends TestCase
         self::assertTrue($checked->isCompleted());
     }
 
+    /**
+     * Issue #655: a synthetic waiter that merges several in-flight sends
+     * carries all of them, and cancel() reaches every one still running —
+     * exactly once each, even when cancel() itself is called again.
+     */
+    public function testFromCallableWithInnerListCancelsEveryInFlightFuture(): void
+    {
+        /** @var array<string, int> $cancels */
+        $cancels = [];
+        $make = static function (string $name) use (&$cancels): GrpcFuture {
+            return GrpcFuture::fromWaiter(
+                static fn(): RawGetResponse => new RawGetResponse(),
+                static function () use (&$cancels, $name): void {
+                    $cancels[$name] = ($cancels[$name] ?? 0) + 1;
+                },
+            );
+        };
+
+        $first = $make('first');
+        $second = $make('second');
+        $checked = CheckedGrpcFuture::fromCallable(
+            static fn(): RawGetResponse => new RawGetResponse(),
+            [$first, $second],
+        );
+
+        self::assertSame([$first, $second], $checked->inners());
+        self::assertFalse($checked->isCompleted());
+
+        $checked->cancel();
+        $checked->cancel();
+
+        self::assertSame(['first' => 1, 'second' => 1], $cancels);
+        self::assertTrue($checked->isCompleted());
+    }
     public function testCancelDoesNotThrowOrThrow(): void
     {
         // fromGrpcFuture: cancel reaches the underlying GrpcFuture.
@@ -186,6 +223,6 @@ class CheckedGrpcFutureTest extends TestCase
             static fn(): \Google\Protobuf\Internal\Message => new RawGetResponse(),
         );
         $synthetic->cancel();
-        $this->assertTrue($synthetic->isCompleted());
+        $this->assertFalse($synthetic->isCompleted(), 'cancel() on a synthetic future has nothing to cancel');
     }
 }

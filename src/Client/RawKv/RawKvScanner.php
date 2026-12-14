@@ -2143,6 +2143,13 @@ final readonly class RawKvScanner
 
                 return $results;
             },
+            // Carry every segment's in-flight future (issue #655) so a
+            // failed batchScan cancels the sends still running instead of
+            // leaving them to their deadlines.
+            array_merge(...array_map(
+                static fn(array $segment): array => $segment['future']->inners(),
+                $segments,
+            )),
         );
     }
 
@@ -2252,6 +2259,7 @@ final readonly class RawKvScanner
                     $resolutionKey,
                     fn(): Message => $response->wait(),
                 ),
+                $response,
             );
         }, targetStoreId: static function () use (&$targetStoreId): ?int {
             return $targetStoreId;
