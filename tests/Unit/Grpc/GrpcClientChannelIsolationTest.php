@@ -196,7 +196,7 @@ final class GrpcClientChannelIsolationTest extends TestCase
         );
 
         $regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): RegionInfo => $key === 'k1' ? $first : $second,
+            static fn(string $key): RegionInfo => $key === 'k1' ? $first : $second,
         );
         $pdClient->method('getStore')->willReturnCallback(
             static function (int $storeId): Store {

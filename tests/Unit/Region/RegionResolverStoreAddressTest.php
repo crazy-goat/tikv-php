@@ -365,7 +365,7 @@ class RegionResolverStoreAddressTest extends TestCase
         $resolver = new RegionResolver(
             $this->pdClient,
             $this->regionCache,
-            storeHostPolicy: static fn (string $address): bool => true,
+            storeHostPolicy: static fn(string $address): bool => true,
             pdEndpoints: ['127.0.0.1:2379'],
         );
 
@@ -404,7 +404,7 @@ class RegionResolverStoreAddressTest extends TestCase
             $this->pdClient,
             $this->regionCache,
             allowedStoreHosts: ['127.0.0.1'],
-            storeHostPolicy: static fn (string $address): bool => $address === '10.0.0.7:20160',
+            storeHostPolicy: static fn(string $address): bool => $address === '10.0.0.7:20160',
         );
 
         $this->assertSame('10.0.0.7:20160', $resolver->resolveStoreAddress(1));
@@ -739,7 +739,7 @@ class RegionResolverStoreAddressTest extends TestCase
         $resolver = new RegionResolver(
             $this->pdClient,
             $this->regionCache,
-            storeHostPolicy: static fn (string $address): bool => true,
+            storeHostPolicy: static fn(string $address): bool => true,
             pdEndpoints: ['10.0.5.1:2379'],
             allowedStorePorts: [20160],
         );

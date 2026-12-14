@@ -14,6 +14,4 @@ use Psr\Log\NullLogger;
  * client must therefore treat it as a logger that cannot emit a debug
  * record and must not build a context for it.
  */
-final class DiscardingNullLogger extends NullLogger
-{
-}
+final class DiscardingNullLogger extends NullLogger {}

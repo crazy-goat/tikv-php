@@ -41,8 +41,7 @@ final readonly class ApiV2MessageTransformer
     public function __construct(
         private ?CodecV2 $codec,
         private Mode $mode,
-    ) {
-    }
+    ) {}
 
     public function isEnabled(): bool
     {

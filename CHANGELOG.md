@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- PHP-CS-Fixer replaces PHP_CodeSniffer as the code-style check: `bin/lint.sh` and the `cs`/`cs-fix` composer scripts now run `php-cs-fixer` with the org-standard `@PER-CS2x0` rule set (plus strict-types, ordered imports and trailing commas in multi-line arrays), `phpcs.xml.dist`, `squizlabs/php_codesniffer` and `slevomat/coding-standard` are removed, and the tree is reformatted to the PER-CS style (issue #624).
 - `bin/pick-issue.sh`: `title` no longer leaks into the global scope, `json_escape()` escapes tab and the remaining C0 control characters (and the double quote), and the issue loop processes a last line without a trailing newline (issue #660).
 - `bin/pick-issue.sh` now parses GitHub timestamps as UTC on both GNU and BSD `date` (`date -u`), so `age_days` and the ranking no longer shift by the local UTC offset on macOS (issue #659).
 - A `StoreNotFoundException` now invalidates every cached region on the removed store, not only the executor key's region, so a stale primary-lock region found during lock resolution no longer keeps failing reads (issue #633).

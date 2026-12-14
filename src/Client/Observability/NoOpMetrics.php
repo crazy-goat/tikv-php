@@ -15,31 +15,17 @@ namespace CrazyGoat\TiKV\Client\Observability;
  */
 final class NoOpMetrics implements MetricsInterface
 {
-    public function rpcStarted(string $operation): void
-    {
-    }
+    public function rpcStarted(string $operation): void {}
 
-    public function rpcCompleted(string $operation, float $durationMs, bool $success): void
-    {
-    }
+    public function rpcCompleted(string $operation, float $durationMs, bool $success): void {}
 
-    public function retryAttempted(string $operation): void
-    {
-    }
+    public function retryAttempted(string $operation): void {}
 
-    public function regionCacheHit(string $operation): void
-    {
-    }
+    public function regionCacheHit(string $operation): void {}
 
-    public function regionCacheMiss(string $operation): void
-    {
-    }
+    public function regionCacheMiss(string $operation): void {}
 
-    public function regionInvalidated(string $reason): void
-    {
-    }
+    public function regionInvalidated(string $reason): void {}
 
-    public function storeHealthChanged(int $storeId, bool $healthy): void
-    {
-    }
+    public function storeHealthChanged(int $storeId, bool $healthy): void {}
 }
