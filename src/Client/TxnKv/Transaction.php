@@ -576,6 +576,15 @@ final class Transaction
      */
     public function scan(string $startKey, string $endKey, int $limit = 0, bool $reverse = false): array
     {
+        // Validate the range order before any RPC (heartbeat, timestamp,
+        // PD): a reversed range is a caller bug, not a scan result
+        // (issue #850).
+        if ($reverse) {
+            RegionRangeClipper::assertReverseRangeOrder($startKey, $endKey, 'scan');
+        } else {
+            RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'scan');
+        }
+
         $this->state->ensureWritable();
         $this->keepPrimaryLockAlive();
 

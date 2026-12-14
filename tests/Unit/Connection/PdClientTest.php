@@ -877,6 +877,21 @@ class PdClientTest extends TestCase
         $client->scanRegions('end-key', 'start-key', 10);
     }
 
+    /**
+     * Issue #850: scanRegions itself rejects a reversed range before any
+     * RPC, so no caller can read PD's undefined answer as "empty".
+     */
+    public function testScanRegionsRejectsReversedRangeWithoutRpc(): void
+    {
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $grpc->expects($this->never())->method('call');
+
+        $client = new PdClient($grpc, 'pd:2379');
+
+        $this->expectException(\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('start key must not sort after end key');
+        $client->scanRegions('z', 'a');
+    }
     // ========================================================================
     //  codec (memory-comparable encoding for TxnKV region lookups, GAP-01)
     // ========================================================================

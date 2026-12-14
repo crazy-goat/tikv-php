@@ -1645,6 +1645,26 @@ class TransactionTest extends TestCase
             $this->assertStringContainsString('start key must not sort after end key', $e->getMessage());
         }
     }
+    /**
+     * Issue #850 (review): the order guard runs before the pessimistic
+     * timestamp RPC too, not only before the scan RPCs.
+     */
+    public function testPessimisticScanRejectsReversedRangeBeforeTimestampRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('getTimestamp');
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->grpc->expects($this->never())->method('call');
+
+        $txn = $this->createTransaction(['pessimistic' => true]);
+
+        try {
+            $txn->scan('z', 'a');
+            $this->fail('Expected InvalidArgumentException for a reversed scan range');
+        } catch (\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException $e) {
+            $this->assertStringContainsString('start key must not sort after end key', $e->getMessage());
+        }
+    }
+
     public function testScanWithLimitZeroUsesMaxScanLimit(): void
     {
         $region = $this->makeRegion(1, '', '');
