@@ -4825,13 +4825,15 @@ class TransactionTest extends TestCase
         $this->regionCache->method('invalidate')->willReturnCallback($cache->invalidate(...));
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
         $this->pdClient->method('getTimestamp')->willReturn(3000);
-        // Before the split PD serves the stale layout; once the
-        // EpochNotMatch response has been served, PD serves the
-        // post-split layout (batchResolveRegions() re-scans on a miss).
-        $splitServed = false;
+        // The initial grouping is served from the seeded cache, so the
+        // only scanRegions() call is the post-split re-scan inside
+        // batchResolveRegions(): PD then serves the new layout.
+        $scanCalls = 0;
         $this->pdClient->method('scanRegions')->willReturnCallback(
-            function () use (&$splitServed, $region1, $stale, $left, $right): array {
-                return $splitServed ? [$region1, $left, $right] : [$region1, $stale];
+            function () use (&$scanCalls, $region1, $stale, $left, $right): array {
+                $scanCalls++;
+
+                return [$region1, $left, $right];
             },
         );
 
@@ -4867,13 +4869,11 @@ class TransactionTest extends TestCase
             ) use (
                 &$commitRequests,
                 $staleResponse,
-                &$splitServed,
             ): object {
                 if ($method === 'KvCommit') {
                     self::assertInstanceOf(CommitRequest::class, $request);
                     $commitRequests[] = $request;
                     if (count($commitRequests) === 2) {
-                        $splitServed = true;
                         return $staleResponse;
                     }
 
@@ -4894,6 +4894,7 @@ class TransactionTest extends TestCase
         $txn->commit();
 
         $this->assertSame(TransactionStatus::Committed, $txn->getStatus());
+        $this->assertSame(1, $scanCalls, 'exactly one post-split PD re-scan resolves the moved keys');
         $this->assertCount(4, $commitRequests);
 
         $retriedLeft = $commitRequests[2];
