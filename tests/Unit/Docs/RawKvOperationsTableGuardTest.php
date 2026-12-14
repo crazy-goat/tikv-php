@@ -42,9 +42,10 @@ final class RawKvOperationsTableGuardTest extends TestCase
             ) {
                 continue;
             }
-            foreach ($m[1] as $name) {
-                // `Class::method()` rows name the method after `::`.
-                $parts = explode('::', $name);
+            foreach ($m[1] as $raw) {
+                // `batchGet(array)` -> `batchGet`; `Class::next()` -> `next`.
+                $beforeParen = explode('(', $raw)[0];
+                $parts = explode('::', trim($beforeParen));
                 $named[end($parts)] = true;
             }
         }
