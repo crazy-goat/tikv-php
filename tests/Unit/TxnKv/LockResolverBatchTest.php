@@ -64,7 +64,7 @@ class LockResolverBatchTest extends TestCase
         $left = new RegionInfo(1, 1, 1, 1, 1, '', self::BOUNDARY);
         $right = new RegionInfo(2, 2, 1, 1, 1, self::BOUNDARY, '');
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): RegionInfo => strcmp($key, self::BOUNDARY) < 0 ? $left : $right,
+            static fn(string $key): RegionInfo => strcmp($key, self::BOUNDARY) < 0 ? $left : $right,
         );
         $store = new Store();
         $store->setAddress('addr:20160');
@@ -124,7 +124,7 @@ class LockResolverBatchTest extends TestCase
      */
     private function keysOf(ResolveLockRequest $request): array
     {
-        return array_values(array_map(static fn (string $key): string => $key, iterator_to_array($request->getKeys())));
+        return array_values(array_map(static fn(string $key): string => $key, iterator_to_array($request->getKeys())));
     }
 
     public function testCommittedStatusIsCachedAndSkipsSecondCheck(): void

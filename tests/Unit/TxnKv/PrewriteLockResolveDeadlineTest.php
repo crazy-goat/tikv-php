@@ -156,7 +156,7 @@ final class PrewriteLockResolveDeadlineTest extends TestCase
 
         $prewrites = array_values(array_filter(
             $grpc->callTimeouts,
-            static fn (array $call): bool => $call['method'] === 'KvPrewrite',
+            static fn(array $call): bool => $call['method'] === 'KvPrewrite',
         ));
         self::assertNotEmpty($prewrites);
         foreach ($prewrites as $call) {
@@ -208,7 +208,7 @@ final class PrewriteLockResolveDeadlineTest extends TestCase
         // N1). Without the budget in handlePrewriteErrors() these are 5000.
         $nested = array_values(array_filter(
             $grpc->callTimeouts,
-            static fn (array $call): bool => in_array(
+            static fn(array $call): bool => in_array(
                 $call['method'],
                 ['KvCheckTxnStatus', 'KvResolveLock'],
                 true,
@@ -307,7 +307,7 @@ final class PrewriteLockResolveDeadlineTest extends TestCase
         // applies to the outer KvPrewrite (issue #569, N5).
         $prewrites = array_values(array_filter(
             $grpc->callTimeouts,
-            static fn (array $call): bool => $call['method'] === 'KvPrewrite',
+            static fn(array $call): bool => $call['method'] === 'KvPrewrite',
         ));
         self::assertNotEmpty($prewrites);
         self::assertSame(
@@ -321,6 +321,6 @@ final class PrewriteLockResolveDeadlineTest extends TestCase
      */
     private function countMethod(array $methods, string $method): int
     {
-        return count(array_filter($methods, static fn (string $name): bool => $name === $method));
+        return count(array_filter($methods, static fn(string $name): bool => $name === $method));
     }
 }

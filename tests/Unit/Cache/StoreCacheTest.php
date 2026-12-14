@@ -92,7 +92,8 @@ class StoreCacheTest extends TestCase
     public function testTtlExpiration(): void
     {
         $cache = new class extends StoreCache {
-            protected function now(): int {
+            protected function now(): int
+            {
                 return 1000;
             }
         };
@@ -105,8 +106,9 @@ class StoreCacheTest extends TestCase
         $this->assertNotNull($cache->get(1));
 
         // Simulate time passing beyond TTL (600s default + up to 60s jitter = 1660)
-        $cache = new class(600, 0) extends StoreCache {
-            protected function now(): int {
+        $cache = new class (600, 0) extends StoreCache {
+            protected function now(): int
+            {
                 return 2000;
             }
         };
@@ -188,10 +190,18 @@ class StoreCacheTest extends TestCase
     {
         $cache = new StoreCache(ttlSeconds: 3600, jitterSeconds: 0, maxEntries: 3);
 
-        $s1 = new Store(); $s1->setId(1); $s1->setAddress("a:1");
-        $s2 = new Store(); $s2->setId(2); $s2->setAddress("b:2");
-        $s3 = new Store(); $s3->setId(3); $s3->setAddress("c:3");
-        $s4 = new Store(); $s4->setId(4); $s4->setAddress("d:4");
+        $s1 = new Store();
+        $s1->setId(1);
+        $s1->setAddress("a:1");
+        $s2 = new Store();
+        $s2->setId(2);
+        $s2->setAddress("b:2");
+        $s3 = new Store();
+        $s3->setId(3);
+        $s3->setAddress("c:3");
+        $s4 = new Store();
+        $s4->setId(4);
+        $s4->setAddress("d:4");
 
         // Put 3 entries: order of last-access = 1 (LRU), 2, 3 (MRU)
         $cache->put($s1);
@@ -219,10 +229,18 @@ class StoreCacheTest extends TestCase
         // first (issue #255, REG-24).
         $cache = new StoreCache(ttlSeconds: 3600, jitterSeconds: 0, maxEntries: 2);
 
-        $s1 = new Store(); $s1->setId(1); $s1->setAddress("a:1");
-        $s2 = new Store(); $s2->setId(2); $s2->setAddress("b:2");
-        $s3 = new Store(); $s3->setId(3); $s3->setAddress("c:3");
-        $s1new = new Store(); $s1new->setId(1); $s1new->setAddress("a:1-new");
+        $s1 = new Store();
+        $s1->setId(1);
+        $s1->setAddress("a:1");
+        $s2 = new Store();
+        $s2->setId(2);
+        $s2->setAddress("b:2");
+        $s3 = new Store();
+        $s3->setId(3);
+        $s3->setAddress("c:3");
+        $s1new = new Store();
+        $s1new->setId(1);
+        $s1new->setAddress("a:1-new");
 
         $cache->put($s1);
         $cache->put($s2);
@@ -271,14 +289,20 @@ class StoreCacheTest extends TestCase
         // Overwriting an existing entry should not trigger eviction
         $cache = new StoreCache(ttlSeconds: 3600, jitterSeconds: 0, maxEntries: 2);
 
-        $s1 = new Store(); $s1->setId(1); $s1->setAddress("a:1");
-        $s2 = new Store(); $s2->setId(2); $s2->setAddress("b:2");
+        $s1 = new Store();
+        $s1->setId(1);
+        $s1->setAddress("a:1");
+        $s2 = new Store();
+        $s2->setId(2);
+        $s2->setAddress("b:2");
 
         $cache->put($s1);
         $cache->put($s2);
 
         // Overwrite s1 — should not count as a new entry
-        $s1new = new Store(); $s1new->setId(1); $s1new->setAddress("a:1-new");
+        $s1new = new Store();
+        $s1new->setId(1);
+        $s1new->setAddress("a:1-new");
         $cache->put($s1new);
 
         // Both s1 and s2 should still be present
@@ -290,9 +314,15 @@ class StoreCacheTest extends TestCase
     {
         $cache = new StoreCache(ttlSeconds: 3600, jitterSeconds: 0, maxEntries: 3);
 
-        $s1 = new Store(); $s1->setId(1); $s1->setAddress("a:1");
-        $s2 = new Store(); $s2->setId(2); $s2->setAddress("b:2");
-        $s3 = new Store(); $s3->setId(3); $s3->setAddress("c:3");
+        $s1 = new Store();
+        $s1->setId(1);
+        $s1->setAddress("a:1");
+        $s2 = new Store();
+        $s2->setId(2);
+        $s2->setAddress("b:2");
+        $s3 = new Store();
+        $s3->setId(3);
+        $s3->setAddress("c:3");
 
         $cache->put($s1);
         $cache->put($s2);

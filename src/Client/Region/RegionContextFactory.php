@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\Region;
 
+use function array_filter;
+use function array_values;
+
 use Closure;
+
+use function count;
+
 use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\Context;
 use CrazyGoat\Proto\Kvrpcpb\IsolationLevel;
@@ -18,9 +24,6 @@ use CrazyGoat\TiKV\Client\Region\Dto\PeerInfo;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\Dto\ReplicaReadTarget;
 
-use function array_filter;
-use function array_values;
-use function count;
 use function random_int;
 
 final class RegionContextFactory
@@ -117,7 +120,7 @@ final class RegionContextFactory
 
         $candidates = array_values(array_filter(
             $region->peers,
-            static fn (PeerInfo $peer): bool => $peer->storeId !== $excludedStoreId
+            static fn(PeerInfo $peer): bool => $peer->storeId !== $excludedStoreId
                 && ($policy->mode === ReplicaReadMode::Mixed || $peer->storeId !== $region->leaderStoreId)
                 && (!$storeAvailable instanceof \Closure || $storeAvailable($peer->storeId)),
         ));
@@ -300,7 +303,7 @@ final class RegionContextFactory
     {
         return array_values(array_filter(
             $peers,
-            static fn (PeerInfo $peer): bool => self::storeMatchesLabels($peer->storeId, $labels, $storeLookup),
+            static fn(PeerInfo $peer): bool => self::storeMatchesLabels($peer->storeId, $labels, $storeLookup),
         ));
     }
 

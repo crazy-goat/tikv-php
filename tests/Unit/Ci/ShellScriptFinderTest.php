@@ -20,7 +20,7 @@ final class ShellScriptFinderTest extends TestCase
     {
         $this->root = sys_get_temp_dir() . '/tikv-shell-scripts-' . bin2hex(random_bytes(6));
 
-        mkdir($this->root . '/lib/nested', 0777, true);
+        mkdir($this->root . '/lib/nested', 0o777, true);
         file_put_contents($this->root . '/run.sh', "#!/bin/bash\n");
         file_put_contents($this->root . '/lib/helper.sh', "#!/bin/bash\n");
         file_put_contents($this->root . '/lib/nested/deep.sh', "#!/bin/bash\n");

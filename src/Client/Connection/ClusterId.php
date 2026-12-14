@@ -30,9 +30,7 @@ final class ClusterId
     /** Largest value a `uint64` can carry. */
     public const MAX_UINT64_DECIMAL = '18446744073709551615';
 
-    private function __construct()
-    {
-    }
+    private function __construct() {}
 
     /**
      * Normalise a configured cluster ID (the `expectedClusterId` option, a

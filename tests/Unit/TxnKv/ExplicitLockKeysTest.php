@@ -195,7 +195,7 @@ class ExplicitLockKeysTest extends TestCase
     private function lockedKeys(PessimisticLockRequest $request): array
     {
         return array_values(array_map(
-            static fn (Mutation $mutation): string => $mutation->getKey(),
+            static fn(Mutation $mutation): string => $mutation->getKey(),
             iterator_to_array($request->getMutations()),
         ));
     }

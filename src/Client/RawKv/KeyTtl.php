@@ -22,6 +22,5 @@ final readonly class KeyTtl
     public function __construct(
         public bool $exists,
         public ?int $ttlSeconds,
-    ) {
-    }
+    ) {}
 }

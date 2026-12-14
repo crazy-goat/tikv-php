@@ -129,7 +129,7 @@ final class TxnReaderScanLimitValidationTest extends TestCase
             $limit,
             new TransactionState(),
             $this->executor(),
-            static fn (): RetryVerdict => RetryVerdict::pass(),
+            static fn(): RetryVerdict => RetryVerdict::pass(),
             $maxScanLimit,
             $reverse,
         );
