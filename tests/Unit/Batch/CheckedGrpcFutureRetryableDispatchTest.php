@@ -10,6 +10,7 @@ use CrazyGoat\Proto\Errorpb\NotLeader;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchGetResponse;
 use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\TiKV\Client\Batch\CheckedGrpcFuture;
+use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
@@ -360,5 +361,81 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('redispatch boom');
         $future->waitForExecutor();
+    }
+
+    /**
+     * Issue #655: the futures a retryable dispatch carries follow the
+     * current attempt. cancel() before the wait reaches the eager first
+     * attempt's future; once the retry re-dispatches, the carried future
+     * is the new attempt's — never the completed first one.
+     */
+    public function testCarriedFuturesFollowTheCurrentAttempt(): void
+    {
+        /** @var array<string, int> $cancels */
+        $cancels = [];
+        $makeInner = static function (string $name) use (&$cancels): GrpcFuture {
+            return GrpcFuture::fromWaiter(
+                static fn(): RawBatchGetResponse => new RawBatchGetResponse(),
+                static function () use (&$cancels, $name): void {
+                    $cancels[$name] = ($cancels[$name] ?? 0) + 1;
+                },
+            );
+        };
+
+        $firstInner = $makeInner('first');
+        $secondInner = $makeInner('second');
+        $ok = new RawBatchGetResponse();
+        $attempts = 0;
+        $holder = new \stdClass();
+        $holder->outer = null;
+
+        $dispatch = function () use (
+            &$attempts,
+            $holder,
+            $firstInner,
+            $secondInner,
+            $ok,
+        ): CheckedGrpcFuture {
+            $attempts++;
+            if ($attempts === 1) {
+                $error = RegionException::fromRegionError($this->notLeaderError(1, 2));
+                return CheckedGrpcFuture::fromCallable(
+                    static function () use ($error): never {
+                        throw $error;
+                    },
+                    $firstInner,
+                );
+            }
+
+            return CheckedGrpcFuture::fromCallable(
+                static function () use ($holder, $ok): RawBatchGetResponse {
+                    // Cancelling from inside the second attempt must reach
+                    // the second inner (holder already swapped), exactly once.
+                    $maybeOuter = $holder->outer;
+                    if ($maybeOuter instanceof CheckedGrpcFuture) {
+                        $maybeOuter->cancel();
+                        $maybeOuter->cancel();
+                    }
+                    return $ok;
+                },
+                $secondInner,
+            );
+        };
+
+        $this->regionCache->method('switchLeader')->willReturn(true);
+
+        $holder->outer = CheckedGrpcFuture::fromRetryableDispatch($dispatch, $this->createRetryExecutor(), 'k1');
+        $outer = $holder->outer;
+        self::assertInstanceOf(CheckedGrpcFuture::class, $outer);
+
+        self::assertSame([$firstInner], $outer->inners(), 'before the wait the eager attempt future is carried');
+
+        self::assertSame($ok, $outer->waitForExecutor());
+        self::assertSame([$secondInner], $outer->inners());
+        self::assertSame(
+            ['first' => 1, 'second' => 1],
+            $cancels,
+            'the swap cancelled the abandoned first attempt; the in-attempt cancel reached the second exactly once',
+        );
     }
 }

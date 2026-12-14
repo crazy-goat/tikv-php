@@ -26,6 +26,9 @@ policy now classifies as internal.
 ### Added
 
 <<<<<<< HEAD
+- Batch cancellation now reaches the in-flight gRPC calls on the synthetic-future paths (issue #655): `CheckedGrpcFuture` carries every underlying `GrpcFuture` (a list, replaced per attempt for retryable dispatches), the batchScan waiter and the multi-region re-split waiters pass theirs along, `isCompleted()` no longer reports a not-yet-run waiter as done, and `BatchAsyncExecutor::cancelAll()` goes through the wrapper's public `cancel()`.
+=======
+<<<<<<< HEAD
 - `deleteRange()` and `checksum()` now fetch the region list from PD in bounded batches (`RegionScanBatch::MAX_REGIONS` per `scanRegions()` call, continuing at the last region's end key) instead of one unbounded enumeration of every region in the range (issue #671).
 =======
 <<<<<<< HEAD
@@ -34,6 +37,7 @@ policy now classifies as internal.
 <<<<<<< HEAD
 - The lock-resolution RPCs (`KvCheckTxnStatus`, `KvCheckSecondaryLocks`, `KvResolveLock`, `KvBatchResolveLock`) now carry the transaction's `priority` instead of always `Normal`: `LockResolver` receives the priority from `TxnKvClient::begin()` and forwards it to every `RegionContextFactory::fromRegionInfo()` call (issue #668).
 =======
+>>>>>>> origin/master
 - `GrpcFuture::fail()` now cancels the underlying gRPC call best-effort (issue #657): a PHP-level failure while the C call is still pending releases it immediately instead of leaving it until its deadline, since a later `cancel()` returns early on the completed future.
 - `TlsConfigBuilderTest` no longer leaks a fixed-name `outside.crt` into the system temp directory: the sandbox name is now random (`bin2hex(random_bytes(8))`), the outside fixture lives in its own sibling sandbox removed in `tearDown()`, and `removeTree()` returns early for a missing directory (issue #663).
 >>>>>>> origin/master

@@ -221,6 +221,46 @@ class BatchAsyncExecutorTest extends TestCase
         }
     }
 
+    /**
+     * Issue #655: driving a failing batch through the executor cancels
+     * the in-flight futures a synthetic checked future carries — each
+     * exactly once — instead of leaving them to their deadlines.
+     */
+    public function testFailingBatchCancelsSyntheticFutureInnersExactlyOnce(): void
+    {
+        $executor = new BatchAsyncExecutor(new NullLogger());
+
+        /** @var array<string, int> $cancels */
+        $cancels = [];
+        $makeInner = static function (string $name) use (&$cancels): GrpcFuture {
+            return GrpcFuture::fromWaiter(
+                static fn(): RawGetResponse => new RawGetResponse(),
+                static function () use (&$cancels, $name): void {
+                    $cancels[$name] = ($cancels[$name] ?? 0) + 1;
+                },
+            );
+        };
+
+        $calls = [
+            1 => static fn(): CheckedGrpcFuture => CheckedGrpcFuture::fromCallable(
+                static function (): never {
+                    throw new TiKvException('slot one failed');
+                },
+            ),
+            2 => static fn(): CheckedGrpcFuture => CheckedGrpcFuture::fromCallable(
+                static fn(): RawGetResponse => new RawGetResponse(),
+                [$makeInner('a'), $makeInner('b')],
+            ),
+        ];
+
+        try {
+            $executor->executeParallel($calls);
+            $this->fail('Expected BatchPartialFailureException');
+        } catch (BatchPartialFailureException) {
+        }
+
+        $this->assertSame(['a' => 1, 'b' => 1], $cancels);
+    }
     public function testExecuteParallelWithAllWaitPhaseFailures(): void
     {
         $this->requireGrpcExtension();
