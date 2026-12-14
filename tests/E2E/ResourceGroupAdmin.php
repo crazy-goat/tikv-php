@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\E2E;
 
-use RuntimeException;
-
 use function is_array;
 use function is_float;
 use function is_int;
 use function is_numeric;
 use function is_string;
+
+use RuntimeException;
+
 use function sprintf;
 
 /**

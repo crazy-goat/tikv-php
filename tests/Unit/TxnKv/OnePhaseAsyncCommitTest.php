@@ -408,7 +408,7 @@ class OnePhaseAsyncCommitTest extends TestCase
             &$timeouts,
             &$queue,
             &$index
-): object {
+        ): object {
             if ($request instanceof CheckSecondaryLocksRequest) {
                 $captured[] = $request;
             }
@@ -480,7 +480,7 @@ class OnePhaseAsyncCommitTest extends TestCase
             &$captured,
             &$queue,
             &$index
-): object {
+        ): object {
             if (
                 $request instanceof CheckSecondaryLocksRequest
                 || $request instanceof ResolveLockRequest
@@ -590,7 +590,7 @@ class OnePhaseAsyncCommitTest extends TestCase
     {
         $region = $this->makeRegion(1, '', '');
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): ?RegionInfo => $key === 'p' ? $region : null,
+            static fn(string $key): ?RegionInfo => $key === 'p' ? $region : null,
         );
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
         $this->pdClient->method('getRegion')->willReturn($region);
@@ -766,7 +766,7 @@ class OnePhaseAsyncCommitTest extends TestCase
         // is a cache miss: the PD scan fails, and that failure must reach
         // the caller instead of being reported as a resolved lock.
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): ?RegionInfo => in_array($key, ['p', 's2'], true) ? $region : null,
+            static fn(string $key): ?RegionInfo => in_array($key, ['p', 's2'], true) ? $region : null,
         );
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
         $this->pdClient->method('getRegion')->willReturn($region);

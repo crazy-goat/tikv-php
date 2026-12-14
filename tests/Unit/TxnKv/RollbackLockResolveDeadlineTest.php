@@ -123,7 +123,7 @@ final class RollbackLockResolveDeadlineTest extends TestCase
     {
         return array_values(array_filter(
             $calls,
-            static fn (array $call): bool => $call['method'] === $method,
+            static fn(array $call): bool => $call['method'] === $method,
         ));
     }
 

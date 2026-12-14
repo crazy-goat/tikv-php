@@ -1303,12 +1303,12 @@ class PdClientTest extends TestCase
 
         $this->assertCount(3, $result);
         $this->assertSame([1, 2, 3], array_map(
-            static fn (Store $store): int => (int) $store->getId(),
+            static fn(Store $store): int => (int) $store->getId(),
             $result,
         ));
         $this->assertSame(
             ['tikv1:20160', 'tikv2:20160', 'tikv3:20160'],
-            array_map(static fn (Store $store): string => $store->getAddress(), $result),
+            array_map(static fn(Store $store): string => $store->getAddress(), $result),
         );
     }
 

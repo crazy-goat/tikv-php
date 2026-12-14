@@ -86,7 +86,7 @@ class RetryExecutorClassifierVerdictTest extends TestCase
                     $calls++;
                     throw $error;
                 },
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             );
         } catch (GrpcException $e) {
             $caught = $e;
@@ -112,7 +112,7 @@ class RetryExecutorClassifierVerdictTest extends TestCase
                     $calls++;
                     throw $error;
                 },
-                static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             );
         } catch (TiKvException $e) {
             $caught = $e;
@@ -139,7 +139,7 @@ class RetryExecutorClassifierVerdictTest extends TestCase
 
                 return 'ok';
             },
-            static fn (TiKvException $e): RetryVerdict => RetryVerdict::pass(),
+            static fn(TiKvException $e): RetryVerdict => RetryVerdict::pass(),
         );
 
         self::assertSame('ok', $result);
@@ -161,7 +161,7 @@ class RetryExecutorClassifierVerdictTest extends TestCase
             static function () use ($error): string {
                 throw $error;
             },
-            static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
         );
     }
 }
