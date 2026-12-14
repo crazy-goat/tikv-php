@@ -235,9 +235,9 @@ final readonly class SstIngestor
             } catch (\Throwable $restoreFailure) {
                 $this->logger->error('Failed to restore stores to normal mode after ingest', [
                     'exception' => $restoreFailure,
-                    'ingestFailed' => $originalException !== null,
+                    'ingestFailed' => $originalException instanceof \Throwable,
                 ]);
-                if ($originalException === null) {
+                if (!$originalException instanceof \Throwable) {
                     throw $restoreFailure;
                 }
             }
