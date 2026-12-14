@@ -409,7 +409,13 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
             }
 
             return CheckedGrpcFuture::fromCallable(
-                static fn(): RawBatchGetResponse => $ok,
+                static function () use (&$outer, $ok): RawBatchGetResponse {
+                    // Cancelling from inside the second attempt must reach
+                    // the second inner (holder already swapped), exactly once.
+                    $outer?->cancel();
+                    $outer?->cancel();
+                    return $ok;
+                },
                 $secondInner,
             );
         };
@@ -423,6 +429,10 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         self::assertSame($ok, $outer->waitForExecutor());
         self::assertNull($innersDuringRetry, 'holder is swapped by the wait operation once the retry dispatch returns');
         self::assertSame([$secondInner], $outer->inners());
-        self::assertSame([], $cancels, 'nothing was cancelled');
+        self::assertSame(
+            ['first' => 1, 'second' => 1],
+            $cancels,
+            'the swap cancelled the abandoned first attempt; the in-attempt cancel reached the second exactly once',
+        );
     }
 }

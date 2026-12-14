@@ -136,10 +136,13 @@ final readonly class CheckedGrpcFuture
      * `isCompleted() === true` while their waiter has not run.
      *
      * @param callable(): mixed $waiter
-     * @param GrpcFuture|list<GrpcFuture>|null $inner Underlying future(s) for
-     *        cancel/isCompleted, or null when the callable is synthetic.
+     * @param GrpcFuture|list<GrpcFuture>|null|(Closure(): list<GrpcFuture>) $inner
+     *        Underlying future(s) for cancel/isCompleted: a future, a list,
+     *        a live provider (for wrappers around a retryable dispatch,
+     *        whose current attempt's futures change — issue #655 review),
+     *        or null when the callable is synthetic.
      */
-    public static function fromCallable(callable $waiter, GrpcFuture|array|null $inner = null): self
+    public static function fromCallable(callable $waiter, GrpcFuture|array|Closure|null $inner = null): self
     {
         $done = new class {
             public bool $done = false;
@@ -147,8 +150,8 @@ final readonly class CheckedGrpcFuture
         $run = Closure::fromCallable($waiter);
 
         return new self(
-            inners: $inner instanceof GrpcFuture ? [$inner] : array_values($inner ?? []),
-            innersProvider: null,
+            inners: $inner instanceof GrpcFuture ? [$inner] : (is_array($inner) ? array_values($inner) : []),
+            innersProvider: $inner instanceof Closure ? $inner : null,
             waiter: static function () use ($run, $done): mixed {
                 try {
                     return $run();
@@ -229,6 +232,16 @@ final readonly class CheckedGrpcFuture
         ): mixed {
             if (!$firstDispatchPending) {
                 $attempt = $dispatch();
+                // Cancel the previous attempt's still-in-flight sends
+                // before dropping them: a multi-send attempt that failed
+                // on a sibling can leave sends running that the holder
+                // swap would otherwise orphan until their deadlines
+                // (issue #655 review).
+                foreach ($holder->inners as $previous) {
+                    if (!$previous->isCompleted()) {
+                        $previous->cancel();
+                    }
+                }
                 $holder->inners = $attempt->inners();
                 return $attempt->waitForExecutor();
             }
@@ -311,6 +324,12 @@ final readonly class CheckedGrpcFuture
 
     public function isCompleted(): bool
     {
+        // A waiter that already ran is done, even when sends it chose not
+        // to await (early limit break, sibling failure) are still in
+        // flight — those remain reachable through cancel().
+        if (is_object($this->doneState) && ($this->doneState->done ?? false)) {
+            return true;
+        }
         $inners = $this->inners();
         if ($inners === []) {
             // A synthetic waiter that has not run yet is not completed:
@@ -335,6 +354,9 @@ final readonly class CheckedGrpcFuture
      */
     public function cancel(): void
     {
+        if (is_object($this->doneState)) {
+            $this->doneState->done = true;
+        }
         foreach ($this->inners() as $inner) {
             try {
                 if (!$inner->isCompleted()) {
