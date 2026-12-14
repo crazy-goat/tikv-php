@@ -415,25 +415,24 @@ final class KeyOrderDifferentialTest extends TestCase
     /**
      * `clipReverse()` over a request that is empty bytewise yields one degenerate
      * sub-range for the region that starts at the keyspace start, because the skip test
-     * carries a `$scanEnd !== ''` guard (an empty lower bound means "the whole
-     * keyspace", not "an empty range"). Remove that guard and the sub-range is skipped,
-     * so a reverse scan of a whole layout silently loses its first region.
+     * carries a `$scanEnd !== ''` guard (an empty scan end is the open lower bound
+     * "down to the keyspace start", not an empty range). Remove that guard and the
+     * sub-range is skipped, so a reverse scan of a whole layout silently loses its
+     * first region at the clipper level.
      *
-     * The sub-range it yields is `('', '']` — and it is NOT empty and NOT
-     * unobservable. On the wire `RawKvScanner::executeReverseScanForSubRange()` sets
-     * `start_key = ''` and omits `end_key` entirely (under `if ($endKey !== '')`), and
-     * an empty start key in a reverse `RawScan` means the whole keyspace: one unbounded
-     * reverse `RawScan` against region 1's leader, in place of the per-region loop with
-     * its per-region error handling and limit accounting. The rows it returns are the
-     * right rows, so this is not data loss — but it is one RPC over the whole keyspace
-     * where the loop asked for one bounded sub-range. A *direct* `clipReverse('', '')`
-     * still yields this degenerate sub-range; the public `reverseScan('', '')` now
-     * short-circuits in `RawKvScanner` before the clipper (issue #343). The unbounded
-     * reverse `RawScan` is tracked separately. This test exists for the other half of
-     * the statement: if the `$scanEnd !== ''` guard ever goes, *this* test must fail,
-     * and nothing else in the repository does.
-     */
-    public function testClipReverseOverAnEmptyReverseRequest(): void
+     * The sub-range it yields is `('', '']` — and it is NOT empty at the clipper
+     * level. On the wire `RawKvScanner::executeReverseScanForSubRange()` sets
+     * `start_key = ''` and omits `end_key` entirely (under `if ($endKey !== '')`).
+     * TiKV's `reverse_raw_scan()` always does `reverse_seek(start_key)`, and an empty
+     * key finds nothing, so that request returns zero rows: a wasted no-row RPC, not
+     * one unbounded scan over the whole keyspace (issue #894). A *direct*
+     * `clipReverse('', '')` still yields this degenerate sub-range; the public
+     * `reverseScan('', '')` short-circuits in `RawKvScanner` before the clipper
+     * (issue #343), so the sub-range never reaches the wire through the public API.
+     * This test exists for the structural half of the statement: if the
+     * `$scanEnd !== ''` guard ever goes, *this* test must fail, and nothing else in
+     * the repository does.
+     */    public function testClipReverseOverAnEmptyReverseRequest(): void
     {
         $regions = BinaryKeyVectors::layoutRegions(BinaryKeyVectors::SIX_REGION);
 
@@ -685,10 +684,12 @@ final class KeyOrderDifferentialTest extends TestCase
      *   nothing for inverted reverse bounds, so `clipReverse()` yields no sub-range, no
      *   RPC is issued and the difference is genuinely unobservable. That is 90 of the
      *   170 requests.
-     * - a *direct* `clipReverse('', '')`, whose `('', '']` sub-range *is* issued, as
-     *   one unbounded reverse `RawScan` — observable, and pinned apart in
-     *   {@see self::testClipReverseOverAnEmptyReverseRequest()}. The public
-     *   `reverseScan('', '')` now short-circuits before the clipper (issue #343).
+     * - a *direct* `clipReverse('', '')`, whose `('', '']` sub-range *is* yielded by
+     *   the clipper. If it were issued, its empty `start_key` makes TiKV's
+     *   `reverse_seek('')` find nothing, so it is a wasted no-row RPC — observable,
+     *   and pinned apart in {@see self::testClipReverseOverAnEmptyReverseRequest()}.
+     *   The public `reverseScan('', '')` now short-circuits before the clipper
+     *   (issue #343).
      */
     private function reverseRangeIsEmpty(string $startKey, string $endKey): bool
     {
