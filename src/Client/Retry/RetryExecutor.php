@@ -1082,7 +1082,17 @@ final readonly class RetryExecutor
             // first would force a PD GetStore just to close a channel.
             try {
                 $failedAddress = $this->regionResolver->resolveStoreAddress($failedStoreId);
-            } catch (StoreNotFoundException | StoreUnavailableException) {
+            } catch (\Throwable $cleanupError) {
+                // Issue #908: this cleanup must never replace the
+                // exception being handled. resolveStoreAddress() can
+                // throw beyond the two store exceptions — a PD
+                // transport failure while it asks for the store, or
+                // InvalidStoreAddressException for a malformed PD
+                // answer — so swallow and log any failure here.
+                $this->logger->debug('Broken-channel cleanup could not resolve the store address', [
+                    'storeId' => $failedStoreId,
+                    'error' => $cleanupError->getMessage(),
+                ]);
             }
         }
 
