@@ -766,7 +766,7 @@ class OnePhaseAsyncCommitTest extends TestCase
         // is a cache miss: the PD scan fails, and that failure must reach
         // the caller instead of being reported as a resolved lock.
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): ?RegionInfo => in_array($key, ['p', 's2'], true) ? $region : null,
+            static fn(string $key): ?RegionInfo => in_array($key, ['p', 's2'], true) ? $region : null,
         );
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
         $this->pdClient->method('getRegion')->willReturn($region);

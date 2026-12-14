@@ -3275,7 +3275,7 @@ class RawKvClientTest extends TestCase
 
         $this->regionCache->method('getRegionsInRange')->willReturn([$region1, $region2]);
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
         );
         $this->regionCache->method('put');
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
