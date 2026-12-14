@@ -160,7 +160,7 @@ final class GrpcClientChannelCapTest extends TestCase
     {
         return count(array_filter(
             $logger->records(LogLevel::WARNING),
-            static fn (array $record): bool => $record['message'] === self::WARNING,
+            static fn(array $record): bool => $record['message'] === self::WARNING,
         ));
     }
 

@@ -104,7 +104,7 @@ final class WorkflowSupplyChainGuardTest extends TestCase
         );
 
         $relative = array_map(
-            static fn (string $file): string => substr($file, strlen($root) + 1),
+            static fn(string $file): string => substr($file, strlen($root) + 1),
             $files,
         );
         sort($relative);

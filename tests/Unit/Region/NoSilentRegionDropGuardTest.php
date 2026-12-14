@@ -352,7 +352,7 @@ class NoSilentRegionDropGuardTest extends TestCase
             }
         }
 
-        usort($files, static fn (array $a, array $b): int => $a[1] <=> $b[1]);
+        usort($files, static fn(array $a, array $b): int => $a[1] <=> $b[1]);
 
         return $files;
     }

@@ -102,7 +102,7 @@ class RequestContextOptionsTest extends TestCase
         $target = RegionContextFactory::resolveTarget(
             $this->region(),
             new ReplicaReadPolicy(mode: ReplicaReadMode::Leader),
-            static fn (): null => null,
+            static fn(): null => null,
             requestContext: $options,
         );
 

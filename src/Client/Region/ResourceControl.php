@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\Region;
 
+use function array_key_exists;
+
 use CrazyGoat\Proto\Kvrpcpb\Context;
 use CrazyGoat\Proto\Kvrpcpb\ResourceControlContext;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 
-use function array_key_exists;
 use function get_debug_type;
 use function is_string;
 use function preg_match;
