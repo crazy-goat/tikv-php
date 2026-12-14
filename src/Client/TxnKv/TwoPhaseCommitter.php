@@ -1057,10 +1057,12 @@ final readonly class TwoPhaseCommitter
         // unconditionally would reset the enclosing operation's deadline and
         // regress the issue #223 rule that one commit() is one budget
         // (issue #257 review).
+        // Deliberate currentBudget() read (issue #859): heartbeat is the one
+        // caller that starts a budget when absent instead of requiring one.
         $budget = $retryExecutor->currentBudget();
         if (!$budget instanceof RetryBudget) {
             $retryExecutor = $retryExecutor->beginOperation();
-            $budget = $retryExecutor->currentBudget();
+            $budget = $retryExecutor->requireCurrentBudget();
         }
 
         return $retryExecutor->execute(
@@ -1382,7 +1384,7 @@ final readonly class TwoPhaseCommitter
         // The executor returned by beginOperation() owns the operation's
         // budget; the prewrite's lock conflict reads the same object's live
         // remaining deadline (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
         $targetStoreId = 0;
 
         return CheckedGrpcFuture::fromRetryableDispatch(
@@ -1786,7 +1788,7 @@ final readonly class TwoPhaseCommitter
                 $primaryBatch['keys'],
                 $state,
                 notLeaderOwnedByRetryExecutor: false,
-                budget: $retryExecutor->currentBudget(),
+                budget: $retryExecutor->requireCurrentBudget(),
             )->waitForExecutor();
         } catch (GrpcException $e) {
             // A transport-level failure on the primary commit leaves the
@@ -2007,7 +2009,7 @@ final readonly class TwoPhaseCommitter
         // The executor returned by beginOperation() owns the operation's
         // budget; the commit's RPC deadline reads the same object's live
         // remaining time (issue #257, REG-26).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
 
         return CheckedGrpcFuture::fromRetryableDispatch(
             function () use ($keys, $firstKey, $state, $budget, &$targetStoreId): CheckedGrpcFuture {
@@ -2339,7 +2341,7 @@ final readonly class TwoPhaseCommitter
     ): CheckedGrpcFuture {
         // See prewriteWithRetry(): the rollback's lock-conflict path must
         // respect the same wall-clock deadline as the retry loop (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
         $targetStoreId = null;
 
         return CheckedGrpcFuture::fromRetryableDispatch(
@@ -2694,7 +2696,7 @@ final readonly class TwoPhaseCommitter
                 $primary,
                 $forUpdateTs,
                 $returnValues,
-                $retryExecutor?->currentBudget(),
+                $retryExecutor?->requireCurrentBudget(),
             );
         } catch (\Throwable $failure) {
             $state->markPessimisticWriteFailed();
@@ -2732,7 +2734,7 @@ final readonly class TwoPhaseCommitter
                 $primary,
                 $forUpdateTs,
                 false,
-                $retryExecutor?->currentBudget(),
+                $retryExecutor?->requireCurrentBudget(),
             );
         } catch (\Throwable $failure) {
             $state->markPessimisticWriteFailed();
@@ -3314,7 +3316,7 @@ final readonly class TwoPhaseCommitter
     ): CheckedGrpcFuture {
         // See prewriteWithRetry(): the rollback's lock-conflict path must
         // respect the same wall-clock deadline as the retry loop (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
         $targetStoreId = null;
 
         return CheckedGrpcFuture::fromRetryableDispatch(

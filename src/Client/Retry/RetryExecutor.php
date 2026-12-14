@@ -145,7 +145,6 @@ final readonly class RetryExecutor
         // an object also makes execute() reentrant.
         $budget = $this->budget ?? $this->newBudget();
         $attempt = 0;
-        $startTimeMs = $budget->startTimeMs();
         $lastError = null;
 
         while (true) {
@@ -177,8 +176,10 @@ final readonly class RetryExecutor
             }
 
             // Enforce wall-clock deadline (if configured) before each attempt.
-            if ($this->deadlineMs > 0) {
-                $this->assertDeadlineNotExhausted($key, $startTimeMs, $attempt, $lastError);
+            // The budget owns the deadline value (issue #859): one source
+            // even for a hand-injected budget.
+            if ($budget->deadlineMs() > 0) {
+                $this->assertDeadlineNotExhausted($key, $budget, $attempt, $lastError);
             }
 
             try {
@@ -384,11 +385,13 @@ final readonly class RetryExecutor
                     // before the next attempt — otherwise a single sleep
                     // (ServerBusy caps at 10 s) can overshoot the configured
                     // wall-clock budget by one full backoff interval.
-                    $remainingMs = $this->remainingDeadlineMs($startTimeMs);
-                    if ($remainingMs <= 0) {
-                        $this->assertDeadlineNotExhausted($key, $startTimeMs, $attempt, $lastError);
+                    if ($budget->isDeadlineExhausted()) {
+                        $this->assertDeadlineNotExhausted($key, $budget, $attempt, $lastError);
                     }
-                    $sleepMs = min($sleepMs, $remainingMs);
+                    $remainingMs = $budget->remainingDeadlineMs();
+                    if ($remainingMs > 0) {
+                        $sleepMs = min($sleepMs, $remainingMs);
+                    }
                     usleep($sleepMs * 1000);
                 }
 
@@ -450,6 +453,28 @@ final readonly class RetryExecutor
         return $this->budget;
     }
 
+    /**
+     * Budget shared by the current logical operation. Unlike
+     * {@see self::currentBudget()}, which returns null for a standalone
+     * executor, this method throws: a caller that sizes RPC or lock waits
+     * from the budget must not silently proceed without a deadline when
+     * the executor was never begun (issue #859). Callers that legitimately
+     * handle both scopes (starting the budget when absent) keep reading
+     * {@see self::currentBudget()}; every other internal caller uses this.
+     *
+     * @throws \LogicException when this executor is standalone.
+     */
+    public function requireCurrentBudget(): RetryBudget
+    {
+        if (!$this->budget instanceof \CrazyGoat\TiKV\Client\Retry\RetryBudget) {
+            throw new \LogicException(
+                'RetryExecutor has no operation budget: call beginOperation() before dispatching fan-out work that reads the remaining deadline',
+            );
+        }
+
+        return $this->budget;
+    }
+
     private function newBudget(): RetryBudget
     {
         return new RetryBudget(
@@ -459,44 +484,29 @@ final readonly class RetryExecutor
     }
 
     /**
-     * Remaining wall-clock budget in ms; PHP_INT_MAX when the deadline is
-     * disabled ($deadlineMs <= 0).
-     */
-    private function remainingDeadlineMs(int $startTimeMs): int
-    {
-        if ($this->deadlineMs <= 0) {
-            return \PHP_INT_MAX;
-        }
-
-        $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
-
-        return $this->deadlineMs - $elapsedMs;
-    }
-
-    /**
      * @throws RetryBudgetExhaustedException when the wall-clock deadline has
      * been reached.
      */
     private function assertDeadlineNotExhausted(
         string $key,
-        int $startTimeMs,
+        RetryBudget $budget,
         int $attempt,
         ?TiKvException $lastError,
     ): void {
-        $elapsedMs = (int) (microtime(true) * 1000) - $startTimeMs;
-        if ($elapsedMs < $this->deadlineMs) {
+        if (!$budget->isDeadlineExhausted()) {
             return;
         }
+        $elapsedMs = $budget->elapsedMs();
         $this->logger->error('Retry deadline exhausted', [
             'key' => $this->keyRedactor->redactKey($key),
             'attempt' => $attempt,
             'elapsedMs' => $elapsedMs,
-            'deadlineMs' => $this->deadlineMs,
+            'deadlineMs' => $budget->deadlineMs(),
         ]);
         throw new RetryBudgetExhaustedException(
             sprintf(
                 'Retry deadline (%d ms) exhausted for key %s',
-                $this->deadlineMs,
+                $budget->deadlineMs(),
                 $this->keyRedactor->redactKey($key),
             ),
             $attempt,
@@ -505,7 +515,6 @@ final readonly class RetryExecutor
             rawKey: $key,
         );
     }
-
     /**
      * Whether an ErrorKind means the CACHED REGION that produced the error may
      * be wrong, i.e. whether the region-cache entry must be dropped.

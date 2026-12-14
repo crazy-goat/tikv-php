@@ -143,7 +143,7 @@ final readonly class TxnReader
         $retryExecutor = $retryExecutor->beginOperation();
         // The same budget bounds lock resolution triggered by a locked key
         // (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
 
         $excludedStore = null;
         $targetStoreId = null;
@@ -736,7 +736,7 @@ final readonly class TxnReader
         $firstKey = $regionKeys[0] ?? '';
         // The same operation budget bounds lock resolution triggered by a
         // locked key in any region of this batch (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
         $targetStoreId = 0;
         // A DataIsNotReady response excludes the lagging replica for the next
         // attempt of its region (issue #421, #815). One excluded store per
@@ -1100,7 +1100,7 @@ final readonly class TxnReader
         $emptyReattempts = 0;
         // The same operation budget bounds lock resolution triggered by a
         // locked key in any page of this scan (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
 
         while (true) {
             // Resolve on the current start key: the sub-range starts inside
@@ -1294,7 +1294,7 @@ final readonly class TxnReader
         $emptyReattempts = 0;
         // The same operation budget bounds lock resolution triggered by a
         // locked key in this sub-range (issue #569).
-        $budget = $retryExecutor->currentBudget();
+        $budget = $retryExecutor->requireCurrentBudget();
 
         while (true) {
             $freshEndKey = '';
