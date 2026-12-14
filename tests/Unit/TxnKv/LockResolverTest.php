@@ -529,8 +529,10 @@ class LockResolverTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->region);
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
 
+        // A zero commit ts alone is NOT a rollback proof (issue #846);
+        // only the explicit TTLExpireRollback action resolves as rolled back.
         $this->mockGrpcCallsAndCaptureResolve(
-            $this->makeCheckTxnStatusResponse(commitVersion: 0),
+            $this->makeCheckTxnStatusResponse(commitVersion: 0, action: Action::TTLExpireRollback),
         );
 
         $resolver = $this->createResolver();
@@ -587,6 +589,58 @@ class LockResolverTest extends TestCase
         $this->assertSame(self::LOCK_TS, (int) $request->getStartVersion());
     }
 
+    /**
+     * Issue #846: a zeroed NoAction status (commit_ts 0, lock_ttl 0, not
+     * final) is undetermined, not a rollback proof — resolveLock must ask
+     * for a retry and must never send KvResolveLock for it.
+     */
+    public function testZeroedNoActionStatusIsUndeterminedAndNeverResolves(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->region);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $this->mockGrpcCallsAndCaptureResolve($this->makeCheckTxnStatusResponse());
+
+        $resolver = $this->createResolver();
+
+        try {
+            $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
+            $this->fail('Expected an undetermined status to request a retry');
+        } catch (TxnRetryableException $e) {
+            $this->assertSame(BackoffType::TxnLock, $e->backoffType);
+            $this->assertStringContainsString('undetermined', $e->getMessage());
+        }
+
+        $this->assertCount(1, $this->checkTxnStatusRequests, 'exactly one KvCheckTxnStatus call');
+        $this->assertSame([], $this->resolveLockRequests, 'an undetermined status must never be resolved as rolled back');
+        $this->assertTrue($resolver->getResolvedLockTracker()->isEmpty());
+    }
+
+    /**
+     * Issue #846: MinCommitTSPushed with a zero lock TTL is undetermined
+     * the same way — the async-commit secondary check does not promote it
+     * to a rollback.
+     */
+    public function testZeroedMinCommitTSPushedStatusIsUndetermined(): void
+    {
+        $this->regionCache->method('getByKey')->willReturn($this->region);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $this->mockGrpcCallsAndCaptureResolve(
+            $this->makeCheckTxnStatusResponse(action: Action::MinCommitTSPushed),
+        );
+
+        $resolver = $this->createResolver();
+
+        try {
+            $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
+            $this->fail('Expected an undetermined status to request a retry');
+        } catch (TxnRetryableException $e) {
+            $this->assertStringContainsString('undetermined', $e->getMessage());
+        }
+
+        $this->assertSame([], $this->resolveLockRequests);
+    }
     public function testResolveLockWithRegionErrorThrows(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->region);
