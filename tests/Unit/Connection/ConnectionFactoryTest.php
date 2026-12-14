@@ -1150,6 +1150,44 @@ class ConnectionFactoryTest extends TestCase
         );
     }
 
+
+    /**
+     * Issue #910: the channel-pool options' canonical home is
+     * options['grpc']; the top-level names stay as aliases for one
+     * release and lose when both are given.
+     */
+    public function testGrpcChannelPoolOptionsAreThreadedThroughToGrpcClient(): void
+    {
+        $grpc = $this->grpcFromFactory(['127.0.0.1:2379'], [
+            'grpc' => ['maxChannels' => 8, 'idleTtlMs' => 30000],
+        ]);
+
+        $this->assertSame(8, $this->grpcProperty($grpc, 'maxChannels'));
+        $this->assertSame(30000, $this->grpcProperty($grpc, 'idleTtlMs'));
+    }
+
+    public function testGrpcChannelPoolOptionsWinOverTheTopLevelAliases(): void
+    {
+        $grpc = $this->grpcFromFactory(['127.0.0.1:2379'], [
+            'maxChannels' => 8,
+            'idleTtlMs' => 30000,
+            'grpc' => ['maxChannels' => 16, 'idleTtlMs' => 60000],
+        ]);
+
+        $this->assertSame(16, $this->grpcProperty($grpc, 'maxChannels'));
+        $this->assertSame(60000, $this->grpcProperty($grpc, 'idleTtlMs'));
+    }
+
+    public function testGrpcChannelPoolOptionsRejectNonPositiveValues(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("options['grpc'][maxChannels] must be an int >= 1");
+
+        ConnectionFactory::create(
+            ['127.0.0.1:2379'],
+            options: ['grpc' => ['maxChannels' => 0]],
+        );
+    }
     public function testIdleTtlMsDefaultsToGrpcClientDefault(): void
     {
         $grpc = $this->grpcFromFactory(['127.0.0.1:2379']);

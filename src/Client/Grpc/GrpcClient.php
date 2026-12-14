@@ -246,10 +246,13 @@ final class GrpcClient implements GrpcClientInterface
      *                        warning level — raise the cap when the log shows up, it
      *                        means the workload touches more stores than the cap
      *                        allows. Both `RawKvClient::create()` and
-     *                        `TxnKvClient::create()` forward `options['maxChannels']`
-     *                        and `options['idleTtlMs']` to this constructor, so the
-     *                        pool is sized through `create()` like any other transport
-     *                        option. Must be >= 1.
+     *                        `TxnKvClient::create()` forward
+     *                        `options['grpc']['maxChannels']` and
+     *                        `options['grpc']['idleTtlMs']` to this constructor
+     *                        (the top-level names remain as aliases for one
+     *                        release, issue #910), so the pool is sized through
+     *                        `create()` like any other transport option.
+     *                        Must be >= 1.
      * @param int $idleTtlMs Idle time (ms) after which an unused channel is
      *                       evicted (default 10 minutes). A channel that is
      *                       evicted is reopened on the next request. Idle

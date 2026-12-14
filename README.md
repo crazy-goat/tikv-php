@@ -1139,8 +1139,8 @@ reference, with the defaults, is in [Configuration](docs/configuration.md).
 | `batchCommands` | RawKV experimental RPC multiplexing over the `BatchCommands` stream |
 | `resourceGroup` / `resourceGroupTag` | Resource-control attribution — the resource group and opaque tag sent on every request's `Context` ([Resource Control](docs/configuration.md#resource-control-resource-groups)) |
 | `apiVersion` / `keyspace` | API V2 with a named keyspace |
-| `grpc` | gRPC channel arguments — message sizes, keepalive, compression and the HTTP/2 window size |
-| `maxChannels` / `idleTtlMs` | The channel pool — how many gRPC channels the transport keeps open and after how long an unused one is evicted ([Channel Pool](docs/configuration.md#channel-pool-maxchannels-idlettlms)) |
+| `grpc` | gRPC channel arguments — message sizes, keepalive, compression, the HTTP/2 window size and the channel pool (`maxChannels` / `idleTtlMs` entries — how many channels the transport keeps open and after how long an unused one is evicted; [Channel Pool](docs/configuration.md#channel-pool-maxchannels-idlettlms)) |
+| `maxChannels` / `idleTtlMs` | Deprecated top-level aliases of the `grpc` channel-pool entries — accepted for one release; the `grpc` values win when both are given ([Channel Pool](docs/configuration.md#channel-pool-maxchannels-idlettlms)) |
 | `grpcClient` | A transport the application built — the client uses it as it is and never closes it ([Sharing One Transport](docs/configuration.md#sharing-one-transport-between-clients)) |
 | `tsoPoolSize` / `lowResTimestampMaxStalenessMs` | TSO batching and the low-resolution timestamp cache of the TxnKV timestamp oracle |
 | `expectedClusterId` | The PD cluster ID every PD/TSO response must report when set — a mismatch or a missing cluster-ID header throws instead of adopting the server's value ([Cluster Identity Verification](docs/configuration.md#cluster-identity-verification-issue-308-sec-05)) |
@@ -1308,8 +1308,10 @@ $options = [
         // Or inline PEM: caCertPem, clientCertPem, clientKeyPem
     ],
     'allowInsecure' => false,     // Fail closed: refuse a plaintext channel
-    'maxChannels' => 64,          // Open gRPC channels kept at the same time
-    'idleTtlMs' => 600000,        // Idle time before an unused channel is evicted
+    'grpc' => [
+        'maxChannels' => 64,      // Open gRPC channels kept at the same time
+        'idleTtlMs' => 600000,    // Idle time before an unused channel is evicted
+    ],
 
     // Slow-operation logging (opt-in): a PSR-3 warning is logged when an
     // operation takes longer than its threshold (milliseconds). Without this

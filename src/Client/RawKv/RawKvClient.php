@@ -356,8 +356,10 @@ final class RawKvClient
      * @param array<string, mixed> $options Client options. Besides the
      *        RawKV-specific ones, the shared transport options are accepted:
      *        'tls' (TLS configuration), 'allowInsecure' (fail-closed TLS,
-     *        default true), 'maxChannels' and 'idleTtlMs' (channel pool),
-     *        'grpc' (gRPC channel arguments) and 'grpcClient' (a transport
+     *        default true), 'grpc' (gRPC channel arguments, including
+     *        the channel pool 'maxChannels' / 'idleTtlMs' — the top-level
+     *        names remain as aliases for one release, issue #910) and
+     *        'grpcClient' (a transport
      *        built by the application — the client uses it and never closes
      *        it, so one transport can be shared with other clients).
      *        'retryClassifier' (a callable `TiKvException -> RetryVerdict`,
