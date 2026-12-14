@@ -4830,7 +4830,7 @@ class TransactionTest extends TestCase
         // batchResolveRegions(): PD then serves the new layout.
         $scanCalls = 0;
         $this->pdClient->method('scanRegions')->willReturnCallback(
-            function () use (&$scanCalls, $region1, $stale, $left, $right): array {
+            function () use (&$scanCalls, $region1, $left, $right): array {
                 $scanCalls++;
 
                 return [$region1, $left, $right];
