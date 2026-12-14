@@ -142,13 +142,13 @@ final class KeyOrderComparisonRule implements Rule
     private function checkSortCall(FuncCall $node, Scope $scope): array
     {
         $function = KeyOrderComparisonHeuristic::sortFunctionName($node);
-        if ($function !== 'sort' && $function !== 'ksort' && $function !== 'usort') {
+        if (!in_array($function, ['sort', 'ksort', 'usort'], true)) {
             return [];
         }
 
         $args = $node->getArgs();
         $arrayArg = KeyOrderComparisonHeuristic::argumentAt($args, 0, 'array');
-        if ($arrayArg === null) {
+        if (!$arrayArg instanceof \PhpParser\Node\Arg) {
             return [];
         }
 
@@ -171,7 +171,7 @@ final class KeyOrderComparisonRule implements Rule
                 . 'CrazyGoat\TiKV\Client\Util\KeyOrder::cmp() instead (issue #900).';
         } else {
             $flagsArg = KeyOrderComparisonHeuristic::argumentAt($args, 1, 'flags');
-            if ($flagsArg !== null && KeyOrderComparisonHeuristic::isSortStringFlag($flagsArg->value)) {
+            if ($flagsArg instanceof \PhpParser\Node\Arg && KeyOrderComparisonHeuristic::isSortStringFlag($flagsArg->value)) {
                 return [];
             }
 

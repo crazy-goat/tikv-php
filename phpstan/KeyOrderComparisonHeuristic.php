@@ -156,7 +156,7 @@ final class KeyOrderComparisonHeuristic
      */
     public static function usortComparatorUsesSpaceship(?Node\Arg $arg): bool
     {
-        if ($arg === null) {
+        if (!$arg instanceof \PhpParser\Node\Arg) {
             return false;
         }
 

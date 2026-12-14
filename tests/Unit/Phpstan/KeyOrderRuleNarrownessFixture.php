@@ -68,7 +68,7 @@ final class KeyOrderRuleNarrownessFixture
      */
     public static function usortsKeysWithKeyOrderComparator(array $keys): void
     {
-        usort($keys, static fn(string $a, string $b): int => KeyOrder::cmp($a, $b));
+        usort($keys, KeyOrder::cmp(...));
     }
 
     /**
