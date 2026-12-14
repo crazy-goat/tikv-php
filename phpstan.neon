@@ -29,6 +29,13 @@ parameters:
             identifier: tikv.keyOrder.relationOnStrings
             path: tests/Unit/Phpstan/KeyOrderRuleFixture.php
             reportUnmatched: true
+        # Same pin for the sort()/ksort()/usort() check (issue #900): a
+        # separate identifier so breaking the sort detection fails with
+        # ignore.unmatched even while the comparison check still fires.
+        -
+            identifier: tikv.keyOrder.sortWithoutSortString
+            path: tests/Unit/Phpstan/KeyOrderRuleFixture.php
+            reportUnmatched: true
         # The fixture compares '20' < '100' to document that PHP reads the two
         # as the numbers 20 and 100, which phpstan's own constant folding
         # concludes for itself. reportUnmatched is off here (unlike the entry

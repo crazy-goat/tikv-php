@@ -44,7 +44,7 @@ final class BatchCommandsMultiplexerTest extends TestCase
         self::assertSame([], $outcome->fallbackKeys);
         // Keyed correlation — wire order may differ from entry order.
         $responseKeys = array_keys($outcome->responses);
-        sort($responseKeys);
+        sort($responseKeys, SORT_STRING);
         self::assertSame(['a', 'b', 'c'], $responseKeys);
     }
 
@@ -111,7 +111,7 @@ final class BatchCommandsMultiplexerTest extends TestCase
         self::assertSame(['no'], array_keys($outcome->fallbackKeys));
         // Keyed correlation — wire order may differ from entry order.
         $responseKeys = array_keys($outcome->responses);
-        sort($responseKeys);
+        sort($responseKeys, SORT_STRING);
         self::assertSame(['ok', 'put'], $responseKeys);
         self::assertCount(1, $fake->exchanges);
         self::assertCount(2, $fake->exchanges[0]['ids']);

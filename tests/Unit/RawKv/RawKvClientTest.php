@@ -2259,7 +2259,8 @@ class RawKvClientTest extends TestCase
             self::assertInstanceOf(RawDeleteRangeRequest::class, $request);
             $ranges[] = [(string) $request->getStartKey(), (string) $request->getEndKey()];
         }
-        sort($ranges);
+        // Ranges are [start, end] pairs: order bytewise by start key.
+        usort($ranges, static fn(array $a, array $b): int => KeyOrder::cmp($a[0], $b[0]));
         $this->assertSame(['00', '01'], $ranges[0]);
         $this->assertSame(['39', ''], $ranges[39]);
     }

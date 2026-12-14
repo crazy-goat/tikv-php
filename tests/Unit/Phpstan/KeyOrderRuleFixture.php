@@ -63,4 +63,45 @@ final class KeyOrderRuleFixture
     {
         return '20' < '100';
     }
+
+    /**
+     * sort() on a key array without SORT_STRING (issue #900).
+     *
+     * @param string[] $keys
+     */
+    public static function sortsKeysWithoutFlag(array $keys): void
+    {
+        sort($keys);
+    }
+
+    /**
+     * ksort() on a key-value map without SORT_STRING (issue #900).
+     *
+     * @param array<string, string> $keyValuePairs
+     */
+    public static function ksortsKeyValuePairsWithoutFlag(array $keyValuePairs): void
+    {
+        ksort($keyValuePairs);
+    }
+
+    /**
+     * sort() with an explicit non-string flag still orders numerically
+     * (issue #900).
+     *
+     * @param string[] $keys
+     */
+    public static function sortsKeysWithRegularFlag(array $keys): void
+    {
+        sort($keys, SORT_REGULAR);
+    }
+
+    /**
+     * usort() with a raw spaceship comparator (issue #900).
+     *
+     * @param string[] $keys
+     */
+    public static function usortsKeysWithSpaceshipComparator(array $keys): void
+    {
+        usort($keys, static fn(string $a, string $b): int => $a <=> $b);
+    }
 }

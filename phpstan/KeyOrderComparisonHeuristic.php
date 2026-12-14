@@ -6,6 +6,7 @@ namespace CrazyGoat\TiKV\Phpstan;
 
 use PhpParser\Node;
 use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\BinaryOp\Spaceship;
 use PhpParser\Node\Expr\ConstFetch;
 use PhpParser\Node\Expr\PropertyFetch;
 use PhpParser\Node\Expr\Variable;
@@ -84,6 +85,110 @@ final class KeyOrderComparisonHeuristic
         return $expr instanceof String_ || $expr instanceof ConstFetch;
     }
 
+
+    /**
+     * PHPStan error identifier for a key-array sort without `SORT_STRING`
+     * (issue #900). Separate from {@see self::IDENTIFIER} so the fixture's
+     * `reportUnmatched` pin covers the sort check on its own: breaking the
+     * comparison check must not silence a broken sort check.
+     */
+    public const SORT_IDENTIFIER = 'tikv.keyOrder.sortWithoutSortString';
+
+    /**
+     * Normalised short name of a plain function call (`sort`, `ksort`,
+     * `usort`, …), or null for variable/dynamic calls. Fully qualified
+     * `\sort()` and namespaced fallbacks both normalise to `sort`.
+     */
+    public static function sortFunctionName(Expr\FuncCall $node): ?string
+    {
+        if (!$node->name instanceof Node\Name) {
+            return null;
+        }
+
+        $code = strtolower($node->name->toCodeString());
+        $separator = strrpos($code, '\\');
+
+        return $separator === false ? $code : substr($code, $separator + 1);
+    }
+
+    /**
+     * The argument at a position, honouring named arguments (`flags:` on
+     * sort/ksort, `value_compare_func:` on usort).
+     *
+     * @param array<int, Node\Arg>|array<string, Node\Arg> $args
+     */
+    public static function argumentAt(array $args, int $position, string $name): ?Node\Arg
+    {
+        $positional = 0;
+        foreach ($args as $arg) {
+            if ($arg->name !== null) {
+                if ($arg->name->name === $name) {
+                    return $arg;
+                }
+                continue;
+            }
+            if ($positional === $position) {
+                return $arg;
+            }
+            ++$positional;
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the expression is exactly the `SORT_STRING` constant fetch.
+     * A wider expression (`SORT_STRING | SORT_FLAG_CASE`, a variable) is
+     * not bytewise `strcmp` ordering, so it does not count.
+     */
+    public static function isSortStringFlag(Expr $expr): bool
+    {
+        return $expr instanceof ConstFetch
+            && strcasecmp(ltrim($expr->name->toCodeString(), '\\'), 'SORT_STRING') === 0;
+    }
+
+    /**
+     * Whether a `usort()` comparator orders by a raw spaceship comparison
+     * (`$a <=> $b`), which compares numeric strings numerically. A
+     * comparator delegating to `KeyOrder` contains no spaceship and stays
+     * quiet; relational operators inside a comparator are the BinaryOp
+     * check's job when their operands are key-like.
+     */
+    public static function usortComparatorUsesSpaceship(?Node\Arg $arg): bool
+    {
+        if ($arg === null) {
+            return false;
+        }
+
+        $comparator = $arg->value;
+        if (!$comparator instanceof Expr\Closure && !$comparator instanceof Expr\ArrowFunction) {
+            return false;
+        }
+
+        return self::containsSpaceship($comparator);
+    }
+
+    private static function containsSpaceship(Node $node): bool
+    {
+        if ($node instanceof Expr\BinaryOp\Spaceship) {
+            return true;
+        }
+
+        foreach ($node->getSubNodeNames() as $name) {
+            $sub = $node->{$name};
+            if (is_array($sub)) {
+                foreach ($sub as $item) {
+                    if ($item instanceof Node && self::containsSpaceship($item)) {
+                        return true;
+                    }
+                }
+            } elseif ($sub instanceof Node && self::containsSpaceship($sub)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
     /**
      * The `KeyOrder` method expressing the same ordering as the operator.
      *
