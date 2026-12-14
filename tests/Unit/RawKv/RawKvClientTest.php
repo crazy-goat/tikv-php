@@ -3488,6 +3488,49 @@ class RawKvClientTest extends TestCase
         }
     }
 
+    /**
+     * Issue #853: a CAS answered with `errorpb.UndeterminedResult` must
+     * not be retried as a routine region miss — the server may have
+     * applied the swap, and re-sending a CAS against the new state
+     * reports a false failure. Exactly one RPC goes out and the caller
+     * gets a CasIndeterminateException with the RegionException kept as
+     * `previous`.
+     */
+    public function testCompareAndSwapDoesNotRetryOnUndeterminedResult(): void
+    {
+        $this->client->setAtomicForCAS(true);
+
+        $this->regionCache->method('getByKey')->willReturn(null);
+        $this->regionCache->method('put');
+        $this->pdClient->method('getRegion')->willReturn($this->defaultRegion());
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $error = new Error();
+        $error->setUndeterminedResult(new \CrazyGoat\Proto\Errorpb\UndeterminedResult());
+        $response = new RawCASResponse();
+        $response->setRegionError($error);
+
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => $response,
+                default => throw new \RuntimeException("Unexpected method: $method")
+            });
+
+        try {
+            $this->client->compareAndSwap('key', 'old', 'new');
+            self::fail('Expected CasIndeterminateException');
+        } catch (CasIndeterminateException $e) {
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(\CrazyGoat\TiKV\Client\Exception\RegionException::class, $previous);
+            self::assertSame(
+                \CrazyGoat\TiKV\Client\Retry\ErrorKind::UndeterminedResult,
+                $previous->errorKind,
+            );
+            self::assertStringContainsString('UndeterminedResult', $e->getMessage());
+            self::assertStringContainsString('indeterminate', $e->getMessage());
+        }
+    }
     public function testCompareAndSwapDefinitiveTransportFailureBeforeTheWriteStaysGrpcException(): void
     {
         $this->client->setAtomicForCAS(true);

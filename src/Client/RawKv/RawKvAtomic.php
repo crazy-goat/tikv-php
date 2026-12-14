@@ -21,6 +21,7 @@ use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
+use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
@@ -154,7 +155,30 @@ final readonly class RawKvAtomic
                 );
             }
             /** @var RawCASResponse $response */
-            RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
+            try {
+                RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
+            } catch (RegionException $e) {
+                if ($e->errorKind === ErrorKind::UndeterminedResult) {
+                    // The region error reports an unknown outcome: the
+                    // server may have applied the swap and lost which way
+                    // it went. A CAS is not idempotent, so re-sending it
+                    // (the classifier's plain RegionMiss retry) could
+                    // report a false failure against the new state. Surface
+                    // the indeterminate outcome instead (issue #853), with
+                    // the RegionException preserved as `previous`.
+                    throw new CasIndeterminateException(
+                        sprintf(
+                            'RawCompareAndSwap was answered with UndeterminedResult for key %s;'
+                            . ' the swap outcome is indeterminate. Re-read the key to'
+                            . ' determine whether the write was applied',
+                            $this->keyRedactor->redactKey($key),
+                        ),
+                        $e,
+                    );
+                }
+
+                throw $e;
+            }
 
             $error = $response->getError();
             if ($error !== '') {

@@ -395,9 +395,10 @@ deadline exceeded or a connection reset reaches the caller **unretried** and
 typed as an unknown outcome. Region errors (`NotLeader`, `EpochNotMatch`, …)
 are different: they are rejected before the write is proposed, so the client
 still retries them automatically. The one exception is `UndeterminedResult`:
-it by definition reports an unknown outcome, yet is still classified as
-retryable today — a known limitation of the current classifier, not changed
-here. A transport failure **before** the request is sent (PD unreachable while
+it reports an unknown outcome, so since issue #853 a CAS answered with it
+surfaces as `CasIndeterminateException` (with the `RegionException` as
+`getPrevious()`) and is never retried. Other operations keep the bounded
+`RegionMiss` retry for this kind. A transport failure **before** the request is sent (PD unreachable while
 resolving the region or store) is definitive
 and stays a plain `GrpcException`; it must not be mistaken for an
 indeterminate swap. The same is true of an application-level gRPC rejection
