@@ -48,7 +48,8 @@ final class RetryBudget
 
     /**
      * Wall-clock milliseconds elapsed since the operation started, or 0
-     * when the deadline is disabled (no start was recorded). The single
+     * when no start was recorded (the disabled-deadline shape
+     * newBudget() produces). The single
      * home of the elapsed-time formula (issue #859); RetryExecutor reads
      * its deadline checks from here instead of recomputing.
      */

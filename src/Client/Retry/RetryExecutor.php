@@ -176,7 +176,9 @@ final readonly class RetryExecutor
             }
 
             // Enforce wall-clock deadline (if configured) before each attempt.
-            if ($this->deadlineMs > 0) {
+            // The budget owns the deadline value (issue #859): one source
+            // even for a hand-injected budget.
+            if ($budget->deadlineMs() > 0) {
                 $this->assertDeadlineNotExhausted($key, $budget, $attempt, $lastError);
             }
 
