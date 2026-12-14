@@ -795,13 +795,9 @@ final readonly class RawKvBatch
                     $innerTargets[] = $subTarget;
                 }
 
-                // Cancellation limitation (pre-existing, tracked separately
-                // from #183): this synthetic waiter merges the per-sub-region
-                // GrpcFutures, but fromCallable() exposes no single inner
-                // future, so cancelAll() cannot reach them. A retry triggered
-                // by one sub-response's region error therefore leaves the
-                // other sub-futures in flight. Rare (multi-region recovery
-                // path only); do not restructure here.
+                // The waiter's per-sub-region GrpcFutures ride along as its
+                // inners (issue #655), so cancelAll() reaches every send
+                // still in flight when a sibling fails.
                 $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): array {
                     $collected = [];
                     foreach ($innerFutures as $index => $future) {
@@ -826,7 +822,7 @@ final readonly class RawKvBatch
                     return $collected;
                 };
                 return $this->wrapWithLogging(
-                    CheckedGrpcFuture::fromCallable($waiter),
+                    CheckedGrpcFuture::fromCallable($waiter, $innerFutures),
                     SlowLogOperation::BatchRead,
                     $key,
                 );
@@ -927,9 +923,8 @@ final readonly class RawKvBatch
                     $innerTargets[] = $subTarget;
                 }
 
-                // Cancellation limitation (pre-existing, tracked separately
-                // from #183): cancelAll() cannot reach the per-sub-region
-                // GrpcFutures merged by this synthetic waiter — see batchGet.
+                // The waiter's per-sub-region GrpcFutures ride along as its
+                // inners (issue #655) — see batchGet.
                 $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): Message {
                     foreach ($innerFutures as $index => $future) {
                         // See batchGet: report the failing sub-future's store.
@@ -942,7 +937,7 @@ final readonly class RawKvBatch
                     return new RawBatchPutResponse();
                 };
                 return $this->wrapWithLogging(
-                    CheckedGrpcFuture::fromCallable($waiter),
+                    CheckedGrpcFuture::fromCallable($waiter, $innerFutures),
                     SlowLogOperation::BatchWrite,
                     $firstKey,
                 );
@@ -1030,9 +1025,8 @@ final readonly class RawKvBatch
                     $innerTargets[] = $subTarget;
                 }
 
-                // Cancellation limitation (pre-existing, tracked separately
-                // from #183): cancelAll() cannot reach the per-sub-region
-                // GrpcFutures merged by this synthetic waiter — see batchGet.
+                // The waiter's per-sub-region GrpcFutures ride along as its
+                // inners (issue #655) — see batchGet.
                 $waiter = function () use ($innerFutures, $innerTargets, &$targetStoreId): Message {
                     foreach ($innerFutures as $index => $future) {
                         // See batchGet: report the failing sub-future's store.
@@ -1045,7 +1039,7 @@ final readonly class RawKvBatch
                     return new RawBatchDeleteResponse();
                 };
                 return $this->wrapWithLogging(
-                    CheckedGrpcFuture::fromCallable($waiter),
+                    CheckedGrpcFuture::fromCallable($waiter, $innerFutures),
                     SlowLogOperation::BatchWrite,
                     $key,
                 );
@@ -1092,8 +1086,9 @@ final readonly class RawKvBatch
             },
             // Keep the wrapped future's cancellation semantics reachable
             // instead of degrading it to a synthetic future (issue #183
-            // review): a timed-out batch sub-future can still be cancelled.
-            $inner->inner(),
+            // review, completed by #655): a timed-out batch sub-future can
+            // still be cancelled — all of its inners, not just the first.
+            $inner->inners(),
         );
     }
 

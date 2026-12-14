@@ -1970,7 +1970,7 @@ final readonly class TwoPhaseCommitter
 
                 return null;
             }
-        }, $future->inner());
+        }, static fn(): array => $future->inners());
     }
 
     /**

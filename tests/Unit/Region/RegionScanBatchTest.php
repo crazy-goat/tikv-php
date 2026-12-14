@@ -33,10 +33,15 @@ final class RegionScanBatchTest extends TestCase
         );
     }
 
-    public function testForRowBudgetNeverRequestsZeroRegions(): void
+    public function testForRowBudgetNeverRequestsFewerThanTheFloor(): void
     {
-        $this->assertSame(1, RegionScanBatch::forRowBudget(0));
-        $this->assertSame(1, RegionScanBatch::forRowBudget(-5));
+        // Issue #674: the floor is four regions, so even a degenerate
+        // budget asks for a small batch instead of one region per call.
+        $this->assertSame(4, RegionScanBatch::forRowBudget(0));
+        $this->assertSame(4, RegionScanBatch::forRowBudget(-5));
+        $this->assertSame(4, RegionScanBatch::forRowBudget(1));
+        $this->assertSame(4, RegionScanBatch::forRowBudget(3));
+        $this->assertSame(5, RegionScanBatch::forRowBudget(5));
     }
 
     public function testForRowBudgetIsCappedAtTheBatchCeiling(): void

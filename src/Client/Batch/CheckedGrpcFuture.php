@@ -11,6 +11,7 @@ use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use Google\Protobuf\Internal\Message;
+use Throwable;
 
 /**
  * Lazy region-error-checking wrapper for the dispatch phase of a batch
@@ -56,16 +57,19 @@ final readonly class CheckedGrpcFuture
      *                                          batchScan fan-out, or the
      *                                          collected key => value map
      *                                          for a batch get)
-     * @param bool               $hasInnerFuture True if there is a single
-     *                                          underlying {@see GrpcFuture}
-     *                                          that exposes cancel/isCompleted
-     *                                          semantics; false for synthetic
-     *                                          or no-op transporters.
+     * @param list<GrpcFuture>   $inners
+     * @param null|callable(): list<GrpcFuture> $innersProvider Live inner
+     *        futures for a retryable dispatch (issue #655): consulted on
+     *        every access so cancel/isCompleted follow the current attempt.
+     * @param null|object $doneState Shared flag object with a public bool
+     *        $done, flipped when the waiter ran (synthetic futures have no
+     *        inner future to ask, issue #655).
      */
     private function __construct(
-        private mixed $inner,
-        private bool $hasInnerFuture,
+        private array $inners,
+        private mixed $innersProvider,
         private mixed $waiter,
+        private mixed $doneState = null,
     ) {}
 
     /**
@@ -75,8 +79,8 @@ final readonly class CheckedGrpcFuture
     public static function fromGrpcFuture(GrpcFuture $future): self
     {
         return new self(
-            inner: $future,
-            hasInnerFuture: true,
+            inners: [$future],
+            innersProvider: null,
             waiter: static function () use ($future): Message {
                 $response = $future->wait();
                 RegionErrorHandler::check($response);
@@ -103,8 +107,8 @@ final readonly class CheckedGrpcFuture
     public static function fromBatchGetFuture(GrpcFuture $future): self
     {
         return new self(
-            inner: $future,
-            hasInnerFuture: true,
+            inners: [$future],
+            innersProvider: null,
             waiter: static function () use ($future): array {
                 $response = $future->wait();
                 assert($response instanceof RawBatchGetResponse);
@@ -121,23 +125,40 @@ final readonly class CheckedGrpcFuture
      * plain-PHP row array during the wait, so any fully-resolved value is
      * accepted — the executor passes it through untouched.
      *
-     * An optional $inner future can be supplied when the callable merely
-     * decorates one real gRPC send (e.g. the slow-log timing wrapper).
-     * Keeping the underlying future reachable restores `cancel()` /
-     * `isCompleted()` semantics for the decorator instead of degrading it to
-     * a synthetic future with no cancellation ability. Backward compatible:
-     * existing one-argument call sites keep the synthetic behaviour.
+     * The underlying in-flight futures can be supplied when the callable
+     * decorates one real gRPC send (e.g. the slow-log timing wrapper) or
+     * merges several sends (the multi-region re-split waiters). Keeping them
+     * reachable restores `cancel()` / `isCompleted()` semantics instead of
+     * degrading the wrapper to a synthetic future that `cancelAll()` cannot
+     * reach (issue #655). Backward compatible: existing one-argument call
+     * sites keep the synthetic behaviour — they just no longer report
+     * `isCompleted() === true` while their waiter has not run.
      *
      * @param callable(): mixed $waiter
-     * @param GrpcFuture|null   $inner  Underlying future for cancel/isCompleted,
-     *                                  or null when the callable is synthetic.
+     * @param GrpcFuture|list<GrpcFuture>|null|(Closure(): list<GrpcFuture>) $inner
+     *        Underlying future(s) for cancel/isCompleted: a future, a list,
+     *        a live provider (for wrappers around a retryable dispatch,
+     *        whose current attempt's futures change — issue #655 review),
+     *        or null when the callable is synthetic.
      */
-    public static function fromCallable(callable $waiter, ?GrpcFuture $inner = null): self
+    public static function fromCallable(callable $waiter, GrpcFuture|array|Closure|null $inner = null): self
     {
+        $done = new class {
+            public bool $done = false;
+        };
+        $run = Closure::fromCallable($waiter);
+
         return new self(
-            inner: $inner,
-            hasInnerFuture: $inner instanceof GrpcFuture,
-            waiter: Closure::fromCallable($waiter),
+            inners: $inner instanceof GrpcFuture ? [$inner] : (is_array($inner) ? $inner : []),
+            innersProvider: $inner instanceof Closure ? $inner : null,
+            waiter: static function () use ($run, $done): mixed {
+                try {
+                    return $run();
+                } finally {
+                    $done->done = true;
+                }
+            },
+            doneState: $done,
         );
     }
 
@@ -187,7 +208,18 @@ final readonly class CheckedGrpcFuture
             $eagerError = $e;
         }
 
-        $firstInner = $first?->inner();
+        // The carried futures follow the current attempt (issue #655):
+        // the holder is replaced on every dispatch, so cancel() reaches
+        // the attempt actually in flight, not the eager first one.
+        $holder = new class {
+            /** @var list<GrpcFuture> */
+            public array $inners = [];
+            public bool $done = false;
+        };
+        if ($first instanceof self) {
+            $holder->inners = $first->inners();
+        }
+
         $firstDispatchPending = true;
 
         $operation = static function () use (
@@ -195,9 +227,22 @@ final readonly class CheckedGrpcFuture
             $dispatch,
             $first,
             $eagerError,
+            $holder,
         ): mixed {
             if (!$firstDispatchPending) {
-                return $dispatch()->waitForExecutor();
+                $attempt = $dispatch();
+                // Cancel the previous attempt's still-in-flight sends
+                // before dropping them: a multi-send attempt that failed
+                // on a sibling can leave sends running that the holder
+                // swap would otherwise orphan until their deadlines
+                // (issue #655 review).
+                foreach ($holder->inners as $previous) {
+                    if (!$previous->isCompleted()) {
+                        $previous->cancel();
+                    }
+                }
+                $holder->inners = $attempt->inners();
+                return $attempt->waitForExecutor();
             }
             $firstDispatchPending = false;
 
@@ -211,27 +256,55 @@ final readonly class CheckedGrpcFuture
         };
 
         return new self(
-            inner: $firstInner,
-            hasInnerFuture: $firstInner instanceof GrpcFuture,
-            waiter: static fn(): mixed => $retryExecutor->execute(
+            inners: [],
+            innersProvider: static fn(): array => $holder->inners,
+            waiter: static function () use (
+                $retryExecutor,
                 $key,
                 $operation,
                 $classifier,
                 $targetStoreId,
-            ),
+                $holder,
+            ): mixed {
+                try {
+                    return $retryExecutor->execute(
+                        $key,
+                        $operation,
+                        $classifier,
+                        $targetStoreId,
+                    );
+                } finally {
+                    $holder->done = true;
+                }
+            },
+            doneState: $holder,
         );
     }
 
     /**
-     * Underlying gRPC future, when present. Exposed so the executor can
-     * route cancellation correctly without bypassing the region-error check.
+     * First underlying gRPC future, when one is carried. Kept for callers
+     * that decorate a single send; multi-send wrappers use
+     * {@see self::inners()}.
      */
     public function inner(): ?GrpcFuture
     {
-        if ($this->hasInnerFuture && $this->inner instanceof GrpcFuture) {
-            return $this->inner;
+        $inners = $this->inners();
+        return $inners[0] ?? null;
+    }
+
+    /**
+     * Every underlying in-flight gRPC future this wrapper currently carries
+     * (for a retryable dispatch: the current attempt's). Empty for a purely
+     * synthetic waiter.
+     *
+     * @return list<GrpcFuture>
+     */
+    public function inners(): array
+    {
+        if ($this->innersProvider instanceof Closure) {
+            return ($this->innersProvider)();
         }
-        return null;
+        return $this->inners;
     }
 
     /**
@@ -250,22 +323,49 @@ final readonly class CheckedGrpcFuture
 
     public function isCompleted(): bool
     {
-        // Synthetic callables (fromCallable without an inner GrpcFuture)
-        // never perform I/O, so they are vacuously "completed" for the
-        // purpose of duplicate-cancellation guards.
-        if (!$this->hasInnerFuture) {
+        // A waiter that already ran is done, even when sends it chose not
+        // to await (early limit break, sibling failure) are still in
+        // flight — those remain reachable through cancel().
+        if (is_object($this->doneState) && ($this->doneState->done ?? false)) {
             return true;
         }
-        return $this->inner instanceof GrpcFuture && $this->inner->isCompleted();
+        $inners = $this->inners();
+        if ($inners === []) {
+            // A synthetic waiter that has not run yet is not completed:
+            // reporting true here used to tell duplicate-cancellation
+            // guards that work still doing I/O was already done (#655).
+            // Once the waiter ran (successfully or not) it is done.
+            $state = $this->doneState;
+
+            return is_object($state) && property_exists($state, 'done') && $state->done === true;
+        }
+        foreach ($inners as $inner) {
+            if (!$inner->isCompleted()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
-     * Cancel the underlying gRPC future, if any. Best-effort: never throws.
+     * Cancel every still-in-flight underlying gRPC future. Best-effort:
+     * never throws.
      */
     public function cancel(): void
     {
-        if ($this->hasInnerFuture && $this->inner instanceof GrpcFuture && !$this->inner->isCompleted()) {
-            $this->inner->cancel();
+        $state = $this->doneState;
+        if (is_object($state) && property_exists($state, 'done')) {
+            $state->done = true;
+        }
+        foreach ($this->inners() as $inner) {
+            try {
+                if (!$inner->isCompleted()) {
+                    $inner->cancel();
+                }
+            } catch (Throwable) {
+                // Best-effort by contract: cancellation during shutdown
+                // must never mask the failure that triggered it.
+            }
         }
     }
 }

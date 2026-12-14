@@ -362,7 +362,12 @@ final readonly class TxnReader
         $clipper = new RegionRangeClipper();
 
         if ($reverse) {
-            foreach ($this->reverseRegionBatches($startKey, $endKey, $batchSize) as $segments) {
+            // No four-region floor here (issue #674): the reverse walk
+            // resolves regions one by one from the top, so a wider batch
+            // saves no PD round trip. reverseRegionBatches() already
+            // clips each region at the cursor (issue #673).
+            $reverseBatchSize = max(1, min($limit, RegionScanBatch::MAX_REGIONS));
+            foreach ($this->reverseRegionBatches($startKey, $endKey, $reverseBatchSize) as $segments) {
                 foreach ($segments as [, $scanStart, $scanEnd]) {
                     $regionResults = $this->executeScanForRegion(
                         $scanStart,
@@ -840,7 +845,15 @@ final readonly class TxnReader
                     return $merged;
                 };
 
-                return CheckedGrpcFuture::fromCallable($waiter);
+                // Carry every sub-send's in-flight future (issue #655) so a
+                // failed batch cancels the sends still running.
+                return CheckedGrpcFuture::fromCallable(
+                    $waiter,
+                    array_merge(...array_map(
+                        static fn(CheckedGrpcFuture $future): array => $future->inners(),
+                        $innerFutures,
+                    )),
+                );
             },
             $retryExecutor,
             $firstKey,

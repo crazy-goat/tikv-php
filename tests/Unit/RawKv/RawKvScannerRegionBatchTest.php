@@ -50,6 +50,9 @@ final class RawKvScannerRegionBatchTest extends TestCase
     /** @var list<array{0: string, 1: string, 2: int}> the recorded scanRegions() calls */
     private array $scanRegionsCalls = [];
 
+    /** Regions below this index answer scans with no rows (issue #674). */
+    private int $emptyUntilIndex = -1;
+
     /**
      * Per-call region answers, overriding the generic one. A test seam for
      * the layouts PD does not produce on its own (a merged region).
@@ -65,6 +68,7 @@ final class RawKvScannerRegionBatchTest extends TestCase
         $this->regionCache = $this->createMock(RegionCacheInterface::class);
         $this->scanRegionsCalls = [];
         $this->regionBatchAnswers = null;
+        $this->emptyUntilIndex = -1;
 
         $store = new Store();
         $store->setId(1);
@@ -208,7 +212,7 @@ final class RawKvScannerRegionBatchTest extends TestCase
         $resolutionKey = $request->getReverse() ? $request->getEndKey() : $request->getStartKey();
 
         foreach ($this->regions() as $index => $region) {
-            if (!KeyOrder::inRange($resolutionKey, $region->startKey, $region->endKey)) {
+            if ($index <= $this->emptyUntilIndex || !KeyOrder::inRange($resolutionKey, $region->startKey, $region->endKey)) {
                 continue;
             }
 
@@ -253,12 +257,33 @@ final class RawKvScannerRegionBatchTest extends TestCase
         $this->assertSame(RegionScanBatch::forRowBudget(100), $this->scanRegionsCalls[0][2]);
     }
 
-    public function testScanNarrowLimitAsksForNoMoreRegionsThanItCanUse(): void
+    public function testScanNarrowLimitUsesTheRegionFloor(): void
     {
+        // Issue #674: even a limit of 3 asks for the four-region floor, so
+        // a run of empty regions costs a quarter of the PD round trips a
+        // row-budget-sized request would.
         $this->scanner()->scan('k000', '', 3, false);
 
         $this->assertCount(1, $this->scanRegionsCalls);
-        $this->assertSame(3, $this->scanRegionsCalls[0][2]);
+        $this->assertSame(RegionScanBatch::forRowBudget(3), $this->scanRegionsCalls[0][2]);
+        $this->assertSame(4, $this->scanRegionsCalls[0][2]);
+    }
+
+    public function testLimitOneScanOverEmptyRegionsUsesTheFloorPerCall(): void
+    {
+        // Issue #674: twelve empty regions ahead of the first row. With
+        // the four-region floor a limit=1 scan reaches the row in four
+        // PD calls; a row-budget-sized request (limit 1) would pay one
+        // round trip per empty region — thirteen calls.
+        $this->emptyUntilIndex = 11;
+
+        $result = $this->scanner()->scan('k000', '', 1, false);
+
+        $this->assertSame([$this->keyOf(12)], array_column($result, 'key'));
+        $this->assertCount(4, $this->scanRegionsCalls);
+        foreach ($this->scanRegionsCalls as [, , $limit]) {
+            $this->assertSame(4, $limit);
+        }
     }
 
     public function testScanSatisfiedByTheFirstRegionAsksPdExactlyOnce(): void
