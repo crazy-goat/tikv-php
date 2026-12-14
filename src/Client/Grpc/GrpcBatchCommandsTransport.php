@@ -88,6 +88,10 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
      * pool's LRU/idle eviction must not close a channel under its open
      * multiplexed stream. The pin is released exactly once, when the
      * stream is closed or discarded (the pool's only two exits).
+     *
+     * Pinning needs the production clients ({@see GrpcClient} or its
+     * ApiV2 decorator over a GrpcClient). A custom GrpcClientInterface
+     * falls back to the unpinned channel: its eviction policy is its own.
      */
     public static function forClient(GrpcClientInterface $grpc): self
     {
