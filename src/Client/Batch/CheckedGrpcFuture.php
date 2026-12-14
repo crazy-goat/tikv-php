@@ -149,7 +149,7 @@ final readonly class CheckedGrpcFuture
         $run = Closure::fromCallable($waiter);
 
         return new self(
-            inners: $inner instanceof GrpcFuture ? [$inner] : (is_array($inner) ? array_values($inner) : []),
+            inners: $inner instanceof GrpcFuture ? [$inner] : (is_array($inner) ? $inner : []),
             innersProvider: $inner instanceof Closure ? $inner : null,
             waiter: static function () use ($run, $done): mixed {
                 try {
@@ -335,9 +335,9 @@ final readonly class CheckedGrpcFuture
             // reporting true here used to tell duplicate-cancellation
             // guards that work still doing I/O was already done (#655).
             // Once the waiter ran (successfully or not) it is done.
-            return $this->doneState instanceof stdClass || is_object($this->doneState)
-                ? (bool) ($this->doneState->done ?? false)
-                : false;
+            $state = $this->doneState;
+
+            return is_object($state) && property_exists($state, 'done') && $state->done === true;
         }
         foreach ($inners as $inner) {
             if (!$inner->isCompleted()) {
@@ -353,8 +353,9 @@ final readonly class CheckedGrpcFuture
      */
     public function cancel(): void
     {
-        if (is_object($this->doneState)) {
-            $this->doneState->done = true;
+        $state = $this->doneState;
+        if (is_object($state) && property_exists($state, 'done')) {
+            $state->done = true;
         }
         foreach ($this->inners() as $inner) {
             try {

@@ -386,13 +386,12 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
         $secondInner = $makeInner('second');
         $ok = new RawBatchGetResponse();
         $attempts = 0;
-        $outer = null;
-        $innersDuringRetry = null;
+        $holder = new \stdClass();
+        $holder->outer = null;
 
         $dispatch = function () use (
             &$attempts,
-            &$outer,
-            &$innersDuringRetry,
+            $holder,
             $firstInner,
             $secondInner,
             $ok,
@@ -409,11 +408,14 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
             }
 
             return CheckedGrpcFuture::fromCallable(
-                static function () use (&$outer, $ok): RawBatchGetResponse {
+                static function () use ($holder, $ok): RawBatchGetResponse {
                     // Cancelling from inside the second attempt must reach
                     // the second inner (holder already swapped), exactly once.
-                    $outer?->cancel();
-                    $outer?->cancel();
+                    $maybeOuter = $holder->outer;
+                    if ($maybeOuter instanceof CheckedGrpcFuture) {
+                        $maybeOuter->cancel();
+                        $maybeOuter->cancel();
+                    }
                     return $ok;
                 },
                 $secondInner,
@@ -422,12 +424,13 @@ final class CheckedGrpcFutureRetryableDispatchTest extends TestCase
 
         $this->regionCache->method('switchLeader')->willReturn(true);
 
-        $outer = CheckedGrpcFuture::fromRetryableDispatch($dispatch, $this->createRetryExecutor(), 'k1');
+        $holder->outer = CheckedGrpcFuture::fromRetryableDispatch($dispatch, $this->createRetryExecutor(), 'k1');
+        $outer = $holder->outer;
+        self::assertInstanceOf(CheckedGrpcFuture::class, $outer);
 
         self::assertSame([$firstInner], $outer->inners(), 'before the wait the eager attempt future is carried');
 
         self::assertSame($ok, $outer->waitForExecutor());
-        self::assertNull($innersDuringRetry, 'holder is swapped by the wait operation once the retry dispatch returns');
         self::assertSame([$secondInner], $outer->inners());
         self::assertSame(
             ['first' => 1, 'second' => 1],
