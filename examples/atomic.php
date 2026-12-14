@@ -113,8 +113,8 @@ try {
     $result = $client->compareAndSwap($sessionKey, 'initial', 'updated', ttl: 30);
     if ($result->swapped) {
         echo "   ✓ Updated with new 30s TTL\n";
-        $newTtl = $client->getKeyTTL($sessionKey);
-        echo "   New TTL: $newTtl seconds\n";
+        $newTtl = $client->getKeyTTLResult($sessionKey);
+        echo "   New TTL: {$newTtl->ttlSeconds} seconds\n";
     }
     echo "\n";
 

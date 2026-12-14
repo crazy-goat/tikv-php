@@ -19,6 +19,18 @@ use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 $pdEndpoints = explode(',', getenv('PD_ENDPOINTS') ?: '127.0.0.1:2379');
 $client = RawKvClient::create($pdEndpoints);
 
+// getKeyTTL() collapses "missing" and "no expiry" into one null;
+// getKeyTTLResult() keeps the three states apart (issue #899).
+$describeTtl = static function (string $key) use ($client): string {
+    $result = $client->getKeyTTLResult($key);
+    if (!$result->exists) {
+        return 'missing (never written, deleted or expired)';
+    }
+    return $result->ttlSeconds === null
+        ? 'persistent (exists, no expiry)'
+        : $result->ttlSeconds . ' seconds remaining';
+};
+
 try {
     echo "TiKV PHP Client - TTL Example\n";
     echo "==============================\n\n";
@@ -33,29 +45,25 @@ try {
     // Check value and TTL
     echo "2. Checking value and TTL immediately...\n";
     $value = $client->get('session:123');
-    $ttl = $client->getKeyTTL('session:123');
     echo "   Value: $value\n";
-    echo "   TTL remaining: $ttl seconds\n\n";
+    echo "   TTL: " . $describeTtl('session:123') . "\n\n";
 
     // Wait and check again
     echo "3. Waiting 3 seconds...\n";
     sleep(3);
-    $ttl = $client->getKeyTTL('session:123');
-    echo "   TTL remaining after 3s: $ttl seconds\n\n";
+    echo "   TTL after 3s: " . $describeTtl('session:123') . "\n\n";
 
     // Wait for expiration
     echo "4. Waiting 3 more seconds for expiration...\n";
     sleep(3);
     $value = $client->get('session:123');
-    $ttl = $client->getKeyTTL('session:123');
     echo "   Value after expiration: " . ($value ?? 'null') . "\n";
-    echo "   TTL after expiration: " . ($ttl ?? 'null') . "\n\n";
+    echo "   TTL after expiration: " . $describeTtl('session:123') . "\n\n";
 
     // Put without TTL (persistent)
     echo "5. Storing 'config:app' without TTL (persistent)...\n";
     $client->put('config:app', json_encode(['version' => '1.0', 'debug' => false], JSON_THROW_ON_ERROR));
-    $ttl = $client->getKeyTTL('config:app');
-    echo "   TTL: " . ($ttl === null ? 'null (persistent)' : "$ttl seconds") . "\n\n";
+    echo "   TTL: " . $describeTtl('config:app') . "\n\n";
 
     // Batch put with TTL
     echo "6. Batch put with TTL...\n";
@@ -70,8 +78,7 @@ try {
     echo "7. Verifying batch TTL values...\n";
     $keys = ['cache:item:1', 'cache:item:2', 'cache:item:3'];
     foreach ($keys as $key) {
-        $ttl = $client->getKeyTTL($key);
-        echo "   $key TTL: $ttl seconds\n";
+        echo "   $key TTL: " . $describeTtl($key) . "\n";
     }
     echo "\n";
 
