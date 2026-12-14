@@ -42,11 +42,16 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\TxnScanMerge;
+
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
 use CrazyGoat\TiKV\Client\TxnKv\TxnReader;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use ReflectionClass;
+use ReflectionMethod;
+use RuntimeException;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 /** Rows TiKV returns: the transactional scan cap (`MAX_SCAN_LIMIT`). */
 const ROW_COUNT = 10240;
@@ -141,7 +146,7 @@ function mergeBefore(array $rows, array $writeKeys, array $writeSet, ?int $limit
 /**
  * Time one column and return the total milliseconds for `ITERATIONS` runs.
  *
- * @param callable(): list<array{key: string, value: ?string}> $merge
+ * @param callable(): array<mixed> $merge
  */
 function timeMerge(callable $merge): float
 {
@@ -171,8 +176,14 @@ foreach ($writeKeyList as $key) {
 
 $reader = (new ReflectionClass(TxnReader::class))->newInstanceWithoutConstructor();
 $finalize = new ReflectionMethod(TxnReader::class, 'finalizeScanResults');
-/** @var callable(): list<array{key: string, value: ?string}> $mergeAfter */
-$mergeAfter = static fn(): array => $finalize->invoke($reader, $rows, '', '', null, $state);
+$mergeAfter = static function () use ($finalize, $reader, $rows, $state): array {
+    $result = $finalize->invoke($reader, $rows, '', '', null, $state);
+    if (!is_array($result)) {
+        throw new RuntimeException('finalizeScanResults must return an array');
+    }
+
+    return $result;
+};
 
 $before = mergeBefore($rows, $writeKeyList, $writeSet, null);
 $after = $mergeAfter();

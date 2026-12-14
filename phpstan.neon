@@ -5,6 +5,7 @@ parameters:
         - tests
         - bin
         - examples
+        - benchmarks
     excludePaths:
         - src/Proto
     bootstrapFiles:

@@ -38,6 +38,8 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\BatchScanLatency;
+
 use CrazyGoat\Proto\Kvrpcpb\KeyRange;
 use CrazyGoat\Proto\Kvrpcpb\KvPair;
 use CrazyGoat\Proto\Kvrpcpb\RawBatchScanRequest;
@@ -56,8 +58,10 @@ use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use Google\Protobuf\Internal\Message;
 use Grpc\Channel;
+use Psr\Log\NullLogger;
+use RuntimeException;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 /** Server-side latency of one store RPC, in milliseconds. */
 const RPC_LATENCY_MS = 5.0;
@@ -97,7 +101,7 @@ final class BenchStore implements GrpcClientInterface
         Message $request,
         string $responseClass,
         ?int $timeoutMs = null,
-    ): Message {
+    ): \CrazyGoat\Proto\Kvrpcpb\RawScanResponse {
         $this->rawScanCalls++;
         usleep((int) (RPC_LATENCY_MS * 1000));
 
@@ -162,17 +166,11 @@ final class BenchStore implements GrpcClientInterface
         throw new RuntimeException('callStreaming is not used by the benchmark');
     }
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 
-    public function closeChannel(string $address): void
-    {
-    }
+    public function closeChannel(string $address): void {}
 
-    public function reapIdleChannels(): void
-    {
-    }
+    public function reapIdleChannels(): void {}
 
     public function getChannel(string $address): Channel
     {
@@ -184,14 +182,12 @@ final class BenchStore implements GrpcClientInterface
  * A PD that answers from a pre-built region layout, so the benchmark measures
  * the scan path and not the metadata round trips.
  */
-final class BenchPd implements PdClientInterface
+final readonly class BenchPd implements PdClientInterface
 {
     /**
      * @param list<RegionInfo> $regions
      */
-    public function __construct(private readonly array $regions)
-    {
-    }
+    public function __construct(private array $regions) {}
 
     public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo
     {
@@ -214,7 +210,7 @@ final class BenchPd implements PdClientInterface
         throw new RuntimeException('not used by the benchmark');
     }
 
-    public function getStore(int $storeId): ?Store
+    public function getStore(int $storeId): Store
     {
         $store = new Store();
         $store->setId($storeId);
@@ -286,13 +282,9 @@ final class BenchPd implements PdClientInterface
         return null;
     }
 
-    public function setClusterId(int|string $clusterId): void
-    {
-    }
+    public function setClusterId(int|string $clusterId): void {}
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 }
 
 /**
@@ -348,7 +340,7 @@ function benchScanner(array $regions, BenchStore $store): RawKvScanner
         maxBackoffMs: 20000,
         serverBusyBudgetMs: 60000,
         regionCache: $regionCache,
-        logger: new Psr\Log\NullLogger(),
+        logger: new NullLogger(),
     );
 }
 

@@ -11,6 +11,7 @@ return RectorConfig::configure()
         __DIR__ . '/phpstan',
         __DIR__ . '/tests',
         __DIR__ . '/examples',
+        __DIR__ . '/benchmarks',
     ])
     ->withPhpVersion(\Rector\ValueObject\PhpVersion::PHP_82)
     ->withPhpSets(php82: true)
