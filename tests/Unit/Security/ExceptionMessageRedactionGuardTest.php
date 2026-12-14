@@ -97,6 +97,22 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             0,
             $detect->invoke($this, '<?php throw new \RuntimeException("options[\'{$key}\'] is invalid");'),
         );
+
+        // Issue #811: the instance seam `$this->keyRedactor->redactKey($key)`
+        // is a redaction too, in both detectors.
+        self::assertSame(
+            0,
+            $detect->invoke($this, '<?php throw new \RuntimeException("failed for key {$this->keyRedactor->redactKey($key)}");'),
+        );
+        $detectSprintf = new \ReflectionMethod(self::class, 'sprintfKeyMessagesMissingRedaction');
+        self::assertSame(
+            0,
+            $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s", $this->keyRedactor->redactKey($key)));'),
+        );
+        self::assertSame(
+            1,
+            $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s", $key));'),
+        );
     }
 
     /**
@@ -162,7 +178,10 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                         }
                     }
                 }
-                if ($current[0] === T_STRING && $current[1] === 'KeyRedactor') {
+                if (
+                    $current[0] === T_STRING
+                    && ($current[1] === 'KeyRedactor' || $current[1] === 'redactKey')
+                ) {
                     $hasRedaction = true;
                 }
             }
@@ -192,13 +211,35 @@ class ExceptionMessageRedactionGuardTest extends TestCase
 
             $hasKeyMessage = false;
             $hasKeyVariable = false;
+            $redactDepth = 0;
+            $pendingRedactCall = false;
 
             for ($j = $i + 1; $j < $count; $j++) {
                 $current = $tokens[$j];
                 if ($current === '"') {
                     break;
                 }
+                if ($pendingRedactCall && $current === '(') {
+                    $redactDepth = 1;
+                    $pendingRedactCall = false;
+                    continue;
+                }
+                if ($redactDepth > 0 && $current === '(') {
+                    $redactDepth++;
+                    continue;
+                }
+                if ($redactDepth > 0 && $current === ')') {
+                    $redactDepth--;
+                    continue;
+                }
                 if (!is_array($current)) {
+                    continue;
+                }
+                if ($current[0] === T_STRING && $current[1] === 'redactKey') {
+                    $pendingRedactCall = true;
+                    continue;
+                }
+                if ($redactDepth > 0) {
                     continue;
                 }
 

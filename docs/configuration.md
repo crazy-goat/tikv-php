@@ -1272,6 +1272,8 @@ per process). Call it before the first redaction: `setSalt()` throws
 `LogicException` once a key has been redacted, because changing the salt
 afterwards would break the in-process correlation the token exists for.
 
+The redactor can be scoped to one client when you need that (issue #811). Pass any `KeyRedactorInterface` through the `create()` option `keyRedactor` (`RawKvClient::OPT_KEY_REDACTOR`, `TxnKvClient::OPT_KEY_REDACTOR`) or through a component constructor, for example `new KeyRedactor(salt: ...)` or a custom callable. Without the option, every component uses `KeyRedactor::shared()`, the process-global instance behind the static `setSalt()` and `setRedactor()` calls above, so existing setups see no behaviour change. Two clients can therefore carry different policies, and a container can scope one redactor per client.
+
 The redacted form is not quoted: pass it to an unquoted `%s` in a message
 template (the empty-key form still carries its own quotes; see
 [`helpers/faq.md`](helpers/faq.md)).

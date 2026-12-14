@@ -37,6 +37,7 @@ use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -46,7 +47,7 @@ final readonly class LockResolver
      * Whether this resolver emits its debug records at all.
      *
      * Every lock-resolution attempt logs the locked key, and the record
-     * redacts it (`KeyRedactor::redact()` is a `hash_hmac` + `substr` +
+     * redacts it (`$this->keyRedactor->redactKey()` is a `hash_hmac` + `substr` +
      * `sprintf`, plus the lazy salt on first use). A logger that discards
      * the record makes that work pointless, so {@see DebugLogging} asks the
      * logger once, at construction (issue #715). The answer is frozen with
@@ -54,6 +55,8 @@ final readonly class LockResolver
      * `docs/configuration.md`.
      */
     private bool $debugEnabled;
+
+    private readonly KeyRedactorInterface $keyRedactor;
 
     /**
      * @param TimeoutConfig $timeoutConfig deadlines for the lock-resolution
@@ -99,8 +102,10 @@ final readonly class LockResolver
          * transaction keeps the historical behaviour.
          */
         private int $priority = CommandPri::Normal,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
     }
 
     /**
@@ -127,7 +132,7 @@ final readonly class LockResolver
      *                                 unchanged.
      * @param bool $notLeaderOwnedByRetryExecutor Whether a RetryExecutor owns NotLeader
      *                                            handling around this resolveLock() call
-     *                                            (see RegionErrorHandler::check()). Call
+     *                                            (see RegionErrorHandler::check(, keyRedactor: $this->keyRedactor)). Call
      *                                            sites with no enclosing execute() — e.g.
      *                                            pessimisticLockBatch()'s do-while — must
      *                                            pass false so a NotLeader-carrying region
@@ -154,7 +159,7 @@ final readonly class LockResolver
             $deadlineAtMs = $this->absoluteDeadlineMs($remainingDeadlineMs);
             if ($this->debugEnabled) {
                 $this->logger->debug('Resolving lock', [
-                    'key' => KeyRedactor::redact((string) $lock->getKey()),
+                    'key' => $this->keyRedactor->redactKey((string) $lock->getKey()),
                     'lockTs' => $lockTs,
                 ]);
             }
@@ -340,7 +345,7 @@ final readonly class LockResolver
                 // (issue #569).
                 if ($this->debugEnabled) {
                     $this->logger->debug('Lock still active, retrying operation', [
-                        'key' => KeyRedactor::redact((string) $lock->getKey()),
+                        'key' => $this->keyRedactor->redactKey((string) $lock->getKey()),
                         'ttl' => $ttl,
                         'remainingDeadlineMs' => $this->remainingDeadlineMs($deadlineAtMs),
                     ]);
@@ -361,7 +366,7 @@ final readonly class LockResolver
             if ($action === Action::NoAction || $action === Action::MinCommitTSPushed) {
                 if ($this->debugEnabled) {
                     $this->logger->debug('Transaction status undetermined, retrying operation', [
-                        'key' => KeyRedactor::redact((string) $lock->getKey()),
+                        'key' => $this->keyRedactor->redactKey((string) $lock->getKey()),
                     ]);
                 }
                 throw new TxnRetryableException(
@@ -532,7 +537,7 @@ final readonly class LockResolver
 
         if ($this->debugEnabled) {
             $this->logger->debug('CheckTxnStatus', [
-                'primaryKey' => KeyRedactor::redact($primaryKey),
+                'primaryKey' => $this->keyRedactor->redactKey($primaryKey),
                 'lockTs' => $lockTs,
             ]);
         }
@@ -554,6 +559,7 @@ final readonly class LockResolver
             $region->regionId,
             notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
             keyErrorsHandledByCaller: true,
+            keyRedactor: $this->keyRedactor
         );
 
         $error = $response->getError();
@@ -565,7 +571,7 @@ final readonly class LockResolver
             // a successful response may decide commit vs rollback.
             $detail = KeyErrorDescriber::describe($error);
             $this->logger->warning('CheckTxnStatus returned error, retrying', [
-                'primaryKey' => KeyRedactor::redact($primaryKey),
+                'primaryKey' => $this->keyRedactor->redactKey($primaryKey),
                 'lockTs' => $lockTs,
                 'error' => $detail,
             ]);
@@ -685,6 +691,7 @@ final readonly class LockResolver
                 $region->regionId,
                 notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
                 keyErrorsHandledByCaller: true,
+                keyRedactor: $this->keyRedactor
             );
 
             $error = $response->getError();
@@ -803,6 +810,7 @@ final readonly class LockResolver
                 $region->regionId,
                 notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
                 keyErrorsHandledByCaller: true,
+                keyRedactor: $this->keyRedactor
             );
 
             $this->assertResolveLockSucceeded($response, $lockTs);
@@ -869,6 +877,7 @@ final readonly class LockResolver
                 $region->regionId,
                 notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
                 keyErrorsHandledByCaller: true,
+                keyRedactor: $this->keyRedactor
             );
 
             $this->assertResolveLockSucceeded($response, $lockTs);
@@ -889,7 +898,7 @@ final readonly class LockResolver
         $key = (string) $lock->getKey();
         if ($this->debugEnabled) {
             $this->logger->debug('Resolving lock as committed', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
                 'lockTs' => $lockTs,
                 'commitTs' => $commitTs,
             ]);
@@ -927,6 +936,7 @@ final readonly class LockResolver
             $region->regionId,
             notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
             keyErrorsHandledByCaller: true,
+            keyRedactor: $this->keyRedactor
         );
 
         $this->assertResolveLockSucceeded($response, $lockTs);
@@ -943,7 +953,7 @@ final readonly class LockResolver
         $key = (string) $lock->getKey();
         if ($this->debugEnabled) {
             $this->logger->debug('Resolving lock as rolled back', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
                 'lockTs' => $lockTs,
             ]);
         }
@@ -980,6 +990,7 @@ final readonly class LockResolver
             $region->regionId,
             notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
             keyErrorsHandledByCaller: true,
+            keyRedactor: $this->keyRedactor
         );
 
         $this->assertResolveLockSucceeded($response, $lockTs);

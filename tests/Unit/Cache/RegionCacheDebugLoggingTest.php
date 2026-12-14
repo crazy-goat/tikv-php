@@ -11,10 +11,9 @@ use CrazyGoat\TiKV\Tests\Unit\Support\BrokenLevelLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\DebugRecordingNullLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\DiscardingNullLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\IntLevelLogger;
-use CrazyGoat\TiKV\Tests\Unit\Support\KeyRedactorState;
 use CrazyGoat\TiKV\Tests\Unit\Support\LevelFilteredLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\LogRecordingNullLogger;
-use CrazyGoat\TiKV\Tests\Unit\Support\SpyRedactor;
+use CrazyGoat\TiKV\Tests\Unit\Support\SpyKeyRedactor;
 use Monolog\Handler\TestHandler;
 use Monolog\Level;
 use Monolog\Logger;
@@ -39,24 +38,12 @@ use Psr\Log\NullLogger;
  */
 class RegionCacheDebugLoggingTest extends TestCase
 {
-    protected function setUp(): void
-    {
-        // setRedactor() and setSalt() are one-shot: clear the process-global
-        // state so a test can install its own redactor.
-        KeyRedactorState::reset();
-    }
-
-    protected function tearDown(): void
-    {
-        // The redactor is process-global: restore the default one so the
-        // rest of the suite sees the standard redaction.
-        KeyRedactorState::reset();
-    }
+    private ?SpyKeyRedactor $spyRedactor = null;
 
     public function testGetByKeyDoesNotRedactTheKeyWhenDebugLoggingIsOff(): void
     {
         $spy = $this->installSpyRedactor();
-        $cache = new RegionCache(logger: new NullLogger());
+        $cache = new RegionCache(logger: new NullLogger(), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $spy->calls = 0;
@@ -69,7 +56,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testGetByKeyMissDoesNotRedactTheKeyWhenDebugLoggingIsOff(): void
     {
         $spy = $this->installSpyRedactor();
-        $cache = new RegionCache(logger: new NullLogger());
+        $cache = new RegionCache(logger: new NullLogger(), keyRedactor: $this->spyRedactor);
 
         self::assertNull($cache->getByKey('missing'));
         self::assertSame(0, $spy->calls, 'A disabled debug logger must not pay for the redaction');
@@ -78,7 +65,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testPutDoesNotRedactTheKeysWhenDebugLoggingIsOff(): void
     {
         $spy = $this->installSpyRedactor();
-        $cache = new RegionCache(logger: new NullLogger());
+        $cache = new RegionCache(logger: new NullLogger(), keyRedactor: $this->spyRedactor);
 
         $cache->put($this->region(42, 'k1', 'k2'));
 
@@ -88,7 +75,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testNullLoggerSubclassThatKeepsPsrLogImplementationPaysNothing(): void
     {
         $spy = $this->installSpyRedactor();
-        $cache = new RegionCache(logger: new DiscardingNullLogger());
+        $cache = new RegionCache(logger: new DiscardingNullLogger(), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $spy->calls = 0;
@@ -100,7 +87,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testNullLoggerSubclassThatOverridesLogStillReceivesTheRecords(): void
     {
         $logger = new LogRecordingNullLogger();
-        $cache = new RegionCache(logger: $logger);
+        $cache = new RegionCache(logger: $logger, keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $cache->getByKey('k1x');
@@ -113,7 +100,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testNullLoggerSubclassThatOverridesDebugStillReceivesTheRecords(): void
     {
         $logger = new DebugRecordingNullLogger();
-        $cache = new RegionCache(logger: $logger);
+        $cache = new RegionCache(logger: $logger, keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $cache->getByKey('k1x');
@@ -126,7 +113,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testLevelFilteredLoggerPaysNoRedaction(): void
     {
         $spy = $this->installSpyRedactor();
-        $cache = new RegionCache(logger: new LevelFilteredLogger());
+        $cache = new RegionCache(logger: new LevelFilteredLogger(), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $spy->calls = 0;
@@ -139,7 +126,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testLevelFilteredLoggerReceivesNoRecord(): void
     {
         $logger = new LevelFilteredLogger();
-        $cache = new RegionCache(logger: $logger);
+        $cache = new RegionCache(logger: $logger, keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $cache->getByKey('k1x');
@@ -153,7 +140,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     {
         $spy = $this->installSpyRedactor();
         $handler = new TestHandler(Level::Info);
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $spy->calls = 0;
@@ -167,7 +154,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     {
         $spy = $this->installSpyRedactor();
         $logger = new IntLevelLogger();
-        $cache = new RegionCache(logger: $logger);
+        $cache = new RegionCache(logger: $logger, keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $spy->calls = 0;
@@ -180,7 +167,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testBrokenLevelApiDoesNotBreakTheClient(): void
     {
         $logger = new BrokenLevelLogger();
-        $cache = new RegionCache(logger: $logger);
+        $cache = new RegionCache(logger: $logger, keyRedactor: $this->spyRedactor);
 
         $cache->put($this->region(42, 'k1', 'k2'));
         $cache->getByKey('k1x');
@@ -194,7 +181,7 @@ class RegionCacheDebugLoggingTest extends TestCase
         // reconfigured afterwards keeps the answer it was given, in both
         // directions. Configure the logger before the client is built.
         $handler = new TestHandler(Level::Info);
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $handler->setLevel(Level::Debug);
@@ -206,7 +193,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testGetByKeyEmitsTheFullContextWhenDebugLoggingIsOn(): void
     {
         $handler = new TestHandler();
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $cache->getByKey('k1x');
@@ -219,7 +206,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testGetByKeyMissEmitsTheFullContextWhenDebugLoggingIsOn(): void
     {
         $handler = new TestHandler();
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
 
         $cache->getByKey('missing');
 
@@ -230,7 +217,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testGetByIdEmitsTheFullContextWhenDebugLoggingIsOn(): void
     {
         $handler = new TestHandler();
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
         $cache->put($this->region(42, 'k1', 'k2'));
 
         $cache->getById(42);
@@ -242,7 +229,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     public function testPutEmitsTheFullContextWhenDebugLoggingIsOn(): void
     {
         $handler = new TestHandler();
-        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]));
+        $cache = new RegionCache(logger: new Logger('tikv-test', [$handler]), keyRedactor: $this->spyRedactor);
 
         $cache->put($this->region(42, 'k1', 'k2'));
 
@@ -253,12 +240,9 @@ class RegionCacheDebugLoggingTest extends TestCase
         self::assertIsInt($record->context['ttl']);
     }
 
-    private function installSpyRedactor(): SpyRedactor
+    private function installSpyRedactor(): SpyKeyRedactor
     {
-        $spy = new SpyRedactor();
-        KeyRedactor::setRedactor($spy);
-
-        return $spy;
+        return $this->spyRedactor = new SpyKeyRedactor();
     }
 
     private function region(int $id, string $startKey, string $endKey): RegionInfo

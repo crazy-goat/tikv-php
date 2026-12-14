@@ -7,6 +7,7 @@ namespace CrazyGoat\TiKV\Client\Region;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 final class RegionGrouper
 {
@@ -37,13 +38,13 @@ final class RegionGrouper
      *     #261), so a canonical decimal key is stored under its `int` form.
      * @throws TiKvException when the map has no region for $key
      */
-    public static function resolvedRegion(array $resolved, int|string $key): RegionInfo
+    public static function resolvedRegion(array $resolved, int|string $key, ?KeyRedactorInterface $keyRedactor = null): RegionInfo
     {
         $region = $resolved[$key] ?? null;
         if (!$region instanceof RegionInfo) {
             throw new TiKvException(sprintf(
                 'Region could not be resolved for key %s; refusing to silently drop it from the batch',
-                KeyRedactor::redact((string) $key),
+                ($keyRedactor ?? KeyRedactor::shared())->redactKey((string) $key),
             ));
         }
 

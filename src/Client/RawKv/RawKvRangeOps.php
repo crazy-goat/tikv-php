@@ -37,10 +37,13 @@ use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 
 final readonly class RawKvRangeOps
 {
+    private readonly KeyRedactorInterface $keyRedactor;
+
     public function __construct(
         private PdClientInterface $pdClient,
         private GrpcClientInterface $grpc,
@@ -65,7 +68,10 @@ final readonly class RawKvRangeOps
          * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
          */
         private ?Closure $retryClassifier = null,
-    ) {}
+        ?KeyRedactorInterface $keyRedactor = null,
+    ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+    }
 
     /**
      * Delete [startKey, endKey) across every region the range spans.
@@ -281,7 +287,7 @@ final readonly class RawKvRangeOps
                         function () use ($response): RawDeleteRangeResponse {
                             /** @var RawDeleteRangeResponse $resolved */
                             $resolved = $response->wait();
-                            RegionErrorHandler::check($resolved);
+                            RegionErrorHandler::check($resolved, keyRedactor: $this->keyRedactor);
 
                             $error = $resolved->getError();
                             if ($error !== '') {
@@ -365,7 +371,7 @@ final readonly class RawKvRangeOps
                         function () use ($response): RawChecksumResponse {
                             /** @var RawChecksumResponse $resolved */
                             $resolved = $response->wait();
-                            RegionErrorHandler::check($resolved);
+                            RegionErrorHandler::check($resolved, keyRedactor: $this->keyRedactor);
 
                             $error = $resolved->getError();
                             if ($error !== '') {
@@ -418,8 +424,8 @@ final readonly class RawKvRangeOps
             . 'longer covers the clipped sub-range starting at key %s; refusing '
             . 'a partial operation',
             $region->regionId,
-            KeyRedactor::redact($region->endKey),
-            KeyRedactor::redact($startKey),
+            $this->keyRedactor->redactKey($region->endKey),
+            $this->keyRedactor->redactKey($startKey),
         ));
     }
 
@@ -464,8 +470,8 @@ final readonly class RawKvRangeOps
                 // incomplete coverage as complete, so fail loudly.
                 throw new TiKvException(sprintf(
                     'PD ScanRegions made no progress at cursor %s (last region ends at %s)',
-                    KeyRedactor::redact($cursor),
-                    KeyRedactor::redact($lastEndKey),
+                    $this->keyRedactor->redactKey($cursor),
+                    $this->keyRedactor->redactKey($lastEndKey),
                 ));
             }
             if (count($batch) < RegionScanBatch::MAX_REGIONS) {
@@ -491,6 +497,7 @@ final readonly class RawKvRangeOps
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
             classifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -504,7 +511,7 @@ final readonly class RawKvRangeOps
      */
     private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn, keyRedactor: $this->keyRedactor);
     }
 
     private function createBatchExecutor(): BatchAsyncExecutor

@@ -9,6 +9,7 @@ use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -54,9 +55,12 @@ class RegionCache implements RegionCacheInterface
      */
     private readonly bool $debugEnabled;
 
-    public function __construct(private readonly int $ttlSeconds = 600, private readonly int $jitterSeconds = 60, private readonly int $maxEntries = 10000, private readonly int $sweepInterval = 100, private readonly LoggerInterface $logger = new NullLogger(), private ?MetricsInterface $metrics = null)
+    private readonly KeyRedactorInterface $keyRedactor;
+
+    public function __construct(private readonly int $ttlSeconds = 600, private readonly int $jitterSeconds = 60, private readonly int $maxEntries = 10000, private readonly int $sweepInterval = 100, private readonly LoggerInterface $logger = new NullLogger(), private ?MetricsInterface $metrics = null, ?KeyRedactorInterface $keyRedactor = null)
     {
         $this->priorityState = random_int(1, PHP_INT_MAX);
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
     }
 
@@ -120,7 +124,7 @@ class RegionCache implements RegionCacheInterface
         $this->touch($entry->region->regionId);
         if ($this->debugEnabled) {
             $this->logger->debug('Region cache hit', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
                 'regionId' => $entry->region->regionId,
             ]);
         }
@@ -176,7 +180,7 @@ class RegionCache implements RegionCacheInterface
         $this->touch($entry->region->regionId);
         if ($this->debugEnabled) {
             $this->logger->debug('Region cache hit', [
-                'key' => KeyRedactor::redact($endKey),
+                'key' => $this->keyRedactor->redactKey($endKey),
                 'regionId' => $entry->region->regionId,
             ]);
         }
@@ -414,8 +418,8 @@ class RegionCache implements RegionCacheInterface
         if ($this->debugEnabled) {
             $this->logger->debug('Region cached', [
                 'regionId' => $region->regionId,
-                'startKey' => KeyRedactor::redact($region->startKey),
-                'endKey' => KeyRedactor::redact($region->endKey),
+                'startKey' => $this->keyRedactor->redactKey($region->startKey),
+                'endKey' => $this->keyRedactor->redactKey($region->endKey),
                 'ttl' => $entry->expiresAt - $this->now(),
             ]);
         }
@@ -1086,7 +1090,7 @@ class RegionCache implements RegionCacheInterface
     private function debugMiss(string $key): void
     {
         if ($this->debugEnabled) {
-            $this->logger->debug('Region cache miss', ['key' => KeyRedactor::redact($key)]);
+            $this->logger->debug('Region cache miss', ['key' => $this->keyRedactor->redactKey($key)]);
         }
     }
 }

@@ -33,6 +33,8 @@ use CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionConflictException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TransactionTooLargeException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\UndeterminedCommitException;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\TiKV\Client\Util\ShutdownState;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -93,6 +95,8 @@ final class Transaction
      * copies.
      */
     public const DEFAULT_LOCK_WAIT_TIME_MS = TwoPhaseCommitter::DEFAULT_LOCK_WAIT_TIME_MS;
+
+    private readonly KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private readonly string $txnId,
@@ -224,7 +228,9 @@ final class Transaction
          * @var (\Closure(TiKvException): RetryVerdict)|null
          */
         private readonly ?\Closure $retryClassifier = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         if ($retryDeadlineMs < 0) {
             throw new InvalidArgumentException('retryDeadlineMs must be >= 0');
         }
@@ -302,6 +308,7 @@ final class Transaction
             metrics: $this->metrics,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            keyRedactor: $this->keyRedactor,
         );
 
         $this->committer = new TwoPhaseCommitter(
@@ -329,6 +336,7 @@ final class Transaction
             resourceControl: $this->resourceControl,
             metrics: $this->metrics,
             tracer: $this->tracer,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -1234,6 +1242,7 @@ final class Transaction
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
             classifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
 
         return $this->retryExecutor;

@@ -24,11 +24,14 @@ use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
 final readonly class RawKvAtomic
 {
+    private readonly KeyRedactorInterface $keyRedactor;
+
     public function __construct(
         private GrpcClientInterface $grpc,
         private RegionResolver $regionResolver,
@@ -39,7 +42,10 @@ final readonly class RawKvAtomic
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every request (issue #427). */
         private ResourceControl $resourceControl = new ResourceControl(),
-    ) {}
+        ?KeyRedactorInterface $keyRedactor = null,
+    ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+    }
 
     public function compareAndSwap(
         string $key,
@@ -142,13 +148,13 @@ final readonly class RawKvAtomic
                         'RawCompareAndSwap failed at the transport level for key %s;'
                         . ' the swap outcome is indeterminate. Re-read the key to'
                         . ' determine whether the write was applied',
-                        KeyRedactor::redact($key),
+                        $this->keyRedactor->redactKey($key),
                     ),
                     $e,
                 );
             }
             /** @var RawCASResponse $response */
-            RegionErrorHandler::check($response);
+            RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
 
             $error = $response->getError();
             if ($error !== '') {
@@ -206,6 +212,6 @@ final readonly class RawKvAtomic
      */
     private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn, keyRedactor: $this->keyRedactor);
     }
 }

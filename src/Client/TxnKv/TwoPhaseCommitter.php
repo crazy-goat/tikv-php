@@ -64,6 +64,7 @@ use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\UndeterminedCommitException;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -242,7 +243,7 @@ final readonly class TwoPhaseCommitter
      * Whether this committer emits its debug records at all.
      *
      * The comment, prewrite and lock records of the transaction carry a
-     * redacted key (`KeyRedactor::redact()` is a `hash_hmac` + `substr` +
+     * redacted key (`$this->keyRedactor->redactKey()` is a `hash_hmac` + `substr` +
      * `sprintf`, plus the lazy salt on first use), and the retry paths log
      * on every attempt. A logger that discards the record makes that work
      * pointless, so {@see DebugLogging} asks the logger once, at
@@ -251,6 +252,8 @@ final readonly class TwoPhaseCommitter
      * `docs/configuration.md`.
      */
     private bool $debugEnabled;
+
+    private readonly KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private int $startTs,
@@ -308,8 +311,10 @@ final readonly class TwoPhaseCommitter
         private MetricsInterface $metrics = new NoOpMetrics(),
         /** Optional structured tracing callback (issue #434, GAP-20). */
         private TraceEventInterface $tracer = new NoOpTracer(),
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         if ($this->maxConcurrency < 1) {
             throw new InvalidArgumentException('maxConcurrency must be >= 1');
         }
@@ -1038,7 +1043,7 @@ final readonly class TwoPhaseCommitter
 
                 if ($this->debugEnabled) {
                     $this->logger->debug('TxnHeartBeat', [
-                        'primary' => KeyRedactor::redact($primary),
+                        'primary' => $this->keyRedactor->redactKey($primary),
                         'adviseLockTtlMs' => $adviseLockTtlMs,
                     ]);
                 }
@@ -1058,6 +1063,7 @@ final readonly class TwoPhaseCommitter
                     $this->regionCache,
                     $region->regionId,
                     keyErrorsHandledByCaller: true,
+                    keyRedactor: $this->keyRedactor
                 );
 
                 $error = $response->getError();
@@ -1147,7 +1153,7 @@ final readonly class TwoPhaseCommitter
         $locked = $error->getLocked();
         if ($locked !== null) {
             throw new TxnRetryableException(
-                sprintf('Heartbeat failed: locked key %s', KeyRedactor::redact($primary)),
+                sprintf('Heartbeat failed: locked key %s', $this->keyRedactor->redactKey($primary)),
                 BackoffType::TxnLock,
             );
         }
@@ -1306,6 +1312,7 @@ final readonly class TwoPhaseCommitter
                 $this->regionCache,
                 $region->regionId,
                 keyErrorsHandledByCaller: true,
+                keyRedactor: $this->keyRedactor
             );
 
             $errors = $response->getErrors();
@@ -1752,7 +1759,7 @@ final readonly class TwoPhaseCommitter
             throw new InvalidStateException(sprintf(
                 'Primary key %s was not found in any resolved region group;'
                 . ' refusing to commit an arbitrary region as primary',
-                KeyRedactor::redact($primary),
+                $this->keyRedactor->redactKey($primary),
             ));
         }
 
@@ -2018,7 +2025,7 @@ final readonly class TwoPhaseCommitter
      * @param string[] $keys
      * @param bool $notLeaderOwnedByRetryExecutor Whether a RetryExecutor owns
      *                                            NotLeader handling for this call
-     *                                            (see RegionErrorHandler::check()).
+     *                                            (see RegionErrorHandler::check(, keyRedactor: $this->keyRedactor)).
      *                                            The PRIMARY-region commit site
      *                                            passes false — failures there are
      *                                            fatal and never retried, so no
@@ -2082,6 +2089,7 @@ final readonly class TwoPhaseCommitter
                 $region->regionId,
                 notLeaderOwnedByRetryExecutor: $notLeaderOwnedByRetryExecutor,
                 keyErrorsHandledByCaller: true,
+                keyRedactor: $this->keyRedactor
             );
 
             $error = $response->getError();
@@ -2328,6 +2336,7 @@ final readonly class TwoPhaseCommitter
                         $this->regionCache,
                         $region->regionId,
                         keyErrorsHandledByCaller: true,
+                        keyRedactor: $this->keyRedactor
                     );
 
                     $error = $response->getError();
@@ -2775,7 +2784,7 @@ final readonly class TwoPhaseCommitter
                         // the loop can be stale by the time it is retried
                         // (EpochNotMatch / NotLeader) — the same stale-capture
                         // class as the scan retry fix (#267, GRPC-08). On a
-                        // region error RegionErrorHandler::check() has already
+                        // region error RegionErrorHandler::check(, keyRedactor: $this->keyRedactor) has already
                         // invalidated the cache entry, so this re-resolve
                         // reaches PD and picks up the new epoch / leader
                         // instead of replaying the stale one until the budget
@@ -2852,6 +2861,7 @@ final readonly class TwoPhaseCommitter
                                 $region->regionId,
                                 notLeaderOwnedByRetryExecutor: false,
                                 keyErrorsHandledByCaller: true,
+                                keyRedactor: $this->keyRedactor
                             );
                         } catch (RegionException $caught) {
                             $regionError = $caught;
@@ -3030,6 +3040,7 @@ final readonly class TwoPhaseCommitter
                             $regionKeys[0] ?? '',
                             $this->maxBackoffMs,
                             $this->lockWaitTimeMs,
+                            $this->keyRedactor,
                         );
                     }
 
@@ -3305,6 +3316,7 @@ final readonly class TwoPhaseCommitter
                         $this->regionCache,
                         $region->regionId,
                         keyErrorsHandledByCaller: true,
+                        keyRedactor: $this->keyRedactor
                     );
 
                     $errors = $response->getErrors();

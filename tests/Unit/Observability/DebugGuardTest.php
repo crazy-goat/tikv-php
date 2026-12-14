@@ -123,6 +123,25 @@ final class DebugGuardTest extends TestCase
         self::assertSame([1], $compared['unguarded']);
     }
 
+    public function testInstanceRedactionIsDetected(): void
+    {
+        // Issue #811: components redact through the injected
+        // `KeyRedactorInterface` (`$this->keyRedactor->redactKey(...)`), so
+        // the scan must recognise the instance call as well as the static
+        // `KeyRedactor::redact(...)` form.
+        $unguarded = $this->scanRedactedDebugCalls(
+            '<?php $this->logger->debug("x", ["key" => $this->keyRedactor->redactKey("k")]);',
+        );
+        $guarded = $this->scanRedactedDebugCalls(
+            '<?php if ($this->debugEnabled) { $this->logger->debug("x", '
+            . '["key" => $this->keyRedactor->redactKey("k")]); }',
+        );
+
+        self::assertSame(1, $unguarded['total']);
+        self::assertSame([1], $unguarded['unguarded']);
+        self::assertSame([], $guarded['unguarded']);
+    }
+
     public function testPositiveGuardIsAccepted(): void
     {
         $scan = $this->scanRedactedDebugCalls(
@@ -216,7 +235,10 @@ final class DebugGuardTest extends TestCase
         $total = 0;
         $unguarded = [];
         foreach ($this->debugCalls($tokens) + $this->safeDebugCalls($tokens) as $index => $line) {
-            if (!$this->callArgumentsContainClassName($tokens, $index, self::REDACTOR_CLASS)) {
+            if (
+                !$this->callArgumentsContainClassName($tokens, $index, self::REDACTOR_CLASS)
+                && !$this->callArgumentTokensContain($tokens, $index, 'redactKey')
+            ) {
                 continue;
             }
             $total++;

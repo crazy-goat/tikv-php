@@ -43,6 +43,8 @@ use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Google\Protobuf\Internal\Message;
 use Psr\Log\LoggerInterface;
 
@@ -68,6 +70,8 @@ final readonly class RawKvScanner
      * {@see RawKvClient::create()}.
      */
     public const DEFAULT_MAX_SCAN_ROWS = 100000;
+
+    private readonly KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private PdClientInterface $pdClient,
@@ -113,6 +117,7 @@ final readonly class RawKvScanner
          * @var (Closure(): void)|null
          */
         private ?Closure $ensureOpen = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         if ($this->maxScanRows < 1) {
             throw new InvalidArgumentException('maxScanRows must be >= 1');
@@ -123,6 +128,7 @@ final readonly class RawKvScanner
                 self::MAX_SCAN_LIMIT,
             ));
         }
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
     }
 
     /**
@@ -1469,6 +1475,7 @@ final readonly class RawKvScanner
                         $this->regionCache,
                         $regionId,
                         notLeaderOwnedByRetryExecutor: false,
+                        keyRedactor: $this->keyRedactor
                     );
 
                     return $response;
@@ -1828,7 +1835,7 @@ final readonly class RawKvScanner
                         ),
                     );
                     /** @var RawScanResponse $response */
-                    RegionErrorHandler::check($response);
+                    RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
                         // The selected replica's applied index is behind:
@@ -1967,7 +1974,7 @@ final readonly class RawKvScanner
                     ),
                 );
                 /** @var RawScanResponse $response */
-                RegionErrorHandler::check($response);
+                RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
             } catch (RegionException $e) {
                 if ($e->errorKind === ErrorKind::DataIsNotReady) {
                     $excludedStore = $target->storeId;
@@ -2322,7 +2329,7 @@ final readonly class RawKvScanner
         // The parallel paths wait on the raw response without check(), so a
         // per-pair KeyError must be rejected here instead of being copied
         // through as an empty value (issue #281).
-        RegionErrorHandler::check($response);
+        RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
 
         $pairs = [];
         foreach ($response->getKvs() as $pair) {
@@ -2382,6 +2389,7 @@ final readonly class RawKvScanner
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
             classifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -2395,6 +2403,6 @@ final readonly class RawKvScanner
      */
     private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn, keyRedactor: $this->keyRedactor);
     }
 }

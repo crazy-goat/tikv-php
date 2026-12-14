@@ -1128,6 +1128,7 @@ reference, with the defaults, is in [Configuration](docs/configuration.md).
 | `tracer` | A `TraceEventInterface` callback for structured trace events (gRPC calls, 2PC phases, lock resolution) |
 | `retryDeadlineMs` | Wall-clock bound on one retry loop |
 | `retryClassifier` | A callable `TiKvException -> RetryVerdict` consulted before the built-in classifier on every retry loop ([Custom Retry](docs/configuration.md#custom-retry-advanced)) |
+| `keyRedactor` | A `KeyRedactorInterface` scoping this client's key redaction to an instance; omit it for the process-global `KeyRedactor::shared()` default ([Log Redaction](docs/configuration.md#log-redaction)) |
 | `maxConcurrency` | Maximum number of in-flight requests in the batch and range fan-outs; on TxnKV it caps the prewrite/commit sub-batch fan-out and is overridable per transaction on `begin()` |
 | `maxIngestSize` | Payload cap (keys plus values) for one `ingest()` call; `0` (default) = unlimited, exceeding it throws `IngestTooLargeException` |
 | `maxScanRows` | Row cap for an unbounded (`limit: 0`) scan; exceeding it throws `ScanLimitExceededException` |
