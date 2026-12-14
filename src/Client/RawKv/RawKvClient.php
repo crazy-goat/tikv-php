@@ -816,6 +816,27 @@ final class RawKvClient
         }
     }
 
+    /**
+     * Size-check one batchScan range (issue #813). The parameter stays
+     * `mixed` on purpose: the ranges array is user input, and a malformed
+     * range must fall through to the scanner's own shape validation
+     * instead of failing here with a destructure error.
+     */
+    private function validateBatchScanRangeSize(mixed $range): void
+    {
+        if (!is_array($range)) {
+            return;
+        }
+        $startKey = $range[0] ?? null;
+        $endKey = $range[1] ?? null;
+        if (is_string($startKey)) {
+            $this->validateKeySize($startKey, 'batchScan');
+        }
+        if (is_string($endKey) && $endKey !== '') {
+            $this->validateKeySize($endKey, 'batchScan');
+        }
+    }
+
     private function validateKeySize(string $key, string $method): void
     {
         $len = strlen($key);
@@ -1815,17 +1836,7 @@ final class RawKvClient
         // Malformed (non-pair) ranges fall through to the scanner, which
         // owns their InvalidArgumentException.
         foreach ($ranges as $range) {
-            if (!is_array($range)) {
-                continue;
-            }
-            $startKey = $range[0] ?? null;
-            $endKey = $range[1] ?? null;
-            if (is_string($startKey)) {
-                $this->validateKeySize($startKey, 'batchScan');
-            }
-            if (is_string($endKey) && $endKey !== '') {
-                $this->validateKeySize($endKey, 'batchScan');
-            }
+            $this->validateBatchScanRangeSize($range);
         }
 
         return $this->scanner->batchScan($ranges, $eachLimit, $keyOnly, $this->columnFamily);
