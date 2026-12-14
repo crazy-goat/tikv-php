@@ -8501,7 +8501,7 @@ class TransactionTest extends TestCase
         $primaryMismatch->setPrimaryMismatch(new PrimaryMismatch());
 
         return [
-            'empty payload' => [new KeyError(), 'unknown error'],
+            'empty payload' => [new KeyError(), 'unknown error during rollback'],
             'primary_mismatch' => [$primaryMismatch, 'PrimaryMismatch'],
         ];
     }

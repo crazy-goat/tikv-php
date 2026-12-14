@@ -2517,8 +2517,13 @@ implementing issue #415:
 ## Prewrite `KeyError` handling must be exhaustive and fail-closed (TXN-09, issue #214)
 
 `KeyError` is a flat protobuf message whose variant fields are independently
-nullable (no `oneof` is involved); TiKV sets at most one variant field per
-response. The optional `debug_info` field (100) is a `kvrpcpb.DebugInfo`
+nullable (no `oneof` is involved). TiKV does **not** set at most one variant
+field per response: newer releases co-set the compatibility `retryable`
+string with `conflict` and with `txn_lock_not_found`, so every handler picks
+exactly one winner through the shared `KeyErrorMapper` precedence tables
+(issue #847) instead of re-implementing variant branching. An empty
+`KeyError` payload renders as `unknown error during <operation>` via
+`KeyErrorDescriber::describe($error, $operation)`. The optional `debug_info` field (100) is a `kvrpcpb.DebugInfo`
 message that may accompany it. `getX() !== null` / `getX() !== ''` is how the
 variant is identified. (In `kvrpcpb.proto` the only `oneof` is
 `CompactError.error`; `CheckTxnStatusResponse.error` is a plain `KeyError`

@@ -28,7 +28,6 @@ use CrazyGoat\TiKV\Client\Observability\DebugLogging;
 use CrazyGoat\TiKV\Client\Observability\MetricsInterface;
 use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
-use CrazyGoat\TiKV\Client\Region\KeyErrorDescriber;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionGrouper;
@@ -1002,13 +1001,20 @@ final readonly class TxnReader
     ): void {
         $locks = [];
         foreach ($pairErrors as [$error, $fallbackKey]) {
-            $locked = $error->getLocked();
-            if ($locked !== null) {
-                if ($locked->getKey() === '') {
-                    $locked->setKey($fallbackKey);
-                }
-                $locks[] = $locked;
+            // Fatal variants pre-empt lock resolution (issue #847, from
+            // #221): a response carrying one locked pair and one abort
+            // pair must surface the typed abort immediately instead of
+            // spending a resolve RPC and a retry first. Any non-locked
+            // outcome goes through the single-error handler, which throws.
+            $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Read, $operation);
+            if ($outcome->kind !== KeyErrorOutcomeKind::Locked) {
+                $this->handleReadKeyError($error, $fallbackKey, $operation, $budget);
             }
+            $locked = $outcome->locked;
+            if ($locked->getKey() === '') {
+                $locked->setKey($fallbackKey);
+            }
+            $locks[] = $locked;
         }
 
         if ($locks !== []) {
@@ -1016,9 +1022,8 @@ final readonly class TxnReader
             throw new TxnRetryableException($this->lockRetryMessage($operation), BackoffType::TxnLock);
         }
 
-        foreach ($pairErrors as [$error, $fallbackKey]) {
-            $this->handleReadKeyError($error, $fallbackKey, $operation, $budget);
-        }
+        // Only an empty $pairErrors reaches here (callers guard on
+        // non-empty); there is nothing to resolve and nothing to throw.
     }
 
     /**
@@ -1032,8 +1037,12 @@ final readonly class TxnReader
         string $operation,
         ?RetryBudget $budget = null,
     ): never {
-        $locked = $error->getLocked();
-        if ($locked !== null) {
+        // Shared mapping (issue #847); the read profile decides locked →
+        // abort → retryable → fail-closed unknown.
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Read, strtolower($operation));
+
+        if ($outcome->kind === KeyErrorOutcomeKind::Locked) {
+            $locked = $outcome->locked;
             $rawPrimary = $locked->getPrimaryLock();
             $primary = $rawPrimary !== ''
                 ? $rawPrimary
@@ -1046,18 +1055,16 @@ final readonly class TxnReader
             throw new TxnRetryableException($this->lockRetryMessage($operation), BackoffType::TxnLock);
         }
 
-        $retryable = $error->getRetryable();
-        if ($retryable !== '') {
-            throw new TransactionConflictException($retryable);
+        if ($outcome->kind === KeyErrorOutcomeKind::Abort) {
+            throw self::gcExceptionFromAbort($outcome->detail);
         }
 
-        $abort = $error->getAbort();
-        if ($abort !== '') {
-            throw self::gcExceptionFromAbort($abort);
+        if ($outcome->kind === KeyErrorOutcomeKind::Retryable) {
+            throw new TransactionConflictException($outcome->detail);
         }
 
         throw new TiKvException(
-            sprintf('%s failed: %s', $operation, KeyErrorDescriber::describe($error)),
+            sprintf('%s failed: %s', $operation, $outcome->detail),
         );
     }
 

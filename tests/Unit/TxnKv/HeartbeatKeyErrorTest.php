@@ -210,7 +210,7 @@ final class HeartbeatKeyErrorTest extends TestCase
     {
         $e = $this->heartbeatKeyError(new KeyError());
 
-        self::assertSame('Heartbeat failed: unknown error', $e->getMessage());
+        self::assertSame('Heartbeat failed: unknown error during heartbeat', $e->getMessage());
     }
 
     public function testDescribeCoversEveryMessageVariant(): void

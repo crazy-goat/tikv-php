@@ -47,7 +47,6 @@ use CrazyGoat\TiKV\Client\Observability\TraceCategory;
 use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
 use CrazyGoat\TiKV\Client\RawKv\RawKvSplitter;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
-use CrazyGoat\TiKV\Client\Region\KeyErrorDescriber;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
 use CrazyGoat\TiKV\Client\Region\RegionGrouper;
@@ -1140,27 +1139,23 @@ final readonly class TwoPhaseCommitter
      */
     private function handleHeartbeatError(KeyError $error, string $primary): never
     {
-        $retryable = $error->getRetryable();
-        if ($retryable !== '') {
-            throw new TransactionConflictException('Heartbeat failed: retryable: ' . $retryable);
-        }
+        // Shared mapping (issue #847); the heartbeat profile keeps the
+        // retryable/abort-before-locked precedence and never resolves.
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Heartbeat, 'heartbeat');
 
-        $abort = $error->getAbort();
-        if ($abort !== '') {
-            throw new TransactionConflictException('Heartbeat failed: abort: ' . $abort);
-        }
-
-        $locked = $error->getLocked();
-        if ($locked !== null) {
-            throw new TxnRetryableException(
+        throw match ($outcome->kind) {
+            KeyErrorOutcomeKind::Retryable => new TransactionConflictException(
+                'Heartbeat failed: retryable: ' . $outcome->detail,
+            ),
+            KeyErrorOutcomeKind::Abort => new TransactionConflictException(
+                'Heartbeat failed: abort: ' . $outcome->detail,
+            ),
+            KeyErrorOutcomeKind::Locked => new TxnRetryableException(
                 sprintf('Heartbeat failed: locked key %s', $this->keyRedactor->redactKey($primary)),
                 BackoffType::TxnLock,
-            );
-        }
-
-        throw new TiKvException(
-            'Heartbeat failed: ' . KeyErrorDescriber::describe($error),
-        );
+            ),
+            default => new TiKvException('Heartbeat failed: ' . $outcome->detail),
+        };
     }
 
     // ---------------------------------------------------------------
@@ -1610,73 +1605,50 @@ final readonly class TwoPhaseCommitter
     private function handlePrewriteErrors(iterable $errors, ?RetryBudget $budget = null): void
     {
         foreach ($errors as $keyError) {
-            $deadlock = $keyError->getDeadlock();
-            if ($deadlock !== null) {
-                $this->throwDeadlock($deadlock, 'Deadlock detected during prewrite');
-            }
+            // Shared mapping (issue #847): deadlock → locked → conflict →
+            // named variants → abort → retryable → fail-closed unknown.
+            // Every arm throws; an unrecognised variant must never fall
+            // through to the commit phase (issue #214).
+            $outcome = KeyErrorMapper::map($keyError, KeyErrorProfile::Prewrite, 'prewrite');
 
-            $locked = $keyError->getLocked();
-            if ($locked !== null) {
-                $rawPrimary = $locked->getPrimaryLock();
-                $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
-                $this->lockResolver->resolveLock(
-                    $lockPrimary,
-                    $locked,
-                    $budget?->remainingDeadlineMs() ?? 0,
-                );
-                throw new TxnRetryableException(
-                    'Lock conflict during prewrite, resolved - retry',
-                    BackoffType::TxnLock,
-                );
+            switch ($outcome->kind) {
+                case KeyErrorOutcomeKind::Deadlock:
+                    // $outcome->deadlock is set exactly for this kind.
+                    $this->throwDeadlock($outcome->deadlock, 'Deadlock detected during prewrite');
+                case KeyErrorOutcomeKind::Locked:
+                    $locked = $outcome->locked;
+                    $rawPrimary = $locked->getPrimaryLock();
+                    $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
+                    $this->lockResolver->resolveLock(
+                        $lockPrimary,
+                        $locked,
+                        $budget?->remainingDeadlineMs() ?? 0,
+                    );
+                    throw new TxnRetryableException(
+                        'Lock conflict during prewrite, resolved - retry',
+                        BackoffType::TxnLock,
+                    );
+                case KeyErrorOutcomeKind::Conflict:
+                    throw new TransactionConflictException('Write conflict during prewrite');
+                case KeyErrorOutcomeKind::Named:
+                    // Named variants (issue #214, TXN-09): each maps to a
+                    // definite outcome. `commit_ts_too_large` fails closed:
+                    // throwing is safer than the old silent success, and a
+                    // client-go-style bounded-commit-ts retry is out of scope.
+                    throw new TransactionConflictException(match ($outcome->detail) {
+                        'already_exist' => 'Prewrite failed: key already exists',
+                        'assertion_failed' => 'Prewrite failed: assertion failed',
+                        'primary_mismatch' => 'Prewrite failed: primary lock mismatch',
+                        'txn_not_found' => 'Prewrite failed: transaction not found',
+                        'commit_ts_too_large' => 'Prewrite failed: commit timestamp too large',
+                        default => 'Prewrite failed: ' . $outcome->detail,
+                    });
+                case KeyErrorOutcomeKind::Abort:
+                case KeyErrorOutcomeKind::Retryable:
+                    throw new TransactionConflictException($outcome->detail);
+                default:
+                    throw new TiKvException('Prewrite failed: ' . $outcome->detail);
             }
-
-            $conflict = $keyError->getConflict();
-            if ($conflict !== null) {
-                throw new TransactionConflictException('Write conflict during prewrite');
-            }
-
-            $retryable = $keyError->getRetryable();
-            if ($retryable !== '') {
-                throw new TransactionConflictException($retryable);
-            }
-
-            $abort = $keyError->getAbort();
-            if ($abort !== '') {
-                throw new TransactionConflictException($abort);
-            }
-
-            // Named but previously unhandled variants (issue #214, TXN-09).
-            // Each maps to a definite, typed client outcome; the transaction
-            // must not proceed to commit keys whose prewrite failed.
-            if ($keyError->getAlreadyExist() !== null) {
-                throw new TransactionConflictException('Prewrite failed: key already exists');
-            }
-
-            if ($keyError->getAssertionFailed() !== null) {
-                throw new TransactionConflictException('Prewrite failed: assertion failed');
-            }
-
-            if ($keyError->getPrimaryMismatch() !== null) {
-                throw new TransactionConflictException('Prewrite failed: primary lock mismatch');
-            }
-
-            if ($keyError->getTxnNotFound() !== null) {
-                throw new TransactionConflictException('Prewrite failed: transaction not found');
-            }
-
-            if ($keyError->getCommitTsTooLarge() !== null) {
-                // Fail closed (issue #214): throwing is safer than the old
-                // silent success. A client-go-style max_commit_ts fallback
-                // that retries the 2PC with a bounded commit ts is out of
-                // scope here.
-                throw new TransactionConflictException('Prewrite failed: commit timestamp too large');
-            }
-
-            // Fail closed: an unrecognised variant must never be treated as a
-            // successful prewrite and fall through to the commit phase.
-            throw new TiKvException(
-                'Prewrite failed: ' . KeyErrorDescriber::describe($keyError),
-            );
         }
     }
 
@@ -2103,19 +2075,18 @@ final readonly class TwoPhaseCommitter
 
     private function handleCommitError(KeyError $error): void
     {
-        $retryable = $error->getRetryable();
-        if ($retryable !== '') {
-            throw new TransactionConflictException($retryable);
-        }
-        $abort = $error->getAbort();
-        if ($abort !== '') {
-            throw new TransactionConflictException($abort);
-        }
+        // Shared mapping (issue #847): the commit profile distinguishes
+        // only the compatibility strings; every structured variant stays
+        // Unknown and fails closed below.
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Commit, 'commit');
 
         // A commit response carrying any other KeyError is not a successful
         // commit. Until a variant has an explicit, safe recovery path, fail
         // closed rather than marking the transaction committed.
-        throw new TiKvException('Commit failed: ' . KeyErrorDescriber::describe($error));
+        throw match ($outcome->kind) {
+            KeyErrorOutcomeKind::Retryable, KeyErrorOutcomeKind::Abort => new TransactionConflictException($outcome->detail),
+            default => new TiKvException('Commit failed: ' . $outcome->detail),
+        };
     }
 
     // ---------------------------------------------------------------
@@ -2379,61 +2350,44 @@ final readonly class TwoPhaseCommitter
      */
     private function handleRollbackError(KeyError $error, ?RetryBudget $budget = null): void
     {
-        $locked = $error->getLocked();
-        if ($locked !== null) {
-            $rawPrimary = $locked->getPrimaryLock();
-            $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
-            // Active locks propagate a retryable exception; after they expire,
-            // retry rollback so the rollback RPC can be attempted again.
-            $this->lockResolver->resolveLock(
-                $lockPrimary,
-                $locked,
-                $budget?->remainingDeadlineMs() ?? 0,
-            );
-            throw new TxnRetryableException(
-                'Lock encountered during rollback, resolved - retry',
-                BackoffType::TxnLock,
-            );
-        }
+        // Shared mapping (issue #847); the rollback profile owns the
+        // precedence documented above: locked → abort → already-gone
+        // success → conflict → retryable → fail-closed unknown.
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Rollback, 'rollback');
 
-        // `abort` is the one compatibility string that must never be
-        // swallowed by a structured variant: the transaction is known to
-        // have failed for good, so retrying the rollback cannot help.
-        $abort = $error->getAbort();
-        if ($abort !== '') {
-            throw new TransactionConflictException(
-                'Abort during rollback: ' . $abort,
-            );
+        switch ($outcome->kind) {
+            case KeyErrorOutcomeKind::Locked:
+                $locked = $outcome->locked;
+                $rawPrimary = $locked->getPrimaryLock();
+                $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
+                // Active locks propagate a retryable exception; after they expire,
+                // retry rollback so the rollback RPC can be attempted again.
+                $this->lockResolver->resolveLock(
+                    $lockPrimary,
+                    $locked,
+                    $budget?->remainingDeadlineMs() ?? 0,
+                );
+                throw new TxnRetryableException(
+                    'Lock encountered during rollback, resolved - retry',
+                    BackoffType::TxnLock,
+                );
+            case KeyErrorOutcomeKind::Abort:
+                throw new TransactionConflictException(
+                    'Abort during rollback: ' . $outcome->detail,
+                );
+            case KeyErrorOutcomeKind::TxnGone:
+                // Intentional success: nothing left to clean up.
+                return;
+            case KeyErrorOutcomeKind::Conflict:
+                throw new TransactionConflictException('Write conflict during rollback');
+            case KeyErrorOutcomeKind::Retryable:
+                throw new TxnRetryableException(
+                    'Retryable error during rollback: ' . $outcome->detail,
+                    BackoffType::TxnLock,
+                );
+            default:
+                throw new TiKvException('Rollback failed: ' . $outcome->detail);
         }
-
-        // The lock (or the whole transaction) is already gone: there is
-        // nothing left to roll back, so this is an intentional success.
-        // Checked before the compatibility `retryable` string because TiKV
-        // co-sets `retryable` with `txn_lock_not_found` (newer releases);
-        // the structured variant is the more precise signal.
-        if ($error->getTxnNotFound() !== null || $error->getTxnLockNotFound() !== null) {
-            return;
-        }
-
-        // A structured conflict is a definite failure, not a transient lock
-        // wait. TiKV co-sets `retryable` with `conflict`, so this branch must
-        // precede the compatibility string (same mapping as prewrite and
-        // pessimistic lock).
-        if ($error->getConflict() !== null) {
-            throw new TransactionConflictException('Write conflict during rollback');
-        }
-
-        $retryable = $error->getRetryable();
-        if ($retryable !== '') {
-            throw new TxnRetryableException(
-                'Retryable error during rollback: ' . $retryable,
-                BackoffType::TxnLock,
-            );
-        }
-
-        throw new TiKvException(
-            'Rollback failed: ' . KeyErrorDescriber::describe($error),
-        );
     }
 
     // ---------------------------------------------------------------
@@ -2882,13 +2836,17 @@ final readonly class TwoPhaseCommitter
 
                             if (count($errors) > 0) {
                                 foreach ($errors as $keyError) {
-                                    $deadlock = $keyError->getDeadlock();
-                                    if ($deadlock !== null) {
-                                        $this->throwDeadlock($deadlock, 'Deadlock detected during pessimistic lock');
+                                    // Shared mapping (issue #847); the pessimistic-lock
+                                    // profile owns the precedence. Every non-locked
+                                    // arm throws (fail-closed, issue #454).
+                                    $outcome = KeyErrorMapper::map($keyError, KeyErrorProfile::PessimisticLock, 'pessimistic lock');
+
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Deadlock) {
+                                        $this->throwDeadlock($outcome->deadlock, 'Deadlock detected during pessimistic lock');
                                     }
 
-                                    $locked = $keyError->getLocked();
-                                    if ($locked !== null) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Locked) {
+                                        $locked = $outcome->locked;
                                         $rawPrimary = $locked->getPrimaryLock();
                                         $lockPrimary = (string) ($rawPrimary !== '' ? $rawPrimary : $locked->getKey());
                                         // This per-region lock loop performs bounded retries;
@@ -2919,24 +2877,21 @@ final readonly class TwoPhaseCommitter
                                         break;
                                     }
 
-                                    $conflict = $keyError->getConflict();
-                                    if ($conflict !== null) {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Conflict) {
                                         throw new TransactionConflictException(
                                             'Write conflict during pessimistic lock',
                                         );
                                     }
 
-                                    $retryable = $keyError->getRetryable();
-                                    if ($retryable !== '') {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Abort) {
                                         throw new TransactionConflictException(
-                                            'Pessimistic lock failed: retryable: ' . $retryable,
+                                            'Pessimistic lock failed: abort: ' . $outcome->detail,
                                         );
                                     }
 
-                                    $abort = $keyError->getAbort();
-                                    if ($abort !== '') {
+                                    if ($outcome->kind === KeyErrorOutcomeKind::Retryable) {
                                         throw new TransactionConflictException(
-                                            'Pessimistic lock failed: abort: ' . $abort,
+                                            'Pessimistic lock failed: retryable: ' . $outcome->detail,
                                         );
                                     }
 
@@ -2947,7 +2902,7 @@ final readonly class TwoPhaseCommitter
                                     // keys it does not hold a lock on. Mirrors the
                                     // #214 handling of unrecognised prewrite variants.
                                     throw new TiKvException(
-                                        'Pessimistic lock failed: ' . KeyErrorDescriber::describe($keyError),
+                                        'Pessimistic lock failed: ' . $outcome->detail,
                                     );
                                 }
                             }

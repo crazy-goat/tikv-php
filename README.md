@@ -228,7 +228,9 @@ of the contract.
   `RawKv\RawKvRangeOps`, `RawKv\SstIngestor`, `TxnKv\TxnReader`,
   `TxnKv\TwoPhaseCommitter`, `TxnKv\LockResolver`, `TxnKv\TransactionState`,
   `TxnKv\RollbackRegroupSignal`, `TxnKv\ResolvedTxnStatusCache`,
-  `TxnKv\ResolvedLockTracker`;
+  `TxnKv\ResolvedLockTracker`, `TxnKv\KeyErrorMapper`,
+  `TxnKv\KeyErrorOutcome`, `TxnKv\KeyErrorOutcomeKind`,
+  `TxnKv\KeyErrorProfile`;
 - `Retry\` — except `Retry\RetryBudgetExhaustedException` and
   `Retry\ErrorKind`, which the table above covers: `Retry\Backoff`,
   `Retry\BackoffType`, `Retry\ErrorClassifier`, `Retry\RetryBudget`,

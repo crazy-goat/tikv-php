@@ -1033,28 +1033,21 @@ final readonly class LockResolver
             'error' => $detail,
         ]);
 
-        // Structured variants are decided before the compatibility
-        // `retryable` string, which newer TiKV co-sets with `txn_lock_not_found`
-        // (#559). `abort` is fatal even when a retryable string tags along.
-        if (
-            $error->getAbort() !== ''
-            || $error->hasTxnNotFound()
-            || $error->hasTxnLockNotFound()
-        ) {
-            throw new TiKvException('ResolveLock failed: ' . $detail);
-        }
+        // Shared mapping (issue #847): the resolve-lock profile decides
+        // `abort` and the already-gone variants (Named — fatal here, unlike
+        // rollback, because a resolve response carries no per-key outcome)
+        // before the compatibility `retryable` string, which newer TiKV
+        // co-sets with `txn_lock_not_found` (#559). Only a bare retryable
+        // retries; every other variant fails closed.
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::ResolveLock);
 
-        if ($error->getRetryable() !== '') {
+        if ($outcome->kind === KeyErrorOutcomeKind::Retryable) {
             throw new TxnRetryableException(
                 'ResolveLock failed: ' . $detail,
                 BackoffType::TxnLock,
             );
         }
 
-        // Any other variant fails closed too. Unlike rollback (#559),
-        // `txn_not_found` / `txn_lock_not_found` are not success here: a
-        // resolve carries no per-key outcome, so only a clean response may be
-        // reported as resolved.
         throw new TiKvException('ResolveLock failed: ' . $detail);
     }
 

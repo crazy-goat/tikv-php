@@ -15,10 +15,18 @@ use CrazyGoat\TiKV\Client\Util\ServerText;
  */
 final class KeyErrorDescriber
 {
-    public static function describe(?object $keyError): string
+    /**
+     * @param string $operation operation label for the empty-payload
+     *     fallback (issue #847): an error with no variant set renders as
+     *     `unknown error during <operation>` instead of a bare
+     *     `unknown error`, so the message keeps its context. Callers that
+     *     already prefix the operation may pass '' (the default) and get
+     *     the historical text. Never key material either way.
+     */
+    public static function describe(?object $keyError, string $operation = ''): string
     {
         if ($keyError === null) {
-            return 'unknown error';
+            return self::unknownText($operation);
         }
 
         $parts = [];
@@ -44,7 +52,12 @@ final class KeyErrorDescriber
             }
         }
 
-        return $parts !== [] ? implode(', ', $parts) : 'unknown error';
+        return $parts !== [] ? implode(', ', $parts) : self::unknownText($operation);
+    }
+
+    private static function unknownText(string $operation): string
+    {
+        return $operation !== '' ? "unknown error during {$operation}" : 'unknown error';
     }
 
     private const MESSAGE_FIELDS = [
