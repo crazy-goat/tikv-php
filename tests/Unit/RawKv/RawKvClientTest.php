@@ -2254,13 +2254,11 @@ class RawKvClientTest extends TestCase
 
         $this->assertSame([32, 32], $limits, 'two bounded PD calls for 40 regions');
         $this->assertCount(40, $requests);
-        $ranges = array_map(
-            static fn(RawDeleteRangeRequest $request): array => [
-                $request->getStartKey(),
-                $request->getEndKey(),
-            ],
-            $requests,
-        );
+        $ranges = [];
+        foreach ($requests as $request) {
+            self::assertInstanceOf(RawDeleteRangeRequest::class, $request);
+            $ranges[] = [(string) $request->getStartKey(), (string) $request->getEndKey()];
+        }
         sort($ranges);
         $this->assertSame(['00', '01'], $ranges[0]);
         $this->assertSame(['39', ''], $ranges[39]);
