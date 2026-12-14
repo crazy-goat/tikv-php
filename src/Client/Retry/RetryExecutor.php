@@ -22,6 +22,7 @@ use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 
 final readonly class RetryExecutor
@@ -58,6 +59,8 @@ final readonly class RetryExecutor
      */
     private ?\Closure $classifier;
 
+    private KeyRedactorInterface $keyRedactor;
+
     /**
      * @param (callable(TiKvException): RetryVerdict)|null $classifier
      *        Client-level classifier (issue #719), consulted when the
@@ -93,6 +96,7 @@ final readonly class RetryExecutor
          */
         private ?RetryBudget $budget = null,
         ?callable $classifier = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         if ($maxAttempts < 1) {
             throw new \InvalidArgumentException('maxAttempts must be >= 1');
@@ -100,6 +104,7 @@ final readonly class RetryExecutor
         if ($deadlineMs < 0) {
             throw new \InvalidArgumentException('deadlineMs must be >= 0');
         }
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->classifier = $classifier !== null ? \Closure::fromCallable($classifier) : null;
     }
 
@@ -153,7 +158,7 @@ final readonly class RetryExecutor
             // zero-backoff classification.
             if ($attempt >= $this->maxAttempts) {
                 $this->logger->error('Retry attempt cap exhausted', [
-                    'key' => KeyRedactor::redact($key),
+                    'key' => $this->keyRedactor->redactKey($key),
                     'attempt' => $attempt,
                     'maxAttempts' => $this->maxAttempts,
                     'totalBackoffMs' => $budget->totalBackoffMs(),
@@ -162,7 +167,7 @@ final readonly class RetryExecutor
                     sprintf(
                         'Retry attempt cap (%d) exhausted for key %s',
                         $this->maxAttempts,
-                        KeyRedactor::redact($key),
+                        $this->keyRedactor->redactKey($key),
                     ),
                     $attempt,
                     $budget->totalBackoffMs(),
@@ -231,7 +236,7 @@ final readonly class RetryExecutor
                         $this->invalidateRegionForFatalError($e, $key);
 
                         $this->logger->error('Fatal error, not retrying', [
-                            'key' => KeyRedactor::redact($key),
+                            'key' => $this->keyRedactor->redactKey($key),
                             'error' => $e->getMessage(),
                         ]);
                         $this->recordStoreFailure($e);
@@ -281,7 +286,7 @@ final readonly class RetryExecutor
                                 $this->retryInvalidationReason($e),
                             );
                             $this->logger->info('Invalidated region on retry', [
-                                'key' => KeyRedactor::redact($key),
+                                'key' => $this->keyRedactor->redactKey($key),
                                 'regionId' => $cached->regionId,
                                 'errorKind' => $e instanceof RegionException ? $e->errorKind?->value : null,
                             ]);
@@ -300,7 +305,7 @@ final readonly class RetryExecutor
                         // 660 s TTL.
                         //
                         // The region may already be gone here: TxnKV call
-                        // sites run RegionErrorHandler::check() before the
+                        // sites run RegionErrorHandler::check(, keyRedactor: $this->keyRedactor) before the
                         // executor sees the exception, so the StoreNotMatch
                         // payload's request_store_id (or the target/region
                         // captured for this attempt) is the fallback.
@@ -323,7 +328,7 @@ final readonly class RetryExecutor
                     $serverBusyBackoffMs = $budget->addServerBusy($sleepMs);
                     if ($serverBusyBackoffMs > $this->serverBusyBudgetMs) {
                         $this->logger->error('ServerBusy budget exhausted', [
-                            'key' => KeyRedactor::redact($key),
+                            'key' => $this->keyRedactor->redactKey($key),
                             'attempt' => $attemptBeforeInspection,
                             'serverBusyBackoffMs' => $serverBusyBackoffMs,
                             'serverBusyBudgetMs' => $this->serverBusyBudgetMs,
@@ -332,7 +337,7 @@ final readonly class RetryExecutor
                             sprintf(
                                 'ServerBusy budget (%d ms) exhausted for key %s',
                                 $this->serverBusyBudgetMs,
-                                KeyRedactor::redact($key),
+                                $this->keyRedactor->redactKey($key),
                             ),
                             $attemptBeforeInspection,
                             $serverBusyBackoffMs,
@@ -344,7 +349,7 @@ final readonly class RetryExecutor
                     $totalBackoffMs = $budget->addBackoff($sleepMs);
                     if ($totalBackoffMs > $this->maxBackoffMs) {
                         $this->logger->error('Retry budget exhausted', [
-                            'key' => KeyRedactor::redact($key),
+                            'key' => $this->keyRedactor->redactKey($key),
                             'attempt' => $attemptBeforeInspection,
                             'totalBackoffMs' => $totalBackoffMs,
                             'maxBackoffMs' => $this->maxBackoffMs,
@@ -353,7 +358,7 @@ final readonly class RetryExecutor
                             sprintf(
                                 'Retry backoff budget (%d ms) exhausted for key %s',
                                 $this->maxBackoffMs,
-                                KeyRedactor::redact($key),
+                                $this->keyRedactor->redactKey($key),
                             ),
                             $attemptBeforeInspection,
                             $totalBackoffMs,
@@ -364,7 +369,7 @@ final readonly class RetryExecutor
                 }
 
                 $this->logger->warning('Retrying operation', [
-                    'key' => KeyRedactor::redact($key),
+                    'key' => $this->keyRedactor->redactKey($key),
                     'attempt' => $attemptBeforeInspection,
                     'backoffType' => $backoffType->name,
                     'sleepMs' => $sleepMs,
@@ -424,6 +429,7 @@ final readonly class RetryExecutor
             $this->metrics,
             $this->newBudget(),
             $this->classifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -482,7 +488,7 @@ final readonly class RetryExecutor
             return;
         }
         $this->logger->error('Retry deadline exhausted', [
-            'key' => KeyRedactor::redact($key),
+            'key' => $this->keyRedactor->redactKey($key),
             'attempt' => $attempt,
             'elapsedMs' => $elapsedMs,
             'deadlineMs' => $this->deadlineMs,
@@ -491,7 +497,7 @@ final readonly class RetryExecutor
             sprintf(
                 'Retry deadline (%d ms) exhausted for key %s',
                 $this->deadlineMs,
-                KeyRedactor::redact($key),
+                $this->keyRedactor->redactKey($key),
             ),
             $attempt,
             $elapsedMs,
@@ -673,7 +679,7 @@ final readonly class RetryExecutor
             return false;
         }
 
-        // RegionErrorHandler::check() captures the entry before invalidating
+        // RegionErrorHandler::check(, keyRedactor: $this->keyRedactor) captures the entry before invalidating
         // it at TxnKV call sites; RawKV checks run without a cache, so the
         // entry is still there. Either way the leader store is needed to
         // seed the new regions, because metapb.Region carries no leader.
@@ -681,7 +687,7 @@ final readonly class RetryExecutor
         $regions = $this->regionResolver->regionsFromEpochNotMatch($payload, $staleRegion);
         if ($regions === []) {
             $this->logger->info('EpochNotMatch current_regions unusable; falling back to PD', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
             ]);
 
             return false;
@@ -697,7 +703,7 @@ final readonly class RetryExecutor
 
         if (!$coveringRegion instanceof RegionInfo) {
             $this->logger->info('EpochNotMatch current_regions do not cover key; falling back to PD', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
             ]);
 
             return false;
@@ -717,7 +723,7 @@ final readonly class RetryExecutor
         $this->metrics->regionCacheHit('epoch_not_match_refresh');
 
         $this->logger->info('Region cache refreshed from EpochNotMatch current_regions', [
-            'key' => KeyRedactor::redact($key),
+            'key' => $this->keyRedactor->redactKey($key),
             'regionId' => $coveringRegion->regionId,
             'regionIds' => array_map(
                 static fn(RegionInfo $region): int => $region->regionId,
@@ -767,7 +773,7 @@ final readonly class RetryExecutor
      * cached address (issue #245).
      *
      * `$cached` is the region the request was routed through, when known.
-     * RegionErrorHandler::check() may already have removed it at TxnKV call
+     * RegionErrorHandler::check(, keyRedactor: $this->keyRedactor) may already have removed it at TxnKV call
      * sites, in which case the StoreNotMatch payload still names the store.
      * `$failedStoreId` is the store the failed attempt actually targeted
      * (from the caller's ReplicaReadTarget), when known.
@@ -1063,7 +1069,7 @@ final readonly class RetryExecutor
             if ($cached instanceof RegionInfo && $this->regionUsesStore($cached, $e->storeId)) {
                 $this->regionCache->invalidate($cached->regionId, 'fatal_region_error');
                 $this->logger->info('Invalidated region on fatal routing error', [
-                    'key' => KeyRedactor::redact($key),
+                    'key' => $this->keyRedactor->redactKey($key),
                     'regionId' => $cached->regionId,
                     'errorKind' => null,
                 ]);
@@ -1084,7 +1090,7 @@ final readonly class RetryExecutor
 
                 $this->regionCache->invalidate($region->regionId, 'fatal_region_error');
                 $this->logger->info('Invalidated region on fatal routing error', [
-                    'key' => KeyRedactor::redact($key),
+                    'key' => $this->keyRedactor->redactKey($key),
                     'regionId' => $region->regionId,
                     'errorKind' => null,
                 ]);
@@ -1096,7 +1102,7 @@ final readonly class RetryExecutor
         $cached = $this->regionCache->getByKey($key);
         if (!$cached instanceof RegionInfo) {
             // Either nothing was cached under this key, or the source of the
-            // region error (RegionErrorHandler::check()) already dropped the
+            // region error (RegionErrorHandler::check(, keyRedactor: $this->keyRedactor)) already dropped the
             // entry and emitted for it. Either way there is no state change to
             // count (issue #474's single-emission rule).
             return;
@@ -1106,7 +1112,7 @@ final readonly class RetryExecutor
         // here — do not emit here too.
         $this->regionCache->invalidate($cached->regionId, 'fatal_region_error');
         $this->logger->info('Invalidated region on fatal routing error', [
-            'key' => KeyRedactor::redact($key),
+            'key' => $this->keyRedactor->redactKey($key),
             'regionId' => $cached->regionId,
             'errorKind' => $e instanceof RegionException ? $e->errorKind?->value : null,
         ]);
@@ -1142,7 +1148,7 @@ final readonly class RetryExecutor
                 // The cache emits regionInvalidated('not_leader') itself.
                 $this->regionCache->invalidate($regionId, 'not_leader');
                 $this->logger->info('NotLeader hint peer unknown, invalidated region', [
-                    'key' => KeyRedactor::redact($key),
+                    'key' => $this->keyRedactor->redactKey($key),
                     'regionId' => $regionId,
                     'hintStoreId' => $leaderStoreId,
                 ]);
@@ -1151,7 +1157,7 @@ final readonly class RetryExecutor
             // The cache emits regionInvalidated('not_leader') itself.
             $this->regionCache->invalidate($regionId, 'not_leader');
             $this->logger->info('NotLeader without hint, invalidated region', [
-                'key' => KeyRedactor::redact($key),
+                'key' => $this->keyRedactor->redactKey($key),
                 'regionId' => $regionId,
             ]);
         }

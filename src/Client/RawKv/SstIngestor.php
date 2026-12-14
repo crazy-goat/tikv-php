@@ -39,6 +39,8 @@ use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -70,6 +72,8 @@ final readonly class SstIngestor
      * is built — see `docs/configuration.md`.
      */
     private bool $debugEnabled;
+
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private GrpcClientInterface $grpc,
@@ -109,10 +113,12 @@ final readonly class SstIngestor
          * @var (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
          */
         private ?Closure $retryClassifier = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         if ($maxIngestSize < 0) {
             throw new InvalidArgumentException('maxIngestSize must be >= 0');
         }
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
     }
 
@@ -369,6 +375,7 @@ final readonly class SstIngestor
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
             classifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -397,7 +404,7 @@ final readonly class SstIngestor
             // Fails closed rather than skipping: ingest() returns void, so
             // dropping a key would report a successful bulk import that
             // never wrote it (issue #187).
-            $region = RegionGrouper::resolvedRegion($resolvedRegions, $key);
+            $region = RegionGrouper::resolvedRegion($resolvedRegions, $key, keyRedactor: $this->keyRedactor);
 
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'keys' => []];

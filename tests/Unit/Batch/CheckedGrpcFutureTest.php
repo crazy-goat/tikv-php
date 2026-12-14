@@ -13,6 +13,7 @@ use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Tests\Unit\Grpc\GrpcExtensionGate;
+use CrazyGoat\TiKV\Tests\Unit\Support\SpyKeyRedactor;
 use Google\Protobuf\Internal\Message;
 use Grpc\Call;
 use PHPUnit\Framework\TestCase;
@@ -112,6 +113,35 @@ class CheckedGrpcFutureTest extends TestCase
 
         self::assertSame($future, $checked->inner());
         self::assertSame(['k1' => 'v1'], $checked->waitForExecutor());
+    }
+
+    public function testFromBatchGetFutureRedactsPerPairErrorsThroughTheInjectedInstance(): void
+    {
+        // Issue #811: the per-pair error path redacts through the
+        // redactor handed to the factory, not the process-global one.
+        $spy = new SpyKeyRedactor();
+        $keyError = new KeyError();
+        $keyError->setRetryable('too old');
+
+        $pair = new KvPair();
+        $pair->setKey('k1');
+        $pair->setError($keyError);
+
+        $response = new RawBatchGetResponse();
+        $response->setPairs([$pair]);
+
+        $checked = CheckedGrpcFuture::fromBatchGetFuture(
+            GrpcFuture::fromWaiter(static fn(): Message => $response),
+            $spy,
+        );
+
+        try {
+            $checked->waitForExecutor();
+            self::fail('Expected a KeyErrorException');
+        } catch (KeyErrorException $e) {
+            self::assertStringContainsString('redacted(k1)', $e->getMessage());
+        }
+        self::assertContains('k1', $spy->keys);
     }
 
     public function testFromBatchGetFutureChecksPerPairErrors(): void

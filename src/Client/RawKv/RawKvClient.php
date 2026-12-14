@@ -46,6 +46,8 @@ use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -190,6 +192,15 @@ final class RawKvClient
      * default) keeps the built-in behaviour unchanged.
      */
     public const OPT_RETRY_CLASSIFIER = 'retryClassifier';
+
+    /**
+     * options[] key for the key redactor scoping this client's log
+     * redaction to an instance (issue #811): a
+     * {@see KeyRedactorInterface}. Omitted or null (the default) keeps the
+     * process-global {@see KeyRedactor::shared()} redactor, so existing
+     * users see no behaviour change.
+     */
+    public const OPT_KEY_REDACTOR = 'keyRedactor';
 
     /**
      * options[] key for the maximum number of simultaneously in-flight
@@ -392,7 +403,7 @@ final class RawKvClient
         return new self(
             $bundle->pdClient,
             new ApiV2GrpcClient($bundle->grpc, $bundle->codec, Mode::Raw),
-            new RegionCache(logger: $bundle->logger, metrics: $bundle->metrics),
+            new RegionCache(logger: $bundle->logger, metrics: $bundle->metrics, keyRedactor: self::resolveKeyRedactor($options)),
             logger: $bundle->logger,
             timeoutConfig: $bundle->timeoutConfig,
             slowLogConfig: $bundle->slowLogConfig,
@@ -420,8 +431,13 @@ final class RawKvClient
             // ownsGrpcClient does (issue #204).
             ownsPdClient: true,
             retryClassifier: self::resolveRetryClassifier($options),
+            keyRedactor: self::resolveKeyRedactor($options),
         );
     }
+
+    private readonly KeyRedactorInterface $keyRedactor;
+
+    private readonly RegionCacheInterface $regionCache;
 
     /**
      * Build a client from an existing PD client and transport.
@@ -446,7 +462,7 @@ final class RawKvClient
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
-        private readonly RegionCacheInterface $regionCache = new RegionCache(),
+        ?RegionCacheInterface $regionCache = null,
         private readonly int $maxBackoffMs = 20000,
         private readonly LoggerInterface $logger = new NullLogger(),
         private readonly int $serverBusyBudgetMs = self::DEFAULT_SERVER_BUSY_BUDGET_MS,
@@ -549,7 +565,10 @@ final class RawKvClient
          * the same seam through `create()`.
          */
         ?callable $retryClassifier = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+        $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
         if ($regionCacheRefreshMs < 0) {
             throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
         }
@@ -568,18 +587,18 @@ final class RawKvClient
         $this->retryDeadlineMs = $retryDeadlineMs;
         $this->retryClassifier = $retryClassifier !== null ? Closure::fromCallable($retryClassifier) : null;
         $this->maxConcurrency = $maxConcurrency;
-        if ($regionCache instanceof RegionCache) {
+        if ($this->regionCache instanceof RegionCache) {
             // Issue #474: regionInvalidated() is emitted from inside
             // RegionCache::invalidate() — give a user-supplied RegionCache
             // this client's metrics backend unless it already carries one.
             // A custom RegionCacheInterface implementation owns its own
             // metric behaviour and is left untouched. Mutates the shared
             // cache in place — never rebind or clone it.
-            $regionCache->attachMetricsIfAbsent($metrics);
+            $this->regionCache->attachMetricsIfAbsent($metrics);
         }
         $regionResolver ??= new RegionResolver(
             $pdClient,
-            $regionCache,
+            $this->regionCache,
             $metrics,
             $this->allowedStoreHosts,
             $this->storeHostPolicy,
@@ -588,10 +607,11 @@ final class RawKvClient
             $this->allowedStorePorts,
             $this->epochNotMatchCodec(),
             $this->storeCache,
+            keyRedactor: $this->keyRedactor,
         );
         $this->regionResolver = $regionResolver;
         $this->regionCacheWarmer = $regionCacheWarmer
-            ?? new RegionCacheWarmer($pdClient, $regionCache, $this->logger, $regionCacheRefreshMs);
+            ?? new RegionCacheWarmer($pdClient, $this->regionCache, $this->logger, $regionCacheRefreshMs);
         $this->crud = $crud ?? new RawKvCrud(
             $grpc,
             $regionResolver,
@@ -601,6 +621,7 @@ final class RawKvClient
             $this->replicaReadPolicy,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            keyRedactor: $this->keyRedactor,
         );
         $this->atomic = $atomic ?? new RawKvAtomic(
             $grpc,
@@ -610,6 +631,7 @@ final class RawKvClient
             $this->slowLogConfig,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
+            keyRedactor: $this->keyRedactor,
         );
         $this->batchCommandsMultiplexer = (!$batch instanceof \CrazyGoat\TiKV\Client\RawKv\RawKvBatch && $batchCommands)
             ? new BatchCommandsMultiplexer(GrpcBatchCommandsTransport::forClient($grpc))
@@ -629,6 +651,7 @@ final class RawKvClient
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
             ensureOpen: $this->lifecycleGuard(),
+            keyRedactor: $this->keyRedactor,
         );
         $this->scanner = $scanner ?? new RawKvScanner(
             $pdClient,
@@ -637,7 +660,7 @@ final class RawKvClient
             $timeoutConfig,
             $maxBackoffMs,
             $serverBusyBudgetMs,
-            $regionCache,
+            $this->regionCache,
             $this->logger,
             $this->slowLogConfig,
             $this->retryDeadlineMs,
@@ -649,12 +672,13 @@ final class RawKvClient
             resourceControl: $this->resourceControl,
             retryClassifier: $this->retryClassifier,
             ensureOpen: $this->lifecycleGuard(),
+            keyRedactor: $this->keyRedactor,
         );
         $this->rangeOps = $rangeOps ?? new RawKvRangeOps(
             $pdClient,
             $grpc,
             $regionResolver,
-            $regionCache,
+            $this->regionCache,
             $timeoutConfig,
             $maxBackoffMs,
             $serverBusyBudgetMs,
@@ -666,6 +690,7 @@ final class RawKvClient
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
             retryClassifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
         $this->ingestor = new SstIngestor(
             $grpc,
@@ -673,7 +698,7 @@ final class RawKvClient
             $regionResolver,
             $timeoutConfig,
             $this->logger,
-            $regionCache,
+            $this->regionCache,
             $this->maxConcurrency,
             $this->maxIngestSize,
             $this->requestContext,
@@ -683,6 +708,7 @@ final class RawKvClient
             retryDeadlineMs: $this->retryDeadlineMs,
             metrics: $metrics,
             retryClassifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 
@@ -844,6 +870,37 @@ final class RawKvClient
     }
 
     /**
+     * Resolve options['keyRedactor'] (see OPT_KEY_REDACTOR): a
+     * {@see KeyRedactorInterface} scoping redaction to this client
+     * (issue #811), or null for the process-global
+     * {@see KeyRedactor::shared()} default.
+     *
+     * @param array<string, mixed> $options
+     *
+     * @throws InvalidArgumentException When the option is neither null nor
+     *         a KeyRedactorInterface
+     */
+    private static function resolveKeyRedactor(array $options): ?KeyRedactorInterface
+    {
+        if (
+            !array_key_exists(self::OPT_KEY_REDACTOR, $options)
+            || $options[self::OPT_KEY_REDACTOR] === null
+        ) {
+            return null;
+        }
+
+        $keyRedactor = $options[self::OPT_KEY_REDACTOR];
+        if (!$keyRedactor instanceof KeyRedactorInterface) {
+            throw new InvalidArgumentException(sprintf(
+                "options['keyRedactor'] must be a KeyRedactorInterface or null, %s given",
+                get_debug_type($keyRedactor),
+            ));
+        }
+
+        return $keyRedactor;
+    }
+
+    /**
      * Resolve options['retryClassifier'] (see OPT_RETRY_CLASSIFIER) for
      * create(): a custom `TiKvException -> RetryVerdict` classifier applied
      * to every retry loop this client builds (issue #719). Omitted or null
@@ -852,6 +909,7 @@ final class RawKvClient
      * @param array<string, mixed> $options
      * @return (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
      */
+
     private static function resolveRetryClassifier(array $options): ?Closure
     {
         if (
@@ -1095,6 +1153,7 @@ final class RawKvClient
             deadlineMs: $this->retryDeadlineMs,
             metrics: $this->metrics,
             classifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
     }
 

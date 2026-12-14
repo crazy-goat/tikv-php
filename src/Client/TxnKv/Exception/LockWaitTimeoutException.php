@@ -6,6 +6,7 @@ namespace CrazyGoat\TiKV\Client\TxnKv\Exception;
 
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 /**
  * A pessimistic lock wait exhausted the client-side lock-wait budget.
@@ -26,10 +27,11 @@ final class LockWaitTimeoutException extends TiKvException
         private readonly string $key,
         private readonly int $timeoutMs,
         private readonly int $configuredWaitTimeoutMs = 0,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         parent::__construct(sprintf(
             'Lock wait timeout for key: %s (budget %dms, %s)',
-            KeyRedactor::redact($key),
+            ($keyRedactor ?? KeyRedactor::shared())->redactKey($key),
             $timeoutMs,
             $this->describeConfiguredWaitTimeout($configuredWaitTimeoutMs),
         ));

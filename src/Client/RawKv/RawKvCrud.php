@@ -26,11 +26,15 @@ use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
 final readonly class RawKvCrud
 {
+    private KeyRedactorInterface $keyRedactor;
+
     public function __construct(
         private GrpcClientInterface $grpc,
         private RegionResolver $regionResolver,
@@ -43,7 +47,10 @@ final readonly class RawKvCrud
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every request (issue #427). */
         private ResourceControl $resourceControl = new ResourceControl(),
-    ) {}
+        ?KeyRedactorInterface $keyRedactor = null,
+    ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+    }
 
     public function get(string $key, RetryExecutor $retryExecutor, string $columnFamily = ''): ?string
     {
@@ -84,7 +91,7 @@ final readonly class RawKvCrud
                         $this->timeoutMs('read'),
                     ));
                     /** @var RawGetResponse $response */
-                    RegionErrorHandler::check($response);
+                    RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
                         // The selected replica's applied index is behind: exclude
@@ -158,7 +165,7 @@ final readonly class RawKvCrud
                     $this->timeoutMs('write'),
                 ));
                 /** @var RawPutResponse $response */
-                RegionErrorHandler::check($response);
+                RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
 
                 return null;
             },
@@ -204,7 +211,7 @@ final readonly class RawKvCrud
                 $this->timeoutMs('write'),
             ));
             /** @var RawDeleteResponse $response */
-            RegionErrorHandler::check($response);
+            RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
 
             return null;
         }, targetStoreId: static function () use (&$targetStoreId): ?int {
@@ -255,7 +262,7 @@ final readonly class RawKvCrud
                         ),
                     );
                     /** @var RawGetKeyTTLResponse $response */
-                    RegionErrorHandler::check($response);
+                    RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
                         $excludedStore = $target->storeId;
@@ -300,6 +307,6 @@ final readonly class RawKvCrud
      */
     private function measure(SlowLogOperation $operation, string $key, callable $fn): mixed
     {
-        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn);
+        return SlowLog::measure($this->slowLogConfig, $this->logger, $operation, $key, $fn, keyRedactor: $this->keyRedactor);
     }
 }

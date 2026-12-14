@@ -36,6 +36,8 @@ use CrazyGoat\TiKV\Client\Region\ReplicaReadPolicy;
 use CrazyGoat\TiKV\Client\Region\RequestContextOptions;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnAbortedByGcException;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\TiKV\Client\Util\ShutdownState;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -89,6 +91,15 @@ final class TxnKvClient
      * default) keeps the built-in behaviour unchanged.
      */
     public const OPT_RETRY_CLASSIFIER = 'retryClassifier';
+
+    /**
+     * options[] key for the key redactor scoping this client's log
+     * redaction to an instance (issue #811): a
+     * {@see KeyRedactorInterface}. Omitted or null (the default) keeps the
+     * process-global {@see KeyRedactor::shared()} redactor, so existing
+     * users see no behaviour change.
+     */
+    public const OPT_KEY_REDACTOR = 'keyRedactor';
 
     /**
      * options[] key for per-client GC safe-point validation (issue #422).
@@ -358,6 +369,8 @@ final class TxnKvClient
     /** Per-instance default service ID for service safe-point registrations. */
     private readonly string $serviceId;
 
+    private readonly RegionCacheInterface $regionCache;
+
     /**
      * @param string[] $pdEndpoints PD addresses; all are used for leader
      *        discovery and failover (issue #416)
@@ -460,13 +473,16 @@ final class TxnKvClient
             maxConcurrency: self::resolveMaxConcurrency($options),
             tracer: $bundle->tracer,
             retryClassifier: self::resolveRetryClassifier($options),
+            keyRedactor: self::resolveKeyRedactor($options),
         );
     }
+
+    private readonly KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
-        private readonly RegionCacheInterface $regionCache = new RegionCache(),
+        ?RegionCacheInterface $regionCache = null,
         ?RegionResolver $regionResolver = null,
         private readonly int $maxBackoffMs = 20000,
         private readonly LoggerInterface $logger = new NullLogger(),
@@ -575,7 +591,10 @@ final class TxnKvClient
          * seam through `create()`.
          */
         ?callable $retryClassifier = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+        $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
         if ($regionCacheRefreshMs < 0) {
             throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
         }
@@ -621,6 +640,7 @@ final class TxnKvClient
                 $this->allowedStorePorts,
                 $payloadCodec,
                 $this->storeCache,
+                keyRedactor: $this->keyRedactor,
             );
         $this->regionCacheWarmer = $regionCacheWarmer
             ?? new RegionCacheWarmer($this->pdClient, $this->regionCache, $this->logger, $regionCacheRefreshMs);
@@ -711,6 +731,37 @@ final class TxnKvClient
     }
 
     /**
+     * Resolve options['keyRedactor'] (see OPT_KEY_REDACTOR): a
+     * {@see KeyRedactorInterface} scoping redaction to this client
+     * (issue #811), or null for the process-global
+     * {@see KeyRedactor::shared()} default.
+     *
+     * @param array<string, mixed> $options
+     *
+     * @throws InvalidArgumentException When the option is neither null nor
+     *         a KeyRedactorInterface
+     */
+    private static function resolveKeyRedactor(array $options): ?KeyRedactorInterface
+    {
+        if (
+            !array_key_exists(self::OPT_KEY_REDACTOR, $options)
+            || $options[self::OPT_KEY_REDACTOR] === null
+        ) {
+            return null;
+        }
+
+        $keyRedactor = $options[self::OPT_KEY_REDACTOR];
+        if (!$keyRedactor instanceof KeyRedactorInterface) {
+            throw new InvalidArgumentException(sprintf(
+                "options['keyRedactor'] must be a KeyRedactorInterface or null, %s given",
+                get_debug_type($keyRedactor),
+            ));
+        }
+
+        return $keyRedactor;
+    }
+
+    /**
      * Resolve options['retryClassifier'] (see OPT_RETRY_CLASSIFIER) for
      * create(): a custom `TiKvException -> RetryVerdict` classifier handed to
      * every transaction this client begins (issue #719). Omitted or null
@@ -719,6 +770,7 @@ final class TxnKvClient
      * @param array<string, mixed> $options
      * @return (\Closure(TiKvException): \CrazyGoat\TiKV\Client\Retry\RetryVerdict)|null
      */
+
     private static function resolveRetryClassifier(array $options): ?Closure
     {
         if (
@@ -979,6 +1031,7 @@ final class TxnKvClient
             metrics: $this->metrics,
             tracer: $this->tracer,
             priority: $priority,
+            keyRedactor: $this->keyRedactor,
         );
 
         $transaction = new Transaction(
@@ -1018,6 +1071,7 @@ final class TxnKvClient
             resourceControl: $resourceControl,
             tracer: $this->tracer,
             retryClassifier: $this->retryClassifier,
+            keyRedactor: $this->keyRedactor,
         );
 
         $this->pruneFinishedTransactions();

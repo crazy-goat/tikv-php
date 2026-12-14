@@ -7,6 +7,8 @@ namespace CrazyGoat\TiKV\Client\Codec;
 use CrazyGoat\Proto\Kvrpcpb\APIVersion;
 use CrazyGoat\TiKV\Client\Exception\KeyOutOfBoundsException;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 /**
  * API V2 key codec.
@@ -23,11 +25,14 @@ final readonly class CodecV2 implements CodecInterface
 
     private MemComparableCodec $mce;
 
+    private KeyRedactorInterface $keyRedactor;
+
     public function __construct(
         private Mode $mode,
         private int $keyspaceId,
         private string $keyspaceName = self::DEFAULT_KEYSPACE_NAME,
         ?MemComparableCodec $mce = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         if ($keyspaceId < 0 || $keyspaceId > self::MAX_KEYSPACE_ID) {
             throw new \InvalidArgumentException(sprintf(
@@ -38,6 +43,7 @@ final readonly class CodecV2 implements CodecInterface
         }
 
         $this->mce = $mce ?? new MemComparableCodec();
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
     }
 
     public function encodeKey(string $key): string
@@ -71,17 +77,32 @@ final readonly class CodecV2 implements CodecInterface
         return $encodedKey === '' || $encodedKey === $this->rawEndKey();
     }
 
+    /**
+     * The recognisable user-key portion of a malformed encoded key, for
+     * redaction: the bytes after the prefix when they are present, else
+     * a placeholder. The redactor contract takes a raw user key (issue
+     * #811 review) — feeding it the prefixed/MCE-encoded bytes would let
+     * a key-aware custom policy miss the key and would break token
+     * correlation with the other redaction paths.
+     */
+    private function recognizableKeyPortion(string $encodedKey): string
+    {
+        return strlen($encodedKey) >= self::PREFIX_LENGTH
+            ? substr($encodedKey, self::PREFIX_LENGTH)
+            : '(undecodable key)';
+    }
+
     public function decodeKey(string $encodedKey): string
     {
         if (strlen($encodedKey) < self::PREFIX_LENGTH) {
-            throw KeyOutOfBoundsException::forKey($encodedKey);
+            throw KeyOutOfBoundsException::forKey($this->recognizableKeyPortion($encodedKey), $this->keyRedactor);
         }
 
         $prefix = ord($encodedKey[0]);
         $id = unpack('N', "\x00" . substr($encodedKey, 1, 3));
         $keyspaceId = is_array($id) ? (int) ($id[1] ?? -1) : -1;
         if ($prefix !== $this->mode->prefixByte() || $keyspaceId !== $this->keyspaceId) {
-            throw KeyOutOfBoundsException::forKey($encodedKey);
+            throw KeyOutOfBoundsException::forKey($this->recognizableKeyPortion($encodedKey), $this->keyRedactor);
         }
 
         return substr($encodedKey, self::PREFIX_LENGTH);
@@ -138,7 +159,10 @@ final readonly class CodecV2 implements CodecInterface
             ($decodedStart !== '' && KeyOrder::gte($decodedStart, $rawEnd))
             || ($decodedEnd !== '' && KeyOrder::lte($decodedEnd, $prefix))
         ) {
-            throw KeyOutOfBoundsException::forKey($encodedStart !== '' ? $encodedStart : $encodedEnd);
+            throw KeyOutOfBoundsException::forKey(
+                $this->recognizableKeyPortion($encodedStart !== '' ? $decodedStart : $decodedEnd),
+                $this->keyRedactor,
+            );
         }
 
         return [

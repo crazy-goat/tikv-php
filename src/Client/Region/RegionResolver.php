@@ -27,6 +27,7 @@ use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -108,6 +109,8 @@ final readonly class RegionResolver
      */
     private const LOG_REGION_SAMPLE_SIZE = 5;
 
+    private KeyRedactorInterface $keyRedactor;
+
     /**
      * @param string[] $allowedStoreHosts Exact hostnames, DNS suffixes
      *     (leading dot: matches the domain itself and any subdomain) or
@@ -157,8 +160,10 @@ final readonly class RegionResolver
          */
         ?StoreHealthTracker $storeHealth = null,
         ?StoreAddressIndex $storeAddresses = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->storeHealth = $storeHealth ?? new StoreHealthTracker(metrics: $this->metrics);
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->storeAddresses = $storeAddresses ?? new StoreAddressIndex();
     }
 
@@ -196,7 +201,7 @@ final readonly class RegionResolver
                 sprintf(
                     'PD returned region %d that does not contain key %s',
                     $region->regionId,
-                    KeyRedactor::redact($key),
+                    $this->keyRedactor->redactKey($key),
                 ),
                 errorKind: ErrorKind::RegionNotFound,
             );
@@ -463,7 +468,7 @@ final readonly class RegionResolver
             if (!isset($resolved[$key])) {
                 throw new TiKvException(sprintf(
                     'PD could not resolve the region for key %s; refusing to silently drop it from the batch',
-                    KeyRedactor::redact((string) $key),
+                    $this->keyRedactor->redactKey((string) $key),
                 ));
             }
         }

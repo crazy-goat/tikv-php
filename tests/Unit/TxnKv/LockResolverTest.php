@@ -37,11 +37,10 @@ use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
-use CrazyGoat\TiKV\Client\Util\KeyRedactor;
-use CrazyGoat\TiKV\Tests\Unit\Support\KeyRedactorState;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\TiKV\Tests\Unit\Support\LevelFilteredLogger;
 use CrazyGoat\TiKV\Tests\Unit\Support\PlainLogger;
-use CrazyGoat\TiKV\Tests\Unit\Support\SpyRedactor;
+use CrazyGoat\TiKV\Tests\Unit\Support\SpyKeyRedactor;
 use CrazyGoat\TiKV\Tests\Unit\Support\ThrowingTracer;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -115,6 +114,7 @@ class LockResolverTest extends TestCase
         ?TraceEventInterface $tracer = null,
         ?LoggerInterface $logger = null,
         int $priority = CommandPri::Normal,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): LockResolver {
         $regionResolver = new RegionResolver($this->pdClient, $this->regionCache);
 
@@ -135,6 +135,7 @@ class LockResolverTest extends TestCase
             metrics: $metrics ?? new InMemoryMetrics(),
             tracer: $tracer ?? new InMemoryTracer(),
             priority: $priority,
+            keyRedactor: $keyRedactor,
         );
     }
 
@@ -419,16 +420,14 @@ class LockResolverTest extends TestCase
 
     public function testResolveLockDoesNotRedactTheKeyWhenDebugLoggingIsOff(): void
     {
-        KeyRedactorState::reset();
-        $spy = new SpyRedactor();
-        KeyRedactor::setRedactor($spy);
+        $spy = new SpyKeyRedactor();
 
         try {
             $this->regionCache->method('getByKey')->willReturn($this->region);
             $this->pdClient->method('getStore')->willReturn($this->makeStore());
             $this->mockGrpcCallsAndCaptureResolve($this->makeCheckTxnStatusResponse(commitVersion: 1));
 
-            $resolver = $this->createResolver(logger: new LevelFilteredLogger());
+            $resolver = $this->createResolver(logger: new LevelFilteredLogger(), keyRedactor: $spy);
             $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
 
             self::assertSame(
@@ -437,22 +436,19 @@ class LockResolverTest extends TestCase
                 'A logger that filters the debug level out must not pay for the redaction',
             );
         } finally {
-            KeyRedactorState::reset();
         }
     }
 
     public function testResolveLockRedactsTheKeyWhenDebugLoggingIsOn(): void
     {
-        KeyRedactorState::reset();
-        $spy = new SpyRedactor();
-        KeyRedactor::setRedactor($spy);
+        $spy = new SpyKeyRedactor();
 
         try {
             $this->regionCache->method('getByKey')->willReturn($this->region);
             $this->pdClient->method('getStore')->willReturn($this->makeStore());
             $this->mockGrpcCallsAndCaptureResolve($this->makeCheckTxnStatusResponse(commitVersion: 1));
 
-            $resolver = $this->createResolver(logger: new PlainLogger());
+            $resolver = $this->createResolver(logger: new PlainLogger(), keyRedactor: $spy);
             $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
 
             self::assertGreaterThan(
@@ -461,7 +457,6 @@ class LockResolverTest extends TestCase
                 'A logger that may record debug must still get the redacted key',
             );
         } finally {
-            KeyRedactorState::reset();
         }
     }
 

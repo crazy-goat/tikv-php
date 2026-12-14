@@ -37,6 +37,7 @@ use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Retry\ErrorKind;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 final class RegionErrorHandler
 {
@@ -98,6 +99,7 @@ final class RegionErrorHandler
         bool $notLeaderOwnedByRetryExecutor = true,
         bool $keyErrorsHandledByCaller = false,
         bool $checkPairErrors = true,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): void {
         // 1. Top-level region error (all response types). NotLeader oneofs
         // are handled per $notLeaderOwnedByRetryExecutor — see docblock.
@@ -236,7 +238,7 @@ final class RegionErrorHandler
 
         foreach ($pairs as $pair) {
             if ($pair->hasError()) {
-                throw self::perPairException($response, $pair);
+                throw self::perPairException($response, $pair, $keyRedactor);
             }
         }
     }
@@ -258,6 +260,7 @@ final class RegionErrorHandler
         ?RegionCacheInterface $cache = null,
         ?int $regionId = null,
         bool $notLeaderOwnedByRetryExecutor = true,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): array {
         // The region error and (absent) top-level error are checked by the
         // shared path; the pair loop is deferred to the collector so the
@@ -269,9 +272,10 @@ final class RegionErrorHandler
             $notLeaderOwnedByRetryExecutor,
             keyErrorsHandledByCaller: false,
             checkPairErrors: false,
+            keyRedactor: $keyRedactor,
         );
 
-        return self::collectBatchGetPairs($response);
+        return self::collectBatchGetPairs($response, $keyRedactor);
     }
 
     /**
@@ -285,12 +289,12 @@ final class RegionErrorHandler
      *
      * @return array<array-key, ?string>
      */
-    public static function collectBatchGetPairs(RawBatchGetResponse $response): array
+    public static function collectBatchGetPairs(RawBatchGetResponse $response, ?KeyRedactorInterface $keyRedactor = null): array
     {
         $results = [];
         foreach ($response->getPairs() as $pair) {
             if ($pair->hasError()) {
-                throw self::perPairException($response, $pair);
+                throw self::perPairException($response, $pair, $keyRedactor);
             }
             $results[$pair->getKey()] = $pair->getValue();
         }
@@ -301,12 +305,12 @@ final class RegionErrorHandler
     /**
      * Build the exception for a per-pair KeyError.
      */
-    private static function perPairException(object $response, KvPair $pair): KeyErrorException
+    private static function perPairException(object $response, KvPair $pair, ?KeyRedactorInterface $keyRedactor = null): KeyErrorException
     {
         return new KeyErrorException(sprintf(
             '%s failed: %s',
             $response instanceof RawBatchGetResponse ? 'BatchGet' : 'PerPairError',
-            self::describeKeyError($pair->getKey(), $pair->getError()),
+            self::describeKeyError($pair->getKey(), $pair->getError(), $keyRedactor),
         ));
     }
 
@@ -329,15 +333,15 @@ final class RegionErrorHandler
     /**
      * Build a human-readable description from a KeyError.
      */
-    private static function describeKeyError(string $key, ?object $keyError): string
+    private static function describeKeyError(string $key, ?object $keyError, ?KeyRedactorInterface $keyRedactor = null): string
     {
         if ($keyError === null) {
-            return sprintf('per-pair error for key %s: null', KeyRedactor::redact($key));
+            return sprintf('per-pair error for key %s: null', ($keyRedactor ?? KeyRedactor::shared())->redactKey($key));
         }
 
         return sprintf(
             'per-pair error for key %s: %s',
-            KeyRedactor::redact($key),
+            ($keyRedactor ?? KeyRedactor::shared())->redactKey($key),
             KeyErrorDescriber::describe($keyError),
         );
     }

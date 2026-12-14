@@ -36,6 +36,7 @@ use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Google\Protobuf\Internal\Message;
 use Psr\Log\LoggerInterface;
 
@@ -45,6 +46,8 @@ final readonly class RawKvBatch
     private const MAX_BATCH_PUT_SIZE = 16384;
     private const MAX_BATCH_GET_SIZE = 16384;
     private const MAX_BATCH_DELETE_SIZE = 16384;
+
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private GrpcClientInterface $grpc,
@@ -84,7 +87,10 @@ final readonly class RawKvBatch
          * @var (Closure(): void)|null
          */
         private ?Closure $ensureOpen = null,
-    ) {}
+        ?KeyRedactorInterface $keyRedactor = null,
+    ) {
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
+    }
 
     /**
      * The returned map inherits PHP's array-key semantics: a canonical
@@ -109,7 +115,7 @@ final readonly class RawKvBatch
         // sub-batch shares one retry budget (issue #223).
         $retryExecutor = $retryExecutor->beginOperation();
 
-        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver, keyRedactor: $this->keyRedactor);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
@@ -150,7 +156,7 @@ final readonly class RawKvBatch
         $results = [];
         foreach ($multiplexed as $response) {
             assert($response instanceof RawBatchGetResponse);
-            foreach (RegionErrorHandler::collectBatchGetPairs($response) as $collectedKey => $collectedValue) {
+            foreach (RegionErrorHandler::collectBatchGetPairs($response, keyRedactor: $this->keyRedactor) as $collectedKey => $collectedValue) {
                 $results[$collectedKey] = $collectedValue;
             }
         }
@@ -221,7 +227,7 @@ final readonly class RawKvBatch
                     throw new InvalidArgumentException(sprintf(
                         'TTL array is missing entries for %d key(s), first: %s',
                         count($missing),
-                        KeyRedactor::redact(strval(array_key_first($missing))),
+                        $this->keyRedactor->redactKey(strval(array_key_first($missing))),
                     ));
                 }
             }
@@ -235,7 +241,7 @@ final readonly class RawKvBatch
             // Fails closed rather than skipping: a key that never reaches
             // the wire must not be reported as a successful write (issue
             // #187).
-            $region = RegionGrouper::resolvedRegion($resolved, $key);
+            $region = RegionGrouper::resolvedRegion($resolved, $key, keyRedactor: $this->keyRedactor);
             $regionId = $region->regionId;
             if (!isset($pairsByRegion[$regionId])) {
                 $pairsByRegion[$regionId] = ['region' => $region, 'pairs' => []];
@@ -329,7 +335,7 @@ final readonly class RawKvBatch
         // sub-batch shares one retry budget (issue #223).
         $retryExecutor = $retryExecutor->beginOperation();
 
-        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver);
+        $keysByRegion = RegionGrouper::groupKeysByRegionBatch($keys, $this->regionResolver, keyRedactor: $this->keyRedactor);
 
         $batchExecutor = new BatchAsyncExecutor($this->logger);
 
@@ -599,7 +605,7 @@ final readonly class RawKvBatch
                 // Pair errors are left to the caller's collection loop, so a
                 // batch-get response is traversed once (issue #303). Write
                 // responses carry no pairs, so the flag changes nothing there.
-                RegionErrorHandler::check($response, checkPairErrors: false);
+                RegionErrorHandler::check($response, checkPairErrors: false, keyRedactor: $this->keyRedactor);
             } catch (RegionException) {
                 // Region error on the multiplexed response: recover on the
                 // unary path, whose retry wrapper invalidates the region
@@ -755,7 +761,7 @@ final readonly class RawKvBatch
                     // error check and the collection share one traversal
                     // (issue #303).
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromBatchGetFuture($inner),
+                        CheckedGrpcFuture::fromBatchGetFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchRead,
                         $key,
                     );
@@ -776,7 +782,7 @@ final readonly class RawKvBatch
                 $groups = [];
                 foreach ($keys as $k) {
                     // Fails closed rather than skipping (issue #187).
-                    $r = RegionGrouper::resolvedRegion($resolved, $k);
+                    $r = RegionGrouper::resolvedRegion($resolved, $k, keyRedactor: $this->keyRedactor);
                     $gid = $r->regionId;
                     $groups[$gid] ??= ['region' => $r, 'keys' => []];
                     $groups[$gid]['keys'][] = $k;
@@ -813,7 +819,7 @@ final readonly class RawKvBatch
                         // have to walk again. Merge with a plain assignment
                         // (not array_replace) so the fold stays O(N) instead
                         // of copying the accumulated map per sub-response.
-                        $partial = RegionErrorHandler::checkAndCollectBatchGet($response);
+                        $partial = RegionErrorHandler::checkAndCollectBatchGet($response, keyRedactor: $this->keyRedactor);
                         foreach ($partial as $collectedKey => $collectedValue) {
                             $collected[$collectedKey] = $collectedValue;
                         }
@@ -879,7 +885,7 @@ final readonly class RawKvBatch
                         $targetStoreId,
                     );
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        CheckedGrpcFuture::fromGrpcFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchWrite,
                         $firstKey,
                     );
@@ -897,7 +903,7 @@ final readonly class RawKvBatch
                 foreach ($pairs as $i => $pair) {
                     $k = $pair->getKey();
                     // Fails closed rather than skipping (issue #187).
-                    $r = RegionGrouper::resolvedRegion($resolved, $k);
+                    $r = RegionGrouper::resolvedRegion($resolved, $k, keyRedactor: $this->keyRedactor);
                     $gid = $r->regionId;
                     $groups[$gid] ??= ['region' => $r, 'pairs' => [], 'ttls' => []];
                     $groups[$gid]['pairs'][] = $pair;
@@ -931,7 +937,7 @@ final readonly class RawKvBatch
                         $targetStoreId = $innerTargets[$index];
                         /** @var RawBatchPutResponse $response */
                         $response = $future->wait();
-                        RegionErrorHandler::check($response);
+                        RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
                     }
                     $targetStoreId = 0;
                     return new RawBatchPutResponse();
@@ -990,7 +996,7 @@ final readonly class RawKvBatch
                         $targetStoreId,
                     );
                     return $this->wrapWithLogging(
-                        CheckedGrpcFuture::fromGrpcFuture($inner),
+                        CheckedGrpcFuture::fromGrpcFuture($inner, keyRedactor: $this->keyRedactor),
                         SlowLogOperation::BatchWrite,
                         $key,
                     );
@@ -1005,7 +1011,7 @@ final readonly class RawKvBatch
                 $groups = [];
                 foreach ($keys as $k) {
                     // Fails closed rather than skipping (issue #187).
-                    $r = RegionGrouper::resolvedRegion($resolved, $k);
+                    $r = RegionGrouper::resolvedRegion($resolved, $k, keyRedactor: $this->keyRedactor);
                     $gid = $r->regionId;
                     $groups[$gid] ??= ['region' => $r, 'keys' => []];
                     $groups[$gid]['keys'][] = $k;
@@ -1033,7 +1039,7 @@ final readonly class RawKvBatch
                         $targetStoreId = $innerTargets[$index];
                         /** @var RawBatchDeleteResponse $response */
                         $response = $future->wait();
-                        RegionErrorHandler::check($response);
+                        RegionErrorHandler::check($response, keyRedactor: $this->keyRedactor);
                     }
                     $targetStoreId = 0;
                     return new RawBatchDeleteResponse();
@@ -1070,7 +1076,7 @@ final readonly class RawKvBatch
         }
         $logger = $this->logger;
         $logCallback = function (float $durationMs) use ($threshold, $operation, $key, $logger): void {
-            SlowLog::warning($logger, $operation, $key, $durationMs, $threshold);
+            SlowLog::warning($logger, $operation, $key, $durationMs, $threshold, keyRedactor: $this->keyRedactor);
         };
         return CheckedGrpcFuture::fromCallable(
             function () use ($inner, $threshold, $logCallback): mixed {

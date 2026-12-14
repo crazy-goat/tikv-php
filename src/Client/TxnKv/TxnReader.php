@@ -49,6 +49,7 @@ use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnAbortedByGcException;
 use CrazyGoat\TiKV\Client\TxnKv\Exception\TxnRetryableException;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\TiKV\Client\Util\ServerText;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -75,7 +76,7 @@ final readonly class TxnReader
      * Whether this reader emits its debug records at all.
      *
      * The scan records of an empty re-attempted batch carry redacted start
-     * and end keys (`KeyRedactor::redact()` is a `hash_hmac` + `substr` +
+     * and end keys (`$this->keyRedactor->redactKey()` is a `hash_hmac` + `substr` +
      * `sprintf`, plus the lazy salt on first use), and the scan path reaches
      * them on every empty answer. A logger that discards the record makes
      * that work pointless, so {@see DebugLogging} asks the logger once, at
@@ -84,6 +85,8 @@ final readonly class TxnReader
      * `docs/configuration.md`.
      */
     private bool $debugEnabled;
+
+    private KeyRedactorInterface $keyRedactor;
 
     /**
      * @param int $startTs Transaction start timestamp (constant for the lifetime of the reader)
@@ -112,8 +115,10 @@ final readonly class TxnReader
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every read request (issue #427). */
         private ResourceControl $resourceControl = new ResourceControl(),
+        ?KeyRedactorInterface $keyRedactor = null,
     ) {
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
+        $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
     }
 
     /**
@@ -184,6 +189,7 @@ final readonly class TxnReader
                         $this->regionCache,
                         $region->regionId,
                         keyErrorsHandledByCaller: true,
+                        keyRedactor: $this->keyRedactor
                     );
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
@@ -650,7 +656,7 @@ final readonly class TxnReader
             // Fails closed rather than skipping: a skipped key here would
             // read back as null — indistinguishable from "key not present"
             // (issue #187).
-            $region = RegionGrouper::resolvedRegion($resolved, $key);
+            $region = RegionGrouper::resolvedRegion($resolved, $key, keyRedactor: $this->keyRedactor);
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'keys' => []];
             $grouped[$regionId]['keys'][] = $key;
@@ -800,7 +806,7 @@ final readonly class TxnReader
                     // Fails closed rather than skipping: a skipped key here
                     // would read back as null — indistinguishable from "key
                     // not present" (issue #187).
-                    $region = RegionGrouper::resolvedRegion($resolved, $key);
+                    $region = RegionGrouper::resolvedRegion($resolved, $key, keyRedactor: $this->keyRedactor);
                     $regionId = $region->regionId;
                     $groups[$regionId] ??= ['region' => $region, 'keys' => []];
                     $groups[$regionId]['keys'][] = $key;
@@ -939,6 +945,7 @@ final readonly class TxnReader
                     $region->regionId,
                     notLeaderOwnedByRetryExecutor: true,
                     keyErrorsHandledByCaller: true,
+                    keyRedactor: $this->keyRedactor
                 );
             } catch (RegionException $e) {
                 if ($e->errorKind === ErrorKind::DataIsNotReady && $onDataIsNotReady !== null) {
@@ -1160,6 +1167,7 @@ final readonly class TxnReader
                         $this->regionCache,
                         $fresh->regionId,
                         keyErrorsHandledByCaller: true,
+                        keyRedactor: $this->keyRedactor
                     );
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
@@ -1234,7 +1242,7 @@ final readonly class TxnReader
 
                     if ($this->debugEnabled) {
                         $this->logger->debug('TxnKV scan accepted an empty batch after re-attempts', [
-                            'startKey' => KeyRedactor::redact($cursorStart),
+                            'startKey' => $this->keyRedactor->redactKey($cursorStart),
                             'pending' => $pending,
                             'reattempts' => $emptyReattempts,
                         ]);
@@ -1350,6 +1358,7 @@ final readonly class TxnReader
                         $this->regionCache,
                         $fresh->regionId,
                         keyErrorsHandledByCaller: true,
+                        keyRedactor: $this->keyRedactor
                     );
                 } catch (RegionException $e) {
                     if ($e->errorKind === ErrorKind::DataIsNotReady) {
@@ -1398,8 +1407,8 @@ final readonly class TxnReader
             }
             if ($this->debugEnabled) {
                 $this->logger->debug('TxnKV reverse scan accepted an empty batch after re-attempts', [
-                    'startKey' => KeyRedactor::redact($startKey),
-                    'endKey' => KeyRedactor::redact($endKey),
+                    'startKey' => $this->keyRedactor->redactKey($startKey),
+                    'endKey' => $this->keyRedactor->redactKey($endKey),
                     'reattempts' => $emptyReattempts,
                 ]);
             }

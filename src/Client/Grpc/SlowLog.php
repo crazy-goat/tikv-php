@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Client\Grpc;
 
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -53,6 +54,7 @@ final class SlowLog
         SlowLogOperation $operation,
         string $key,
         callable $fn,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): mixed {
         $threshold = self::threshold($config, $operation);
         if ($threshold === null) {
@@ -65,7 +67,7 @@ final class SlowLog
         } finally {
             $durationMs = (hrtime(true) - $start) / 1_000_000;
             if ($durationMs > $threshold) {
-                self::warning($logger, $operation, $key, $durationMs, $threshold);
+                self::warning($logger, $operation, $key, $durationMs, $threshold, $keyRedactor);
             }
         }
     }
@@ -80,10 +82,11 @@ final class SlowLog
         string $key,
         float $durationMs,
         int $thresholdMs,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): void {
         $logger->warning(self::MESSAGE, [
             'operation' => $operation->value,
-            'key' => KeyRedactor::redact($key),
+            'key' => ($keyRedactor ?? KeyRedactor::shared())->redactKey($key),
             'duration_ms' => round($durationMs, 2),
             'threshold_ms' => $thresholdMs,
         ]);

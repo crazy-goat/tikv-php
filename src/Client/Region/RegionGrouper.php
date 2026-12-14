@@ -7,6 +7,7 @@ namespace CrazyGoat\TiKV\Client\Region;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 final class RegionGrouper
 {
@@ -26,7 +27,8 @@ final class RegionGrouper
      * `GroupKeysByRegion` propagates the resolution error instead of
      * dropping keys (issue #187).
      *
-     * The key is redacted with {@see KeyRedactor::redact()} — the message
+     * The key is redacted with the caller's redactor (the shared one by
+     * default) — the message
      * must name *which* key could not be routed without ever putting raw
      * key bytes in an exception message.
      *
@@ -37,13 +39,13 @@ final class RegionGrouper
      *     #261), so a canonical decimal key is stored under its `int` form.
      * @throws TiKvException when the map has no region for $key
      */
-    public static function resolvedRegion(array $resolved, int|string $key): RegionInfo
+    public static function resolvedRegion(array $resolved, int|string $key, ?KeyRedactorInterface $keyRedactor = null): RegionInfo
     {
         $region = $resolved[$key] ?? null;
         if (!$region instanceof RegionInfo) {
             throw new TiKvException(sprintf(
                 'Region could not be resolved for key %s; refusing to silently drop it from the batch',
-                KeyRedactor::redact((string) $key),
+                ($keyRedactor ?? KeyRedactor::shared())->redactKey((string) $key),
             ));
         }
 
@@ -81,6 +83,7 @@ final class RegionGrouper
         array $keys,
         RegionResolver $regionResolver,
         ?int $timeoutMs = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): array {
         if ($keys === []) {
             return [];
@@ -91,7 +94,7 @@ final class RegionGrouper
         $grouped = [];
         foreach ($keys as $key) {
             // Fails closed rather than skipping: see resolvedRegion().
-            $region = self::resolvedRegion($resolved, $key);
+            $region = self::resolvedRegion($resolved, $key, $keyRedactor);
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'keys' => []];
             $grouped[$regionId]['keys'][] = $key;
@@ -128,6 +131,7 @@ final class RegionGrouper
         callable $keyExtractor,
         RegionResolver $regionResolver,
         ?int $timeoutMs = null,
+        ?KeyRedactorInterface $keyRedactor = null,
     ): array {
         if ($items === []) {
             return [];
@@ -140,7 +144,7 @@ final class RegionGrouper
         foreach ($items as $item) {
             $key = $keyExtractor($item);
             // Fails closed rather than skipping: see resolvedRegion().
-            $region = self::resolvedRegion($resolved, $key);
+            $region = self::resolvedRegion($resolved, $key, $keyRedactor);
             $regionId = $region->regionId;
             $grouped[$regionId] ??= ['region' => $region, 'items' => []];
             $grouped[$regionId]['items'][] = $item;

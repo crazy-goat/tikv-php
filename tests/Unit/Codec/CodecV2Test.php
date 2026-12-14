@@ -8,6 +8,7 @@ use CrazyGoat\Proto\Kvrpcpb\APIVersion;
 use CrazyGoat\TiKV\Client\Codec\CodecV2;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Exception\KeyOutOfBoundsException;
+use CrazyGoat\TiKV\Tests\Unit\Support\SpyKeyRedactor;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -103,5 +104,35 @@ final class CodecV2Test extends TestCase
 
         $this->assertSame('7201020300ff0000fd', bin2hex($encoded));
         $this->assertSame("\x00\xFF", $codec->decodeRegionKey($encoded));
+    }
+
+    /**
+     * Issue #811 (review): a malformed encoded key reaches the redactor
+     * as its recognisable raw user-key portion — or a placeholder when
+     * undecodable — never as the V2-prefixed/MCE-encoded bytes, so a
+     * key-aware custom policy sees the same key shape as on every other
+     * redaction path.
+     */
+    public function testMalformedKeysReachTheRedactorAsRawPortions(): void
+    {
+        $spy = new SpyKeyRedactor();
+        $codec = new CodecV2(Mode::Raw, 42, 'tenant-a', keyRedactor: $spy);
+        $foreign = (new CodecV2(Mode::Raw, 43, 'tenant-b'))->encodeKey('SECRET');
+
+        try {
+            $codec->decodeKey($foreign);
+            self::fail('Expected a KeyOutOfBoundsException');
+        } catch (KeyOutOfBoundsException $e) {
+            self::assertStringContainsString('redacted(SECRET)', $e->getMessage());
+        }
+
+        try {
+            $codec->decodeKey('ab');
+            self::fail('Expected a KeyOutOfBoundsException');
+        } catch (KeyOutOfBoundsException $e) {
+            self::assertStringContainsString('redacted((undecodable key))', $e->getMessage());
+        }
+
+        self::assertSame(['SECRET', '(undecodable key)'], $spy->keys);
     }
 }

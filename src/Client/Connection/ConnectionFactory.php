@@ -20,6 +20,7 @@ use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
 use CrazyGoat\TiKV\Client\Observability\NoOpTracer;
 use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
 use CrazyGoat\TiKV\Client\Tls\TlsConfigBuilder;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -199,6 +200,11 @@ final class ConnectionFactory
         // configured on TimeoutConfig and read from the client (issue #260).
         $timeoutConfig = self::buildTimeoutConfig($options);
         $resolvedClusterId = null;
+        // Validate (and resolve) options['keyRedactor'] before any PD RPC
+        // below: with API V2 an invalid value must surface as the
+        // configuration error, not as a keyspace-resolution transport
+        // failure (issue #811 review).
+        $codecKeyRedactor = self::resolveKeyRedactor($options);
         if ($apiVersion === 2 && !$resolvedCodec instanceof CodecV2) {
             $keyspaceName = self::resolveKeyspaceName($options);
             $probePdClient = new PdClient(
@@ -214,7 +220,7 @@ final class ConnectionFactory
             );
             try {
                 $keyspaceId = (new KeyspaceResolver($probePdClient))->resolve($keyspaceName);
-                $resolvedCodec = new CodecV2($resolvedMode, $keyspaceId, $keyspaceName);
+                $resolvedCodec = new CodecV2($resolvedMode, $keyspaceId, $keyspaceName, keyRedactor: $codecKeyRedactor);
                 $resolvedClusterId = $probePdClient->getClusterId();
             } catch (\Throwable $e) {
                 if ($ownsGrpcClient) {
@@ -530,6 +536,35 @@ final class ConnectionFactory
         }
 
         return $name === '' ? KeyspaceResolver::DEFAULT_NAME : $name;
+    }
+
+    /**
+     * Resolve options['keyRedactor'] (issue #811) for components the
+     * factory builds itself (currently only the API V2 codec, whose
+     * key-boundary rejections redact through it). Null (the default)
+     * keeps the codec on the process-global redactor; the clients
+     * validate and forward the same option to their own components.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveKeyRedactor(array $options): ?KeyRedactorInterface
+    {
+        if (
+            !array_key_exists('keyRedactor', $options)
+            || $options['keyRedactor'] === null
+        ) {
+            return null;
+        }
+
+        $keyRedactor = $options['keyRedactor'];
+        if (!$keyRedactor instanceof KeyRedactorInterface) {
+            throw new InvalidArgumentException(
+                "options['keyRedactor'] must be an instance of KeyRedactorInterface, "
+                . 'got ' . get_debug_type($keyRedactor)
+            );
+        }
+
+        return $keyRedactor;
     }
 
     /**
