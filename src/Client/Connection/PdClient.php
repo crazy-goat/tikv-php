@@ -181,7 +181,11 @@ final class PdClient implements PdClientInterface
             $self = \WeakReference::create($this);
             $this->tso = new TimestampOracle(
                 $this->grpc,
-                static fn(): string => $self->get()?->currentAddress ?? '',
+                static function () use ($self): string {
+                    $client = $self->get();
+
+                    return $client === null ? '' : $client->currentAddress;
+                },
                 static fn(): int|string|null => $self->get()?->getClusterId(),
                 static function (int|string $clusterId) use ($self): void {
                     $self->get()?->setClusterId($clusterId);
