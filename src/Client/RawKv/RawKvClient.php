@@ -305,6 +305,14 @@ final class RawKvClient
     private readonly RawKvCrud $crud;
     private readonly RawKvAtomic $atomic;
     private readonly RawKvBatch $batch;
+
+    /**
+     * The BatchCommands multiplexer this client created (issue #418), if
+     * any: close() closes it so its pooled streams release their channel
+     * pins (issue #658) even when the gRPC client is application-owned.
+     * An injected batch keeps its own multiplexer, untouched here.
+     */
+    private readonly ?BatchCommandsMultiplexer $batchCommandsMultiplexer;
     private readonly RawKvScanner $scanner;
     private readonly RawKvRangeOps $rangeOps;
     private readonly SstIngestor $ingestor;
@@ -603,6 +611,9 @@ final class RawKvClient
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
         );
+        $this->batchCommandsMultiplexer = ($batch === null && $batchCommands)
+            ? new BatchCommandsMultiplexer(GrpcBatchCommandsTransport::forClient($grpc))
+            : null;
         $this->batch = $batch ?? new RawKvBatch(
             $grpc,
             $regionResolver,
@@ -614,9 +625,7 @@ final class RawKvClient
             // Experimental BatchCommands multiplexing (issue #418): only
             // wired when the flag is on; the stream pool lives with the
             // transport and reuses the GrpcClient's pooled channels.
-            $batchCommands ? new BatchCommandsMultiplexer(
-                GrpcBatchCommandsTransport::forClient($grpc),
-            ) : null,
+            $this->batchCommandsMultiplexer,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
             ensureOpen: $this->lifecycleGuard(),
@@ -2104,6 +2113,16 @@ final class RawKvClient
             // torn down during shutdown must not escape the destructor
             // (issue #287, GRPC-28).
             SafeLogging::log($this->logger, 'error', 'Failed to clear region cache', ['exception' => $e]);
+        }
+
+        try {
+            // Close the stream pool this client created first (issue #658):
+            // each pooled BatchCommands stream releases its channel pin on
+            // close, so an application-owned gRPC client does not keep
+            // channels busy for streams nobody will use again.
+            $this->batchCommandsMultiplexer?->close();
+        } catch (\Throwable $e) {
+            SafeLogging::log($this->logger, 'error', 'Failed to close BatchCommands transport', ['exception' => $e]);
         }
 
         try {

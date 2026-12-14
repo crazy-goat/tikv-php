@@ -181,15 +181,24 @@ final readonly class ApiV2GrpcClient implements GrpcClientInterface
      */
     public function pinChannel(string $address): Channel
     {
-        return $this->inner instanceof GrpcClient
-            ? $this->inner->pinChannel($address)
-            : $this->inner->getChannel($address);
+        return $this->pinnableInner()?->pinChannel($address) ?? $this->inner->getChannel($address);
     }
 
     public function releasePinnedChannel(Channel $channel): void
     {
-        if ($this->inner instanceof GrpcClient) {
-            $this->inner->releasePinnedChannel($channel);
-        }
+        $this->pinnableInner()?->releasePinnedChannel($channel);
+    }
+
+    /**
+     * The innermost client that can pin, recursing through nested ApiV2
+     * decorators (issue #658 review); null for a plain custom client.
+     */
+    private function pinnableInner(): ?GrpcClient
+    {
+        return match (true) {
+            $this->inner instanceof GrpcClient => $this->inner,
+            $this->inner instanceof self => $this->inner->pinnableInner(),
+            default => null,
+        };
     }
 }
