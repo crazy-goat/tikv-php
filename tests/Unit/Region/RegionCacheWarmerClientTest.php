@@ -127,7 +127,7 @@ class RegionCacheWarmerClientTest extends TestCase
             $this->pdClient,
             $this->cache,
             new NullLogger(),
-            clockMs: fn (): int => 1_000_000,
+            clockMs: fn(): int => 1_000_000,
         );
         $client = new RawKvClient(
             $this->pdClient,

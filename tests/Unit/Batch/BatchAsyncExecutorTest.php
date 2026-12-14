@@ -54,9 +54,9 @@ class BatchAsyncExecutorTest extends TestCase
     {
         $executor = new BatchAsyncExecutor(new NullLogger());
         $calls = [
-            1 => fn (): string => 'region-1',
-            2 => fn (): never => throw new TiKvException('region-2 failed'),
-            3 => fn (): string => 'region-3',
+            1 => fn(): string => 'region-1',
+            2 => fn(): never => throw new TiKvException('region-2 failed'),
+            3 => fn(): string => 'region-3',
         ];
 
         try {

@@ -25,6 +25,5 @@ final readonly class BatchCommandsEntry
         public string $address,
         /** The unary request message (e.g. RawBatchGetRequest) to multiplex. */
         public Message $request,
-    ) {
-    }
+    ) {}
 }

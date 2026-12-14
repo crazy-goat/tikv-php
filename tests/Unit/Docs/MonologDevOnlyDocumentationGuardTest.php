@@ -420,11 +420,11 @@ final class MonologDevOnlyDocumentationGuardTest extends TestCase
     private function exampleWithoutMonolog(string $workspace): string
     {
         self::assertTrue(
-            mkdir($workspace . '/examples', 0777, true),
+            mkdir($workspace . '/examples', 0o777, true),
             "Unable to create {$workspace}/examples",
         );
         self::assertTrue(
-            mkdir($workspace . '/vendor', 0777, true),
+            mkdir($workspace . '/vendor', 0o777, true),
             "Unable to create {$workspace}/vendor",
         );
 

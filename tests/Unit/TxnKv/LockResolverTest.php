@@ -922,7 +922,7 @@ class LockResolverTest extends TestCase
         // resolveLock() performs a status check (the final outcome is
         // cached); both still issue KvResolveLock.
         $this->grpc->method('call')->willReturnCallback(
-            fn (string $address, string $service, string $method): object => $method === 'KvCheckTxnStatus'
+            fn(string $address, string $service, string $method): object => $method === 'KvCheckTxnStatus'
                 ? $this->makeCheckTxnStatusResponse(commitVersion: 1)
                 : new ResolveLockResponse(),
         );

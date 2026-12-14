@@ -6,7 +6,6 @@ namespace CrazyGoat\TiKV\Client\Region;
 
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
-use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Util\KeyRedactor;
 
 final class RegionGrouper
