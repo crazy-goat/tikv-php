@@ -364,12 +364,18 @@ jobs:
             sleep 2
           done
 
-      - name: Run TxnKV E2E tests
+      # The suite runs three times in a row on the same cluster (issue #713):
+      # a single green run can hide the fresh-cluster flake, three cannot as
+      # easily, and any failing run fails the job instead of inviting a re-run.
+      - name: Run TxnKV E2E tests (3 consecutive runs)
         run: |
-          docker compose run --rm --no-deps \
-            -e PD_ENDPOINTS=pd:2379 \
-            php-client vendor/bin/phpunit --testsuite E2E-TxnKV --testdox --fail-on-empty-test-suite --no-coverage
-        timeout-minutes: 10
+          for run in 1 2 3; do
+            echo "=== TxnKV E2E run $run of 3 ==="
+            docker compose run --rm --no-deps \
+              -e PD_ENDPOINTS=pd:2379 \
+              php-client vendor/bin/phpunit --testsuite E2E-TxnKV --testdox --fail-on-empty-test-suite --no-coverage
+          done
+        timeout-minutes: 30
 
       - name: Cleanup V1 cluster
         if: always()
