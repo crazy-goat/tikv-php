@@ -3289,9 +3289,17 @@ class RawKvClientTest extends TestCase
         $badResponse->setKvs([$badPair]);
 
         $this->grpc->method('callAsync')->willReturnCallback(
-            function (string $address, string $service, string $method, Message $request) use ($badResponse): GrpcFuture {
+            function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+            ) use ($badResponse): GrpcFuture {
                 /** @var RawScanRequest $request */
-                return $this->okFuture($request->getStartKey() === 'a' ? $badResponse : $this->scanResponseWithKeys('m1'));
+                $response = $request->getStartKey() === 'a'
+                    ? $badResponse
+                    : $this->scanResponseWithKeys('m1');
+                return $this->okFuture($response);
             },
         );
 
