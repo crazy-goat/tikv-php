@@ -176,6 +176,7 @@ final readonly class SstIngestor
         // 3. Switch all stores to import mode, then do the work.
         //    The try/finally ensures stores are always switched back to normal
         //    mode, even if switching to import mode partially fails.
+        $originalException = null;
         try {
             $this->switchStoresMode($stores, SwitchMode::Import);
 
@@ -217,9 +218,29 @@ final readonly class SstIngestor
                     throw new IngestPartialFailureException($appliedRegionIds, $failedRegionId, $e);
                 }
             }
+        } catch (\Throwable $e) {
+            $originalException = $e;
+
+            throw $e;
         } finally {
             // 6. Always switch stores back to normal mode, even on failure.
-            $this->switchStoresMode($stores, SwitchMode::Normal);
+            //    A restore failure must not mask the in-flight ingest
+            //    exception (issue #896): BatchDeadlineExceededException
+            //    from the restore would otherwise replace even the
+            //    IngestPartialFailureException and lose the applied
+            //    region IDs. Log it and let the original propagate; with
+            //    no original exception the restore failure itself escapes.
+            try {
+                $this->switchStoresMode($stores, SwitchMode::Normal);
+            } catch (\Throwable $restoreFailure) {
+                $this->logger->error('Failed to restore stores to normal mode after ingest', [
+                    'exception' => $restoreFailure,
+                    'ingestFailed' => $originalException instanceof \Throwable,
+                ]);
+                if (!$originalException instanceof \Throwable) {
+                    throw $restoreFailure;
+                }
+            }
         }
     }
 
