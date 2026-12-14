@@ -55,13 +55,16 @@ class RawKvBatchSlowLogWiringTest extends TestCase
         $handler = new TestHandler();
         $logger = new Logger('tikv-test', [$handler]);
 
-        $this->inner->method('callAsync')->willReturn(GrpcFuture::fromWaiter(
-            static function (): Message {
-                usleep(20_000); // 20 ms — above the 1 ms threshold
+        $this->inner->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawBatchGet' => GrpcFuture::fromWaiter(
+                static function (): Message {
+                    usleep(20_000); // 20 ms — above the 1 ms threshold
 
-                return new RawBatchGetResponse();
-            },
-        ));
+                    return new RawBatchGetResponse();
+                },
+            ),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $batch = $this->batchWithSlowLog($logger);
         $key = 'user_email:alice@example.com';
@@ -89,9 +92,12 @@ class RawKvBatchSlowLogWiringTest extends TestCase
         $handler = new TestHandler();
         $logger = new Logger('tikv-test', [$handler]);
 
-        $this->inner->method('callAsync')->willReturn(GrpcFuture::fromWaiter(
-            static fn(): Message => new RawBatchGetResponse(),
-        ));
+        $this->inner->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawBatchGet' => GrpcFuture::fromWaiter(
+                static fn(): Message => new RawBatchGetResponse(),
+            ),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $batch = $this->batchWithSlowLog($logger, new SlowLogConfig(batchReadThresholdMs: 60_000));
 

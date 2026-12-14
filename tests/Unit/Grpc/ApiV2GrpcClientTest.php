@@ -88,6 +88,7 @@ final class ApiV2GrpcClientTest extends TestCase
                 $innerFuture,
                 $codec,
             ): GrpcFuture {
+                $this->assertSame('RawPut', $method);
                 $this->assertInstanceOf(RawPutRequest::class, $request);
                 $this->assertSame($codec->encodeKey('key'), $request->getKey());
 
@@ -117,7 +118,10 @@ final class ApiV2GrpcClientTest extends TestCase
             },
         );
         $inner = $this->createMock(GrpcClientInterface::class);
-        $inner->method('callAsync')->willReturn($innerFuture);
+        $inner->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawPut' => $innerFuture,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
         $client = new ApiV2GrpcClient(
             $inner,
             new CodecV2(Mode::Raw, 42, 'tenant-a'),

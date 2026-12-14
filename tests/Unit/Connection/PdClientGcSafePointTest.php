@@ -239,7 +239,9 @@ final class PdClientGcSafePointTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('unimplemented method UpdateServiceGCSafePoint', 12));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'UpdateServiceGCSafePoint' => throw new GrpcException('unimplemented method UpdateServiceGCSafePoint', 12), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new PdClient($grpc, 'pd:2379');
         $this->assertNull($client->updateServiceGCSafePoint('worker-1', 1, 600));

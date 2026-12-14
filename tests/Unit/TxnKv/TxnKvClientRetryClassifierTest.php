@@ -53,7 +53,9 @@ class TxnKvClientRetryClassifierTest extends TestCase
         // only instead of retrying up to maxAttempts times.
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('DataIsNotReady'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'KvGet' => throw new TiKvException('DataIsNotReady'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new TxnKvClient(
             $this->pdClient,

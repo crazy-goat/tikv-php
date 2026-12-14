@@ -515,9 +515,10 @@ class LockResolverTest extends TestCase
     {
         $this->regionCache->method('getByKey')->willReturn($this->region);
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
-        $this->grpc->method('call')->willThrowException(
-            new GrpcException('check failed', GrpcStatusCode::Unavailable->value),
-        );
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvCheckTxnStatus' => throw new GrpcException('check failed', GrpcStatusCode::Unavailable->value),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $metrics = new InMemoryMetrics();
         $tracer = new InMemoryTracer();
@@ -676,9 +677,10 @@ class LockResolverTest extends TestCase
 
         $regionError = new Error();
         $regionError->setMessage('region not found');
-        $this->grpc->method('call')->willReturn(
-            $this->makeCheckTxnStatusResponse(regionError: $regionError),
-        );
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvCheckTxnStatus' => $this->makeCheckTxnStatusResponse(regionError: $regionError),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $this->expectException(RegionException::class);
 
@@ -1063,7 +1065,10 @@ class LockResolverTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willReturn($this->makeCheckTxnStatusResponse(regionError: $regionError));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'KvCheckTxnStatus' => $this->makeCheckTxnStatusResponse(regionError: $regionError),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            });
 
         $this->regionCache->expects($this->once())
             ->method('invalidate')
@@ -1090,7 +1095,10 @@ class LockResolverTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willReturn($this->makeCheckTxnStatusResponse(regionError: $regionError));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'KvCheckTxnStatus' => $this->makeCheckTxnStatusResponse(regionError: $regionError),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            });
 
         $this->regionCache->expects($this->never())->method('invalidate');
 

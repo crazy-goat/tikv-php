@@ -84,7 +84,9 @@ class TimestampOracleTest extends TestCase
         $response = new TsoResponse();
         $response->setTimestamp($ts);
 
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -112,7 +114,9 @@ class TimestampOracleTest extends TestCase
         $response = new TsoResponse();
         $response->setTimestamp($ts);
 
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -135,7 +139,9 @@ class TimestampOracleTest extends TestCase
 
         $response = new TsoResponse();
 
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -159,7 +165,9 @@ class TimestampOracleTest extends TestCase
     public function testGetTimestampThrowsOnZeroValuedTimestamp(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($this->makeTsoResponse(0, 0, 1));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $this->makeTsoResponse(0, 0, 1), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = $this->makeOracle($grpc);
 
@@ -176,7 +184,9 @@ class TimestampOracleTest extends TestCase
     public function testGetTimestampBatchThrowsOnZeroPhysicalWithNonZeroLogical(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($this->makeTsoResponse(0, 7, 1));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $this->makeTsoResponse(0, 7, 1), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = $this->makeOracle($grpc);
 
@@ -192,7 +202,9 @@ class TimestampOracleTest extends TestCase
     public function testGetLowResolutionTimestampThrowsOnNegativePhysical(): void
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($this->makeTsoResponse(-1, 0, 1));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $this->makeTsoResponse(-1, 0, 1), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = $this->makeOracle($grpc);
 
@@ -207,8 +219,9 @@ class TimestampOracleTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getClusterId')->willReturn(1);
 
-        $grpc->method('call')
-            ->willThrowException(new GrpcException('tso unavailable', 14));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => throw new GrpcException('tso unavailable', 14), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -229,8 +242,9 @@ class TimestampOracleTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getClusterId')->willReturn(1);
 
-        $grpc->method('call')
-            ->willThrowException(new GrpcException('tso unavailable', 14));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => throw new GrpcException('tso unavailable', 14), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -255,8 +269,9 @@ class TimestampOracleTest extends TestCase
         $pdClient = $this->createMock(PdClientInterface::class);
         $pdClient->method('getClusterId')->willReturn(1);
 
-        $grpc->method('call')
-            ->willThrowException(new GrpcException('tso unavailable', 14));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => throw new GrpcException('tso unavailable', 14), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $logger = $this->createMock(LoggerInterface::class);
         $logger->expects($this->once())
@@ -330,7 +345,9 @@ class TimestampOracleTest extends TestCase
         $response->setTimestamp($ts);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $pdClient = new PdClient($grpc, '127.0.0.1:2379');
 
@@ -459,7 +476,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $oracle = new TimestampOracle(
@@ -485,8 +504,9 @@ class TimestampOracleTest extends TestCase
         $pdClient->method('getClusterId')->willReturn(1);
         $pdClient->expects($this->never())->method('setClusterId');
 
-        $grpc->method('call')
-            ->willThrowException(new GrpcException('mismatch cluster id, need 42 but got 0', 14));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => throw new GrpcException('mismatch cluster id, need 42 but got 0', 14), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = new TimestampOracle(
             $grpc,
@@ -639,7 +659,9 @@ class TimestampOracleTest extends TestCase
     {
         $grpc = $this->createMock(GrpcClientInterface::class);
         // PD grants fewer timestamps than requested (count=2 for count=64).
-        $grpc->method('call')->willReturn($this->makeTsoResponse(1715000000000, 7, 2));
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $this->makeTsoResponse(1715000000000, 7, 2), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $oracle = $this->makeOracle($grpc);
         $range = $oracle->getTimestampBatch(64);
@@ -853,7 +875,9 @@ class TimestampOracleTest extends TestCase
         // Exactly one RPC: the second call is still inside the default bound.
         $grpc->expects($this->once())
             ->method('call')
-            ->willReturn($this->makePooledResponse(1000, 64));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => $this->makePooledResponse(1000, 64), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $nowMs = 1_000_000;
         $clock = function () use (&$nowMs): int {
@@ -1040,7 +1064,9 @@ class TimestampOracleTest extends TestCase
         // window must be served from the cache.
         $grpc->expects($this->once())
             ->method('call')
-            ->willReturn($this->makeTsoResponse(1715000000000, 9, 1));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => $this->makeTsoResponse(1715000000000, 9, 1), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $nowMs = 1_000_000;
         $clock = function () use (&$nowMs): int {
@@ -1096,7 +1122,9 @@ class TimestampOracleTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturn($this->makeTsoResponse(1715000000000, 9, 1));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => $this->makeTsoResponse(1715000000000, 9, 1), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $oracle = $this->makeOracle($grpc);
 
@@ -1109,7 +1137,9 @@ class TimestampOracleTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->exactly(2))
             ->method('call')
-            ->willReturn($this->makeTsoResponse(1715000000000, 9, 1));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => $this->makeTsoResponse(1715000000000, 9, 1), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $nowMs = 1_000_000;
         $clock = function () use (&$nowMs): int {
@@ -1134,7 +1164,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $setCalls = [];
@@ -1165,7 +1197,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $setCalls = [];
@@ -1202,7 +1236,9 @@ class TimestampOracleTest extends TestCase
         $response = $this->makeTsoResponse(1715000000000, 5, 1);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $setCalls = [];
@@ -1286,7 +1322,9 @@ class TimestampOracleTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => throw new GrpcException('mismatch cluster id, need 999 but got 0', 2), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $clusterId = null;
         $setCalls = [];
@@ -1323,7 +1361,9 @@ class TimestampOracleTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => throw new GrpcException('mismatch cluster id, need 999 but got 0', 2), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $clusterId = 100;
         $setCalls = [];
@@ -1428,7 +1468,9 @@ class TimestampOracleTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->exactly(2))
             ->method('call')
-            ->willThrowException(new GrpcException('mismatch cluster id, need 100 but got 0', 14));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'Tso' => throw new GrpcException('mismatch cluster id, need 100 but got 0', 14), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $clusterId = null;
         $rotations = 0;
@@ -1473,7 +1515,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $rotations = 0;
         $oracle = new TimestampOracle(
@@ -1538,7 +1582,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $setCalls = [];
@@ -1570,7 +1616,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $oracle = new TimestampOracle(
@@ -1598,7 +1646,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $oracle = new TimestampOracle(
@@ -1636,7 +1686,9 @@ class TimestampOracleTest extends TestCase
         $response->setHeader($header);
 
         $grpc = $this->createMock(GrpcClientInterface::class);
-        $grpc->expects($this->once())->method('call')->willReturn($response);
+        $grpc->expects($this->once())->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Tso' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $clusterId = null;
         $oracle = new TimestampOracle(
