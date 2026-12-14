@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Client\Codec;
 
-use CrazyGoat\TiKV\Client\Util\KeyRedactor;
-use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 use CrazyGoat\Proto\Kvrpcpb\APIVersion;
 use CrazyGoat\TiKV\Client\Exception\KeyOutOfBoundsException;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use CrazyGoat\TiKV\Client\Util\KeyRedactor;
+use CrazyGoat\TiKV\Client\Util\KeyRedactorInterface;
 
 /**
  * API V2 key codec.

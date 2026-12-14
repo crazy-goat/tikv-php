@@ -3393,7 +3393,8 @@ final readonly class TwoPhaseCommitter
             $mutations,
             fn(Mutation $m) => $m->getKey(),
             $this->regionResolver,
-        keyRedactor: $this->keyRedactor);
+            keyRedactor: $this->keyRedactor
+        );
 
         $result = [];
         foreach ($grouped as $regionId => $data) {
