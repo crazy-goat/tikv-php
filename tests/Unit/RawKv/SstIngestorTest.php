@@ -32,6 +32,7 @@ use CrazyGoat\TiKV\Client\RawKv\SstIngestor;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
+use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use CrazyGoat\TiKV\Tests\Unit\Grpc\GrpcExtensionGate;
 use Google\Protobuf\Internal\Message;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -719,6 +720,250 @@ class SstIngestorTest extends TestCase
 
         // Region 1 once, region 2 twice: the EpochNotMatch was retried.
         self::assertSame([1, 2, 2], $ingestRegionIds);
+    }
+    /**
+     * Issue #895: a split that shrinks the resolved region between attempts
+     * must re-group the remainder into its new region. The old shape
+     * re-resolved only the first key and re-sent the whole group into the
+     * shrunk region, burning the retry budget on an SST spanning outside
+     * the region.
+     */
+    public function testIngestRegroupsRemainderAfterShrinkingSplit(): void
+    {
+        $store = $this->defaultStore();
+        $fullRegion = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: '',
+        );
+        $shrunkRegion = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: '',
+            endKey: 'm',
+        );
+        $secondRegion = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $splitHappened = new \ArrayObject(['done' => false]);
+        $this->pdClient->method('scanRegions')->willReturn([$fullRegion]);
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getAllStores')->willReturn([$store]);
+        $this->pdClient->method('getRegion')->willReturnCallback(
+            static function (string $key) use ($splitHappened, $fullRegion, $shrunkRegion, $secondRegion): RegionInfo {
+                if (KeyOrder::lt($key, 'm')) {
+                    return $splitHappened['done'] ? $shrunkRegion : $fullRegion;
+                }
+
+                return $secondRegion;
+            },
+        );
+
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+
+        /** @var list<array{int, string, string}> $writtenRanges */
+        $writtenRanges = [];
+        $this->grpc->method('callStreaming')->willReturnCallback(
+            function (string $address, string $service, string $method, iterable $requests) use (&$writtenRanges): RawWriteResponse {
+                foreach ($requests as $request) {
+                    $meta = $request->getMeta();
+                    self::assertNotNull($meta);
+                    $range = $meta->getRange();
+                    self::assertNotNull($range);
+                    $writtenRanges[] = [(int) $meta->getRegionId(), (string) $range->getStart(), (string) $range->getEnd()];
+                    break;
+                }
+
+                $writeResponse = new RawWriteResponse();
+                $writeResponse->setMetas([new SSTMeta()]);
+
+                return $writeResponse;
+            },
+        );
+
+        /** @var list<int> $ingestRegionIds */
+        $ingestRegionIds = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $address,
+                string $service,
+                string $method,
+                \Google\Protobuf\Internal\Message $request,
+            ) use (&$ingestRegionIds, $splitHappened): Message {
+                if ($method === 'SwitchMode') {
+                    return new SwitchModeResponse();
+                }
+
+                self::assertInstanceOf(IngestRequest::class, $request);
+                $context = $request->getContext();
+                self::assertNotNull($context);
+                $regionId = (int) $context->getRegionId();
+                $ingestRegionIds[] = $regionId;
+
+                if (count($ingestRegionIds) === 1) {
+                    // The split lands between attempts: the cache entry is
+                    // invalidated, so the retry resolves the shrunk region.
+                    $splitHappened['done'] = true;
+                    $error = new Error();
+                    $error->setMessage('epoch not match');
+                    $error->setEpochNotMatch(new EpochNotMatch());
+                    $response = new IngestResponse();
+                    $response->setError($error);
+
+                    return $response;
+                }
+
+                return new IngestResponse();
+            });
+
+        $this->ingestor->ingest(['a' => '1', 'b' => '2', 'y' => '3', 'z' => '4']);
+
+        // Attempt 1 wrote the whole group into region 1 and lost the epoch
+        // race. The retry writes only the fitting prefix [a, b] into the
+        // shrunk region 1, then the remainder [y, z] into region 2.
+        self::assertSame([[1, 'a', 'z'], [1, 'a', 'b'], [2, 'y', 'z']], $writtenRanges);
+        self::assertSame([1, 1, 2], $ingestRegionIds);
+    }
+    /**
+     * Issue #895 (review): when the remainder of a split group fails
+     * permanently, the already-applied fitting prefix must appear in the
+     * partial-failure report instead of being lost.
+     */
+    public function testIngestPartialFailureReportsFittingRegionWhenRemainderFails(): void
+    {
+        $store = $this->defaultStore();
+        $fullRegion = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: '',
+        );
+        $shrunkRegion = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 2,
+            startKey: '',
+            endKey: 'm',
+        );
+        $secondRegion = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $splitHappened = new \ArrayObject(['done' => false]);
+        $this->pdClient->method('scanRegions')->willReturn([$fullRegion]);
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getAllStores')->willReturn([$store]);
+        $this->pdClient->method('getRegion')->willReturnCallback(
+            static function (string $key) use ($splitHappened, $fullRegion, $shrunkRegion, $secondRegion): RegionInfo {
+                if (KeyOrder::lt($key, 'm')) {
+                    return $splitHappened['done'] ? $shrunkRegion : $fullRegion;
+                }
+
+                return $secondRegion;
+            },
+        );
+
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+
+        $this->grpc->method('callStreaming')->willReturnCallback(
+            static function (): RawWriteResponse {
+                $writeResponse = new RawWriteResponse();
+                $writeResponse->setMetas([new SSTMeta()]);
+
+                return $writeResponse;
+            },
+        );
+
+        /** @var list<int> $ingestRegionIds */
+        $ingestRegionIds = [];
+        $this->grpc->method('call')
+            ->willReturnCallback(function (
+                string $address,
+                string $service,
+                string $method,
+                \Google\Protobuf\Internal\Message $request,
+            ) use (&$ingestRegionIds, $splitHappened): Message {
+                if ($method === 'SwitchMode') {
+                    return new SwitchModeResponse();
+                }
+
+                self::assertInstanceOf(IngestRequest::class, $request);
+                $context = $request->getContext();
+                self::assertNotNull($context);
+                $regionId = (int) $context->getRegionId();
+                $ingestRegionIds[] = $regionId;
+
+                $epochNotMatch = static function (): IngestResponse {
+                    $error = new Error();
+                    $error->setMessage('epoch not match');
+                    $error->setEpochNotMatch(new EpochNotMatch());
+                    $response = new IngestResponse();
+                    $response->setError($error);
+
+                    return $response;
+                };
+
+                if ($regionId === 2) {
+                    // The remainder never lands: its budget exhausts.
+                    return $epochNotMatch();
+                }
+
+                if (count($ingestRegionIds) === 1) {
+                    $splitHappened['done'] = true;
+
+                    return $epochNotMatch();
+                }
+
+                return new IngestResponse();
+            });
+
+        // Short deadline so the remainder's retries exhaust quickly.
+        $ingestor = new SstIngestor(
+            $this->grpc,
+            $this->pdClient,
+            $this->regionResolver,
+            new TimeoutConfig(),
+            new NullLogger(),
+            $this->regionCache,
+            retryDeadlineMs: 100,
+        );
+
+        try {
+            $ingestor->ingest(['a' => '1', 'b' => '2', 'y' => '3', 'z' => '4']);
+            self::fail('expected IngestPartialFailureException');
+        } catch (IngestPartialFailureException $e) {
+            self::assertSame([1], $e->getAppliedRegionIds(), 'the fitting prefix was applied and must be reported');
+            self::assertSame(2, $e->getFailedRegionId());
+        }
     }
 
     public function testIngestReportsRegionsActuallyIngestedAfterARetryReResolution(): void
