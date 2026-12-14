@@ -212,6 +212,7 @@ class GrpcFutureTest extends TestCase
         // A cancel after the failure must not cancel the call a second time.
         $future->cancel();
     }
+
     public function testCancelMarksCompletedAndCallsUnderlyingCall(): void
     {
         $call = $this->createMock(Call::class);
