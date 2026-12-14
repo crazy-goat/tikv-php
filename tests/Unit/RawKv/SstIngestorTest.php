@@ -965,6 +965,168 @@ class SstIngestorTest extends TestCase
             self::assertSame(2, $e->getFailedRegionId());
         }
     }
+    /**
+     * Issue #896: a normal-mode restore failure in the finally block must
+     * not replace the in-flight ingest exception. The restore throws here
+     * (a dispatch-time TypeError out of the capped executor stands in for
+     * the BatchDeadlineExceededException the issue names); the partial
+     * failure with its applied region IDs must survive.
+     */
+    public function testRestoreFailureDoesNotMaskPartialFailureException(): void
+    {
+        $store = $this->defaultStore();
+        $region1 = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: 'm',
+        );
+        $region2 = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 2,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+
+        $this->pdClient->method('scanRegions')->willReturn([$region1, $region2]);
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getAllStores')->willReturn([$store]);
+        $this->pdClient->method('getRegion')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+        );
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            static function (string $address, string $service, string $method, Message $request): GrpcFuture {
+                self::assertInstanceOf(SwitchModeRequest::class, $request);
+                if ($request->getMode() === SwitchMode::Normal) {
+                    throw new \TypeError('restore dispatch exploded');
+                }
+
+                return GrpcFuture::completed(new SwitchModeResponse());
+            },
+        );
+
+        $this->grpc->method('callStreaming')->willReturnCallback(
+            static function (): RawWriteResponse {
+                $writeResponse = new RawWriteResponse();
+                $writeResponse->setMetas([new SSTMeta()]);
+
+                return $writeResponse;
+            },
+        );
+
+        $this->grpc->method('call')
+            ->willReturnCallback(static function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+            ): Message {
+                if ($method === 'SwitchMode') {
+                    return new SwitchModeResponse();
+                }
+
+                self::assertInstanceOf(IngestRequest::class, $request);
+                $context = $request->getContext();
+                self::assertNotNull($context);
+                $regionId = (int) $context->getRegionId();
+
+                if ($regionId === 2) {
+                    $error = new Error();
+                    $error->setMessage('region not found');
+                    $response = new IngestResponse();
+                    $response->setError($error);
+
+                    return $response;
+                }
+
+                return new IngestResponse();
+            });
+
+        // Short deadline so region 2's retryable error exhausts quickly
+        // and surfaces as a partial failure (region 1 already applied).
+        $ingestor = new SstIngestor(
+            $this->grpc,
+            $this->pdClient,
+            $this->regionResolver,
+            new TimeoutConfig(),
+            new NullLogger(),
+            $this->regionCache,
+            retryDeadlineMs: 100,
+        );
+
+        try {
+            $ingestor->ingest(['a' => '1', 'z' => '2']);
+            self::fail('expected IngestPartialFailureException');
+        } catch (IngestPartialFailureException $e) {
+            self::assertSame([1], $e->getAppliedRegionIds(), 'the restore failure must not lose the applied IDs');
+            self::assertSame(2, $e->getFailedRegionId());
+        }
+    }
+
+    /**
+     * Issue #896: with no ingest exception in flight, a restore failure
+     * still escapes — stores left in import mode must not fail silently.
+     */
+    public function testRestoreFailurePropagatesWhenIngestSucceeded(): void
+    {
+        $store = $this->defaultStore();
+        $region = new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: '',
+            endKey: '',
+        );
+
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($store);
+        $this->pdClient->method('getAllStores')->willReturn([$store]);
+        $this->pdClient->method('getRegion')->willReturn($region);
+
+        $this->grpc->method('callAsync')->willReturnCallback(
+            static function (string $address, string $service, string $method, Message $request): GrpcFuture {
+                self::assertInstanceOf(SwitchModeRequest::class, $request);
+                if ($request->getMode() === SwitchMode::Normal) {
+                    throw new \TypeError('restore dispatch exploded');
+                }
+
+                return GrpcFuture::completed(new SwitchModeResponse());
+            },
+        );
+
+        $this->grpc->method('callStreaming')->willReturnCallback(
+            static function (): RawWriteResponse {
+                $writeResponse = new RawWriteResponse();
+                $writeResponse->setMetas([new SSTMeta()]);
+
+                return $writeResponse;
+            },
+        );
+
+        $this->grpc->method('call')->willReturnCallback(
+            static function (string $address, string $service, string $method): Message {
+                if ($method === 'SwitchMode') {
+                    return new SwitchModeResponse();
+                }
+
+                return new IngestResponse();
+            },
+        );
+
+        $this->expectException(\TypeError::class);
+        $this->expectExceptionMessage('restore dispatch exploded');
+
+        $this->ingestor->ingest(['a' => '1']);
+    }
 
     public function testIngestReportsRegionsActuallyIngestedAfterARetryReResolution(): void
     {
