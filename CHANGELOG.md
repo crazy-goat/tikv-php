@@ -78,6 +78,7 @@ $3- Both clients now accept a custom retry classifier (issue #719). `options['re
 
 ### Removed
 
+- `BeginOperationGuardTest` now enforces the operation-wide retry budget convention (issue #857): every fan-out entry point in `RawKvScanner`, `RawKvBatch`, `RawKvRangeOps`, `TxnReader` and `TwoPhaseCommitter` must call `RetryExecutor::beginOperation()` before its first dispatch, and any other method dispatching through `execute()`/`executeParallel*` must be a reviewed helper receiving an already-begun executor. A new fan-out method that forgets the call fails the suite with the file and method named, instead of silently returning to per-region budgets.
 - **Breaking change:** `TwoPhaseCommitter::getPriority()` has been removed (issue #685). The accessor had no caller anywhere in `src/`, `tests/`, `examples/` or `benchmarks/`: `Transaction::getPriority()` is the accessor callers use, and the committer reads its own readonly `$priority` property directly when it builds the `Context` of every request, so the method was dead public surface. **Migration:** call `Transaction::getPriority()` instead; `TwoPhaseCommitter` is an internal collaborator behind the entry points (see the stability policy in `README.md`), so the removal needs no version bump. The priority carried on the `Context` of every transaction RPC is unchanged.
 
 ### Fixed
