@@ -32,6 +32,11 @@ services:
     volumes:
       - tikv1-data:/data/tikv1
       - ./tikv.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:20180/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     depends_on:
       pd:
         condition: service_healthy
@@ -49,6 +54,11 @@ services:
     volumes:
       - tikv2-data:/data/tikv2
       - ./tikv.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:20180/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     depends_on:
       pd:
         condition: service_healthy
@@ -66,6 +76,11 @@ services:
     volumes:
       - tikv3-data:/data/tikv3
       - ./tikv.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:20180/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     depends_on:
       pd:
         condition: service_healthy

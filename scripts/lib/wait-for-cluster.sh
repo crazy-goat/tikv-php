@@ -6,7 +6,9 @@
 # stores by their Compose service names (tikv1:20160, ...), and a run that
 # starts while a store is still booting fails with "Name does not resolve
 # tikv1:20160" (docs/helpers/faq.md). Readiness therefore means every service
-# container is running *and* PD has every TiKV store registered as Up.
+# container is running *and healthy* (issue #904: pd via its API health
+# endpoint, each TiKV via its 20180 status port) *and* PD has every TiKV
+# store registered as Up.
 #
 # Every store being Up is not enough either. A fresh cluster starts with one
 # bootstrap region, splits it into the TiKV table regions a few seconds later
@@ -84,9 +86,23 @@ region_layout_settled() {
     [ "$peer_count" -ge "$TIKV_REGION_PEER_COUNT" ]
 }
 
-# True when every service container is running, PD sees every store Up and
-# the region layout has settled. A `compose ps` failure (no cluster yet)
-# means "not ready", not an error.
+# True when every cluster service's container reports healthy (issue
+# #904). Health is read with `docker inspect` on the container ids from
+# `compose ps -q`, both available in Compose v1; v1 `ps` has no health
+# column, and the inspect JSON is grepped the same way up_store_count()
+# greps PD's store list. A container without a healthcheck, or still
+# starting, reports no healthy status and keeps the gate waiting.
+healthy_services_ready() {
+    local service container_id
+    for service in "${CLUSTER_SERVICES[@]}"; do
+        container_id=$(compose ps -q "$service" 2>/dev/null) || return 1
+        [ -n "$container_id" ] || return 1
+        docker inspect "$container_id" 2>/dev/null | grep -q '"Status": *"healthy"' || return 1
+    done
+}
+# True when every service container is running and healthy, PD sees every
+# store Up and the region layout has settled. A `compose ps` failure (no
+# cluster yet) means "not ready", not an error.
 cluster_ready() {
     local services service
     services=$(compose_running_services 2>/dev/null) || return 1
@@ -96,6 +112,8 @@ cluster_ready() {
             return 1
         fi
     done
+
+    healthy_services_ready || return 1
 
     [ "$(up_store_count)" -ge "$TIKV_STORE_COUNT" ] || return 1
 

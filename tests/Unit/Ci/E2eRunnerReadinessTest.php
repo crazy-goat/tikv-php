@@ -99,6 +99,17 @@ final class E2eRunnerReadinessTest extends TestCase
         self::assertSame(0, $exitCode, 'All four containers running and three stores Up is a ready cluster');
     }
 
+
+    /**
+     * Issue #904: a running container whose healthcheck is failing is
+     * not ready, even with every store Up and the layout settled.
+     */
+    public function testAClusterWithAnUnhealthyServiceIsNotReady(): void
+    {
+        [$exitCode] = $this->runClusterReady($this->allRunning(), 3, false, [3], ['tikv2']);
+
+        self::assertSame(1, $exitCode, 'One unhealthy TiKV container makes the cluster not ready');
+    }
     public function testAClusterIsNotReadyWhenComposePsFails(): void
     {
         [$exitCode] = $this->runClusterReady($this->allRunning(), 3, true);
@@ -204,6 +215,7 @@ final class E2eRunnerReadinessTest extends TestCase
      *
      * @param array<string, string> $services service name => container state
      * @param list<int> $regionPeerCounts the peer count of every region PD reports
+     * @param list<string> $unhealthyServices services whose container reports unhealthy (issue #904)
      *
      * @return array{int, string} the exit code and the combined output
      */
@@ -212,9 +224,10 @@ final class E2eRunnerReadinessTest extends TestCase
         int $stores,
         bool $psFails = false,
         array $regionPeerCounts = [3],
+        array $unhealthyServices = [],
     ): array {
         return $this->runHarness(
-            $this->harness($services, $stores, $psFails, $regionPeerCounts) . "\ncluster_ready",
+            $this->harness($services, $stores, $psFails, $regionPeerCounts, $unhealthyServices) . "\ncluster_ready",
         );
     }
 
@@ -239,12 +252,14 @@ final class E2eRunnerReadinessTest extends TestCase
      *
      * @param array<string, string> $services service name => container state
      * @param list<int> $regionPeerCounts the peer count of every region PD reports
+     * @param list<string> $unhealthyServices services whose container reports unhealthy (issue #904)
      */
     private function harness(
         array $services,
         int $stores,
         bool $psFails = false,
         array $regionPeerCounts = [3],
+        array $unhealthyServices = [],
     ): string {
         $running = [];
         foreach ($services as $service => $state) {
@@ -253,10 +268,16 @@ final class E2eRunnerReadinessTest extends TestCase
             }
         }
 
+        $unhealthyCase = '';
+        foreach ($unhealthyServices as $unhealthyService) {
+            $unhealthyCase .= ' " ' . $unhealthyService . ' ") printf \'fake-unhealthy-%s\\n\' "$last_arg" ;;';
+        }
+
         $psBody = $psFails
             ? 'return 1'
             : 'case " $* " in' . "\n"
                 . '    *" --format "*) return 1 ;;' . "\n"
+                . '    *" -q "*) for last_arg; do :; done; case " $last_arg " in' . $unhealthyCase . ' *) printf \'fake-%s\\n\' "$last_arg" ;; esac ;;' . "\n"
                 . '    *" --services "*) printf \'%s\\n\' ' . implode(' ', $running) . ' ;;' . "\n"
                 . '    *) return 1 ;;' . "\n"
                 . 'esac';
@@ -309,6 +330,12 @@ final class E2eRunnerReadinessTest extends TestCase
                         case "\$*" in
                             *regions*) printf '%s' '{$regionsJson}' ;;
                             *) printf '%s' '{$storesJson}' ;;
+                        esac
+                        ;;
+                    inspect)
+                        case "\$2" in
+                            *unhealthy*) printf '{"State":{"Health":{"Status":"unhealthy"}}}' ;;
+                            *) printf '{"State":{"Health":{"Status":"healthy"}}}' ;;
                         esac
                         ;;
                     *)
