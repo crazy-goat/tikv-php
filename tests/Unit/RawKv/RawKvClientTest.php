@@ -3688,7 +3688,11 @@ class RawKvClientTest extends TestCase
         $firstBatch = [];
         for ($i = 0; $i < 32; $i++) {
             $firstBatch[] = new RegionInfo(
-                $i + 1, 1, 1, 1, 1,
+                $i + 1,
+                1,
+                1,
+                1,
+                1,
                 sprintf('%02d', $i),
                 sprintf('%02d', $i + 1),
             );
