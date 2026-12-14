@@ -2188,6 +2188,81 @@ class RawKvClientTest extends TestCase
         );
     }
 
+    public function testDeleteRangeScansRegionsInBoundedBatches(): void
+    {
+        // Issue #671: every PD scanRegions() call must carry the bounded
+        // RegionScanBatch::MAX_REGIONS limit (never 0 = unbounded), and a
+        // range spanning more than one batch must still be fully covered.
+        $regions = [];
+        for ($i = 0; $i < 40; $i++) {
+            $regions[] = new RegionInfo(
+                regionId: $i + 1,
+                leaderPeerId: 1,
+                leaderStoreId: 1,
+                epochConfVer: 1,
+                epochVersion: 1,
+                startKey: sprintf('%02d', $i),
+                endKey: $i === 39 ? '' : sprintf('%02d', $i + 1),
+            );
+        }
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static function (string $key) use ($regions): RegionInfo {
+                foreach ($regions as $region) {
+                    $inRegion = KeyOrder::gte($key, $region->startKey)
+                        && ($region->endKey === '' || KeyOrder::lt($key, $region->endKey));
+                    if ($inRegion) {
+                        return $region;
+                    }
+                }
+                return $regions[0];
+            },
+        );
+        $this->regionCache->method('put');
+
+        $limits = [];
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            function (string $startKey, string $endKey, int $limit) use (&$limits, $regions): array {
+                $limits[] = $limit;
+                $this->assertGreaterThan(0, $limit, 'scanRegions limit must be positive');
+                $this->assertLessThanOrEqual(\CrazyGoat\TiKV\Client\Region\RegionScanBatch::MAX_REGIONS, $limit);
+                $remaining = array_values(array_filter(
+                    $regions,
+                    static fn(RegionInfo $region): bool => $region->endKey === ''
+                        || KeyOrder::gt($region->endKey, $startKey),
+                ));
+                return array_slice($remaining, 0, $limit);
+            },
+        );
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $requests = [];
+        $this->grpc->method('callAsync')
+            ->willReturnCallback(
+                function (
+                    string $address,
+                    string $service,
+                    string $method,
+                    Message $request,
+                ) use (&$requests): GrpcFuture {
+                    $requests[] = $request;
+                    return GrpcFuture::completed(new RawDeleteRangeResponse());
+                },
+            );
+
+        $this->client->deleteRange('00', '');
+
+        $this->assertSame([32, 32], $limits, 'two bounded PD calls for 40 regions');
+        $this->assertCount(40, $requests);
+        $ranges = [];
+        foreach ($requests as $request) {
+            self::assertInstanceOf(RawDeleteRangeRequest::class, $request);
+            $ranges[] = [(string) $request->getStartKey(), (string) $request->getEndKey()];
+        }
+        sort($ranges);
+        $this->assertSame(['00', '01'], $ranges[0]);
+        $this->assertSame(['39', ''], $ranges[39]);
+    }
     // ========================================================================
     // batchScan()
     // ========================================================================
@@ -3602,6 +3677,73 @@ class RawKvClientTest extends TestCase
      * RawChecksum has no column-family field, so the only correct answer is
      * to refuse instead of returning a checksum of different data.
      */
+    public function testChecksumDoesNotDoubleCountARegionMergedBetweenBatches(): void
+    {
+        // Issue #671 follow-up: a merge between two PD batches produces a
+        // region that starts below the cursor. Clipping each batch at its
+        // own cursor keeps its segment from the cursor on — the below-
+        // cursor part was already covered by the first batch and must not
+        // be checksummed a second time (a duplicated CRC64-XOR segment
+        // would cancel itself out of the result).
+        $firstBatch = [];
+        for ($i = 0; $i < 32; $i++) {
+            $firstBatch[] = new RegionInfo(
+                $i + 1,
+                1,
+                1,
+                1,
+                1,
+                sprintf('%02d', $i),
+                sprintf('%02d', $i + 1),
+            );
+        }
+        $merged = new RegionInfo(900, 1, 1, 1, 1, '00', '99');
+        $tail = new RegionInfo(41, 1, 1, 1, 1, '99', '');
+        $all = [...$firstBatch, $merged, $tail];
+
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static function (string $key) use ($all): RegionInfo {
+                foreach ($all as $region) {
+                    if (KeyOrder::gte($key, $region->startKey) && ($region->endKey === '' || KeyOrder::lt($key, $region->endKey))) {
+                        return $region;
+                    }
+                }
+                return $all[0];
+            },
+        );
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturnCallback(
+            static fn(string $cursor): array => $cursor === '32' ? [$merged, $tail] : $firstBatch,
+        );
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $response = new RawChecksumResponse();
+        $response->setChecksum(0);
+        $response->setTotalKvs(1);
+        $response->setTotalBytes(1);
+
+        $ranges = [];
+        $this->grpc->method('callAsync')->willReturnCallback(
+            function (
+                string $address,
+                string $service,
+                string $method,
+                Message $request,
+            ) use (&$ranges, $response): GrpcFuture {
+                $this->assertInstanceOf(RawChecksumRequest::class, $request);
+                $range = $request->getRanges()[0];
+                $ranges[] = [$range->getStartKey(), $range->getEndKey()];
+                return GrpcFuture::completed($response);
+            },
+        );
+
+        $this->client->checksum('00', '');
+
+        $this->assertCount(34, $ranges);
+        $this->assertSame(['31', '32'], $ranges[31]);
+        $this->assertSame(['32', '99'], $ranges[32], 'merged region must be clipped to the batch cursor');
+        $this->assertSame(['99', ''], $ranges[33]);
+    }
     public function testChecksumWithAColumnFamilyIsRejected(): void
     {
         $this->client->setColumnFamily('write');
