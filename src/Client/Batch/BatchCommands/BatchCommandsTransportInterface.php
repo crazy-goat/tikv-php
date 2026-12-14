@@ -38,4 +38,10 @@ interface BatchCommandsTransportInterface
         array $requestIds,
         int $timeoutMs,
     ): array;
+
+    /**
+     * Close every pooled stream and release its channel pin (issue #658).
+     * Idempotent; later exchanges fail and the caller falls back to unary.
+     */
+    public function close(): void;
 }
