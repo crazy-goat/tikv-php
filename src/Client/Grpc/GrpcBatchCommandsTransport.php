@@ -102,7 +102,16 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
             new BatchCommandsStreamPool(
                 static function (string $address) use ($pin, $release): BatchCommandsStreamInterface {
                     $channel = $pin($address);
-                    $connection = BatchCommandsConnection::open($channel);
+                    try {
+                        $connection = BatchCommandsConnection::open($channel);
+                    } catch (\Throwable $e) {
+                        // The stream never opened: hand the pin back at once
+                        // instead of holding the channel busy forever.
+                        if ($release !== null) {
+                            $release($channel);
+                        }
+                        throw $e;
+                    }
                     if ($release === null) {
                         return $connection;
                     }
