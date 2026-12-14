@@ -76,6 +76,13 @@ jobs:
       - name: Audit dependencies
         run: composer audit --locked
 
+      - name: Check pick-issue.sh matches the upstream standard
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/pick-issue-upstream.sh" \
+            https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh
+          diff -u "$RUNNER_TEMP/pick-issue-upstream.sh" bin/pick-issue.sh
+
       - name: Lint
         run: bin/lint.sh
 
