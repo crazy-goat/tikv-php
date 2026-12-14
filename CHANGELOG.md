@@ -25,28 +25,14 @@ policy now classifies as internal.
 
 ### Added
 
-<<<<<<< HEAD
+- Scans no longer receive doctored `RegionInfo` copies from `RegionScanBatch`: batches drop regions lying entirely below the batch cursor and the call sites clip each batch at its cursor (the reverse walks queue already-clipped segments), so every `RegionInfo` a scan holds describes a range the cluster has (issue #673).
 - `BatchAsyncExecutor::executeParallel()` now cancels the already-dispatched futures when a dispatch callable throws a non-`TiKvException` throwable (e.g. a `TypeError`), matching the wait phase escape instead of leaving the sends in flight until their deadlines (issue #656).
-=======
-<<<<<<< HEAD
 - Batch cancellation now reaches the in-flight gRPC calls on the synthetic-future paths (issue #655): `CheckedGrpcFuture` carries every underlying `GrpcFuture` (a list, replaced per attempt for retryable dispatches), the batchScan waiter and the multi-region re-split waiters pass theirs along, `isCompleted()` no longer reports a not-yet-run waiter as done, and `BatchAsyncExecutor::cancelAll()` goes through the wrapper's public `cancel()`.
-=======
-<<<<<<< HEAD
 - `deleteRange()` and `checksum()` now fetch the region list from PD in bounded batches (`RegionScanBatch::MAX_REGIONS` per `scanRegions()` call, continuing at the last region's end key) instead of one unbounded enumeration of every region in the range (issue #671).
-=======
-<<<<<<< HEAD
 - A new guard test fails when `new Context()` appears in `src/Client` outside `RegionContextFactory`, and the transaction priority is now pinned on the `TxnHeartBeat` context as well (the KvGet/KvBatchGet/KvScan/KvPrewrite/KvCommit/KvPessimisticLock and rollback contexts were already pinned) (issue #669).
-=======
-<<<<<<< HEAD
 - The lock-resolution RPCs (`KvCheckTxnStatus`, `KvCheckSecondaryLocks`, `KvResolveLock`, `KvBatchResolveLock`) now carry the transaction's `priority` instead of always `Normal`: `LockResolver` receives the priority from `TxnKvClient::begin()` and forwards it to every `RegionContextFactory::fromRegionInfo()` call (issue #668).
-=======
->>>>>>> origin/master
 - `GrpcFuture::fail()` now cancels the underlying gRPC call best-effort (issue #657): a PHP-level failure while the C call is still pending releases it immediately instead of leaving it until its deadline, since a later `cancel()` returns early on the completed future.
 - `TlsConfigBuilderTest` no longer leaks a fixed-name `outside.crt` into the system temp directory: the sandbox name is now random (`bin2hex(random_bytes(8))`), the outside fixture lives in its own sibling sandbox removed in `tearDown()`, and `removeTree()` returns early for a missing directory (issue #663).
->>>>>>> origin/master
->>>>>>> origin/master
->>>>>>> origin/master
->>>>>>> origin/master
 - `RegionScanBatch::forRowBudget()` now floors every PD regions request at four regions, so a small-limit scan over a long run of empty regions pays a quarter of the PD round trips a row-budget-sized request would (issue #674).
 - `TxnKvClient::begin()` now validates `options['priority']` against the `CommandPri` enum (`Normal|Low|High`) and throws `InvalidArgumentException` naming the accepted values for anything else, instead of putting an unknown enum value on the wire (issue #667). Non-int values (including numeric strings and null) are now rejected like the other begin() options; direct RegionContextFactory callers stay unvalidated.
 - Documentation fixes (issue #808): API V2 rejects non-default column families on requests (responses carry no column family to force), `docs/configuration.md` describes `healthCheck()` as the PD-only probe it is, and the docs use the `PdException` public properties `$method`, `$errorType` and `$pdErrorMessage` instead of getter-style names that do not exist on the class.
