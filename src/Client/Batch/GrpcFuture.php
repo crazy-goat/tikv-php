@@ -197,8 +197,20 @@ final class GrpcFuture
             }
         }
 
-        // Swallow any throwable from the underlying call: cancel() must
-        // never propagate, especially from __destruct() during shutdown.
+        $this->cancelUnderlyingCall();
+
+        $this->settle(false);
+    }
+
+    /**
+     * Cancel the underlying gRPC call, if this future is call-backed.
+     * Best-effort: swallows every throwable, because cancel() must never
+     * propagate (especially from __destruct() during shutdown) and a
+     * failed wait() must not mask its own error with a cancel failure
+     * (issue #657).
+     */
+    private function cancelUnderlyingCall(): void
+    {
         $call = $this->call;
         if ($call instanceof \Grpc\Call) {
             try {
@@ -206,8 +218,6 @@ final class GrpcFuture
             } catch (\Throwable) {
             }
         }
-
-        $this->settle(false);
     }
 
     /**
@@ -222,6 +232,11 @@ final class GrpcFuture
     {
         $this->error = $error;
         $this->completed = true;
+        // Issue #657: a PHP-level failure while the C call is still
+        // pending must cancel that call now — completed is already true,
+        // so a later cancel() would return early and never reach it, and
+        // the call would live until its deadline.
+        $this->cancelUnderlyingCall();
         $this->settle(false);
     }
 

@@ -182,6 +182,36 @@ class GrpcFutureTest extends TestCase
         $future->wait();
     }
 
+    /**
+     * Issue #657: a failed wait() cancels the underlying call exactly
+     * once — completed is already true at that point, so without this a
+     * still-pending C call would live until its deadline and a later
+     * cancel() would return early without ever reaching it.
+     */
+    public function testFailedWaitCancelsUnderlyingCallExactlyOnce(): void
+    {
+        $call = $this->createMock(Call::class);
+        $call->expects($this->once())
+            ->method('startBatch')
+            ->willReturn([
+                'status' => ['code' => 2, 'details' => 'Unavailable'],
+            ]);
+        $call->expects($this->once())
+            ->method('cancel');
+
+        $future = new GrpcFuture($call, RawGetResponse::class);
+
+        try {
+            $future->wait();
+            $this->fail('Expected a GrpcException');
+        } catch (GrpcException) {
+        }
+
+        $this->assertTrue($future->isCompleted());
+
+        // A cancel after the failure must not cancel the call a second time.
+        $future->cancel();
+    }
     public function testCancelMarksCompletedAndCallsUnderlyingCall(): void
     {
         $call = $this->createMock(Call::class);
