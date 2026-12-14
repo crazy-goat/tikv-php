@@ -156,7 +156,7 @@ json_escape() {
     tab="$(printf '\t')"
     local -a ctrl=()
     for code in 2 3 4 5 6 7 8 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
-        byte="$(printf "\\$(printf '%03o' "$code")")"
+        byte="$(printf '%b' "\\$(printf '%03o' "$code")")"
         hex="$(printf '\\\\u%04x' "$code")"
         ctrl+=(-e "s/${byte}/${hex}/g")
     done
