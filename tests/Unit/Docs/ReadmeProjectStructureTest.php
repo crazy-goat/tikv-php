@@ -381,7 +381,7 @@ class ReadmeProjectStructureTest extends TestCase
         }
 
         return array_map(
-            static fn (string $line): string => substr($line, $indentation),
+            static fn(string $line): string => substr($line, $indentation),
             $lines,
         );
     }
@@ -653,7 +653,7 @@ class ReadmeProjectStructureTest extends TestCase
     {
         return array_values(array_filter(
             $documented,
-            static fn (string $path): bool => $path === $root
+            static fn(string $path): bool => $path === $root
                 || str_starts_with($path, $root . '/'),
         ));
     }

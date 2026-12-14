@@ -144,7 +144,7 @@ class RetryExecutorEpochNotMatchTest extends TestCase
 
     private function zeroSleepClassifier(): \Closure
     {
-        return static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        return static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
     }
 
     /**

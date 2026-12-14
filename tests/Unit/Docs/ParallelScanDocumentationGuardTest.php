@@ -267,7 +267,7 @@ final class ParallelScanDocumentationGuardTest extends TestCase
     {
         return array_values(array_filter(
             $ranges,
-            static fn (array $range): bool => strcmp($range[0], $key) <= 0 && strcmp($key, $range[1]) < 0,
+            static fn(array $range): bool => strcmp($range[0], $key) <= 0 && strcmp($key, $range[1]) < 0,
         ));
     }
 }

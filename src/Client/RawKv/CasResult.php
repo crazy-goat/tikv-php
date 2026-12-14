@@ -23,6 +23,5 @@ final readonly class CasResult
     public function __construct(
         public bool $swapped,
         public ?string $previousValue,
-    ) {
-    }
+    ) {}
 }
