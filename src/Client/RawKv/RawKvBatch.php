@@ -573,6 +573,10 @@ final readonly class RawKvBatch
             - ((int) (microtime(true) * 1000) - $startMs);
     }
 
+    /**
+     * @param array<array-key, mixed> $fallbackCalls pending fan-out slots
+     * @param array<int, BatchCallId> $labels
+     */
     private function batchDeadlineExceeded(
         int $startMs,
         string $operationType,
@@ -601,7 +605,7 @@ final readonly class RawKvBatch
                 'dispatchedRegions' => [],
                 'pendingRegions' => array_values(array_unique(array_keys($fallbackCalls))),
                 'dispatchedRegionIds' => [],
-                'pendingRegionIds' => array_values(array_keys($pendingRegionIds)),
+                'pendingRegionIds' => array_keys($pendingRegionIds),
                 'dispatchedCalls' => [],
                 'pendingCalls' => $pendingCalls,
             ],

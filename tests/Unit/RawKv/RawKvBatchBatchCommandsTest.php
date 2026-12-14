@@ -271,8 +271,11 @@ final class RawKvBatchBatchCommandsTest extends TestCase
         $pair->setValue('v:z');
         $unaryResponse = new RawBatchGetResponse();
         $unaryResponse->setPairs([$pair]);
-        $this->grpc->method('callAsync')->willReturn(
-            GrpcFuture::fromWaiter(static fn(): RawBatchGetResponse => $unaryResponse),
+        $this->grpc->method('callAsync')->willReturnCallback(
+            static fn(string $addr, string $service, string $method): GrpcFuture => match ($method) {
+                'RawBatchGet' => GrpcFuture::fromWaiter(static fn(): RawBatchGetResponse => $unaryResponse),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
         );
 
         $results = $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
