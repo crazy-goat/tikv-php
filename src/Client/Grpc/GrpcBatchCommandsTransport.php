@@ -96,7 +96,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
     {
         $pin = $grpc instanceof GrpcClient || $grpc instanceof ApiV2GrpcClient
             ? static fn(string $address): \Grpc\Channel => $grpc->pinChannel($address)
-            : static fn(string $address): \Grpc\Channel => $grpc->getChannel($address);
+            : $grpc->getChannel(...);
         $release = $grpc instanceof GrpcClient || $grpc instanceof ApiV2GrpcClient
             ? static fn(\Grpc\Channel $channel) => $grpc->releasePinnedChannel($channel)
             : null;

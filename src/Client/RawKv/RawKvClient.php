@@ -611,7 +611,7 @@ final class RawKvClient
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
         );
-        $this->batchCommandsMultiplexer = ($batch === null && $batchCommands)
+        $this->batchCommandsMultiplexer = (!$batch instanceof \CrazyGoat\TiKV\Client\RawKv\RawKvBatch && $batchCommands)
             ? new BatchCommandsMultiplexer(GrpcBatchCommandsTransport::forClient($grpc))
             : null;
         $this->batch = $batch ?? new RawKvBatch(
