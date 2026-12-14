@@ -256,7 +256,7 @@ cluster ID (see [Cluster Identity Verification](#cluster-identity-verification-i
 so one stale or misconfigured PD cannot take down a multi-endpoint
 deployment. Every PD response header is checked at a single choke point, so a
 PD application-level error (`NOT_BOOTSTRAPPED`, `INVALID_VALUE`,
-`ErrNotLeader`, …) raises `PdException` (carrying `getErrorType()`) instead of
+`ErrNotLeader`, …) raises `PdException` (carrying the `$errorType` property) instead of
 degrading into an empty result: `scanRegions()` can no longer answer `[]` for
 a failed `ScanRegions`, so a `deleteRange()` that reports success now means
 the range really was deleted. A leader URL PD advertises that is not one of
@@ -2764,15 +2764,18 @@ try {
     // PD-level error in the response header (issue #234). The underlying
     // cause is available through $e->getPrevious() — a
     // \CrazyGoat\TiKV\Client\Exception\PdException there names the failing
-    // RPC and carries getErrorType() (NOT_BOOTSTRAPPED, INVALID_VALUE, …).
+    // RPC and carries the `$errorType` property (NOT_BOOTSTRAPPED, INVALID_VALUE, …).
 }
 
 // Throws ClientClosedException when called after $client->close().
 ```
 
-Internally, `healthCheck()` issues the lightweight `GetMembers` RPC over
-the same gRPC channel used for region lookups, so it exercises the full
-network path without writing or reading user keys. Because `GetMembers` is
+Internally, `healthCheck()` issues the lightweight `GetMembers` RPC to
+PD over the same gRPC channel used for region lookups. It is a PD-only
+probe: it never contacts a TiKV store and proves nothing about the TiKV
+read/write path — see
+[Cluster and lifecycle](operations.md#cluster-and-lifecycle). Because
+`GetMembers` is
 the RPC that reports the PD leader, a successful probe also **records the
 current leader**: the client points its subsequent PD and TSO RPCs at it
 (issue #234), which is why a probe is worth issuing after a PD topology
