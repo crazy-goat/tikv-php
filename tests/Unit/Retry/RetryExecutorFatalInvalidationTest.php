@@ -656,7 +656,7 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $covered = array_keys(self::provideRoutingDecisionByKind());
         sort($covered);
         $cases = array_map(
-            static fn (ErrorKind $kind): string => $kind->name,
+            static fn(ErrorKind $kind): string => $kind->name,
             ErrorKind::cases(),
         );
         sort($cases);

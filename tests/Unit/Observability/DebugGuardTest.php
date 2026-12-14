@@ -378,7 +378,7 @@ final class DebugGuardTest extends TestCase
      */
     private function callArgumentTokensContain(array $tokens, int $index, string $needle): bool
     {
-        return $this->callArgumentsContain($tokens, $index, static fn (array $token): bool => $token[1] === $needle);
+        return $this->callArgumentsContain($tokens, $index, static fn(array $token): bool => $token[1] === $needle);
     }
 
     /**

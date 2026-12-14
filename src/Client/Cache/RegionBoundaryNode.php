@@ -19,6 +19,5 @@ final class RegionBoundaryNode
         public ?self $left = null,
         public ?self $right = null,
         public ?self $parent = null,
-    ) {
-    }
+    ) {}
 }

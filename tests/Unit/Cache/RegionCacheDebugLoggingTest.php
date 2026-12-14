@@ -278,7 +278,7 @@ class RegionCacheDebugLoggingTest extends TestCase
     {
         $records = array_values(array_filter(
             $handler->getRecords(),
-            static fn (LogRecord $record): bool => $record->message === $message,
+            static fn(LogRecord $record): bool => $record->message === $message,
         ));
 
         self::assertCount(1, $records, sprintf('Expected exactly one "%s" debug record', $message));

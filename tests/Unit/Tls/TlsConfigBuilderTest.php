@@ -21,7 +21,7 @@ class TlsConfigBuilderTest extends TestCase
     protected function setUp(): void
     {
         $this->tempDir = sys_get_temp_dir() . '/tikv-test-' . bin2hex(random_bytes(8));
-        mkdir($this->tempDir, 0777, true);
+        mkdir($this->tempDir, 0o777, true);
     }
 
     protected function tearDown(): void
@@ -238,8 +238,8 @@ class TlsConfigBuilderTest extends TestCase
         // not inside it, so a plain str_starts_with() test would let it pass.
         $baseDir = $this->tempDir . '/certs';
         $siblingDir = $this->tempDir . '/certs-attacker';
-        mkdir($baseDir, 0777, true);
-        mkdir($siblingDir, 0777, true);
+        mkdir($baseDir, 0o777, true);
+        mkdir($siblingDir, 0o777, true);
         $siblingPath = $siblingDir . '/ca.pem';
         file_put_contents($siblingPath, '-----BEGIN CERTIFICATE-----\nevil\n-----END CERTIFICATE-----');
 
@@ -251,7 +251,7 @@ class TlsConfigBuilderTest extends TestCase
     {
         $content = '-----BEGIN CERTIFICATE-----\nnested-content\n-----END CERTIFICATE-----';
         $baseDir = $this->tempDir . '/certs';
-        mkdir($baseDir . '/sub', 0777, true);
+        mkdir($baseDir . '/sub', 0o777, true);
         $path = $baseDir . '/sub/ca.pem';
         file_put_contents($path, $content);
 
@@ -266,7 +266,7 @@ class TlsConfigBuilderTest extends TestCase
     {
         $content = '-----BEGIN CERTIFICATE-----\ntrailing-content\n-----END CERTIFICATE-----';
         $baseDir = $this->tempDir . '/certs';
-        mkdir($baseDir, 0777, true);
+        mkdir($baseDir, 0o777, true);
         $path = $baseDir . '/ca.pem';
         file_put_contents($path, $content);
 
@@ -313,12 +313,12 @@ class TlsConfigBuilderTest extends TestCase
     {
         $path = $this->tempDir . '/unreadable.crt';
         file_put_contents($path, 'content');
-        chmod($path, 0000);
+        chmod($path, 0o000);
 
         // Root (uid 0) can read any file regardless of permissions,
         // so the test is not meaningful in that environment.
         if (@file_get_contents($path) !== false) {
-            chmod($path, 0644);
+            chmod($path, 0o644);
             $this->markTestSkipped('Running as root — chmod 0000 has no effect');
         }
 
@@ -332,7 +332,7 @@ class TlsConfigBuilderTest extends TestCase
                 ->withCaCertFile($path);
         } finally {
             // Restore the mode, so the fixture never outlives the test.
-            chmod($path, 0644);
+            chmod($path, 0o644);
         }
     }
 
@@ -448,7 +448,7 @@ class TlsConfigBuilderTest extends TestCase
     {
         $content = '-----BEGIN CERTIFICATE-----\ncert-content\n-----END CERTIFICATE-----';
         $path = $this->tempDir . '/sub/ca.crt';
-        mkdir($this->tempDir . '/sub', 0777, true);
+        mkdir($this->tempDir . '/sub', 0o777, true);
         file_put_contents($path, $content);
 
         $config = (new TlsConfigBuilder())
@@ -474,10 +474,10 @@ class TlsConfigBuilderTest extends TestCase
     {
         $path = $this->tempDir . '/unreadable-ca.crt';
         file_put_contents($path, "-----BEGIN CERTIFICATE-----\ncontent\n-----END CERTIFICATE-----");
-        chmod($path, 0000);
+        chmod($path, 0o000);
 
         if (@file_get_contents($path) !== false) {
-            chmod($path, 0644);
+            chmod($path, 0o644);
             $this->markTestSkipped('Running as root — chmod 0000 has no effect');
         }
 
@@ -488,7 +488,7 @@ class TlsConfigBuilderTest extends TestCase
             (new TlsConfigBuilder())->withCaCert($path);
         } finally {
             // Restore the mode, so the fixture never outlives the test.
-            chmod($path, 0644);
+            chmod($path, 0o644);
         }
     }
 
@@ -599,10 +599,10 @@ class TlsConfigBuilderTest extends TestCase
     public function testTearDownRemovesNestedDirectoriesAndUnreadableFiles(): void
     {
         $nested = $this->tempDir . '/sub/deeper';
-        mkdir($nested, 0777, true);
+        mkdir($nested, 0o777, true);
         $file = $nested . '/unreadable.crt';
         file_put_contents($file, 'content');
-        chmod($file, 0000);
+        chmod($file, 0o000);
 
         $this->tearDown();
 
@@ -624,7 +624,7 @@ class TlsConfigBuilderTest extends TestCase
             return;
         }
 
-        chmod($dir, 0755);
+        chmod($dir, 0o755);
 
         $entries = scandir($dir);
         if ($entries === false) {
@@ -649,7 +649,7 @@ class TlsConfigBuilderTest extends TestCase
                 continue;
             }
 
-            chmod($path, 0644);
+            chmod($path, 0o644);
             unlink($path);
         }
 

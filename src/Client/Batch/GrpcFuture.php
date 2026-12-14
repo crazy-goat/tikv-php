@@ -62,8 +62,7 @@ final class GrpcFuture
         private readonly ?\Closure $canceller = null,
         private readonly ?\Closure $onSettled = null,
         private readonly ?string $targetAddress = null,
-    ) {
-    }
+    ) {}
 
     /**
      * A future that is already resolved. Building block for test fakes of
