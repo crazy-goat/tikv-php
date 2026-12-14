@@ -58,7 +58,7 @@ class TxnKvClientRetryClassifierTest extends TestCase
         $client = new TxnKvClient(
             $this->pdClient,
             $this->grpc,
-            retryClassifier: static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            retryClassifier: static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
         );
 
         $txn = $client->begin(['pessimistic' => false]);
@@ -85,7 +85,7 @@ class TxnKvClientRetryClassifierTest extends TestCase
         $client = TxnKvClient::create(
             ['127.0.0.1:2379'],
             options: [
-                'retryClassifier' => static fn (TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+                'retryClassifier' => static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
             ],
         );
 

@@ -2768,7 +2768,7 @@ class RawKvClientTest extends TestCase
         $this->assertSame(
             ['a', 'm'],
             array_map(
-                static fn (RawScanRequest $request): string => $request->getStartKey(),
+                static fn(RawScanRequest $request): string => $request->getStartKey(),
                 $firstWindow,
             ),
         );
@@ -3275,7 +3275,7 @@ class RawKvClientTest extends TestCase
 
         $this->regionCache->method('getRegionsInRange')->willReturn([$region1, $region2]);
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn (string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $region1 : $region2,
         );
         $this->regionCache->method('put');
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
@@ -4590,7 +4590,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4623,7 +4623,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4716,7 +4716,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawGetKeyTTLResponse {
                 $capturedRequest = $request;
                 return $response;
             });
@@ -4752,7 +4752,7 @@ class RawKvClientTest extends TestCase
             ) use (
                 &$capturedRequest,
                 $response
-): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
+            ): \CrazyGoat\Proto\Kvrpcpb\RawCASResponse {
                 $capturedRequest = $request;
                 return $response;
             });

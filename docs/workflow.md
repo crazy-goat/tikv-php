@@ -116,7 +116,7 @@ time. See [Worktree-safe repositories](#worktree-safe-repositories).
 A rebase onto a moving default branch rewrites the commit and can damage it
 silently: a sentence can disappear from the message, a conflict resolution can
 drop the final newline of a Markdown file or leave a conflict marker in it
-(PHPCS and PHPStan do not look at Markdown), and a squash/fixup can bring back
+(PHP-CS-Fixer and PHPStan do not look at Markdown), and a squash/fixup can bring back
 a file that does not belong to the issue. Run all four checks after **every**
 rebase or amend, before pushing, and read their output:
 

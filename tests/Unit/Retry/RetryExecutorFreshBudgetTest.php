@@ -253,7 +253,7 @@ class RetryExecutorFreshBudgetTest extends TestCase
 
         // BackoffType::None is the only zero-sleep class (issue #241), so the
         // loop runs to the cap without sleeping a millisecond.
-        $classifier = static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        $classifier = static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         foreach (['a', 'b'] as $key) {
             $attempts = 0;

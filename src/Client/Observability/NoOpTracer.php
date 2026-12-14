@@ -12,7 +12,5 @@ namespace CrazyGoat\TiKV\Client\Observability;
  */
 final class NoOpTracer implements TraceEventInterface
 {
-    public function traceEvent(string $category, string $event, array $fields = []): void
-    {
-    }
+    public function traceEvent(string $category, string $event, array $fields = []): void {}
 }
