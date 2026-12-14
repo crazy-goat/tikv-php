@@ -534,7 +534,10 @@ final readonly class RawKvScanner
         $remaining = $limit;
         $clipper = new RegionRangeClipper();
 
-        foreach ($this->reverseRegionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
+        // No four-region floor here (issue #674): the reverse walk resolves
+        // regions one by one from the top, so a wider batch saves no PD
+        // round trip and would only resolve regions the page may not need.
+        foreach ($this->reverseRegionBatches($startKey, $endKey, max(1, min($limit, RegionScanBatch::MAX_REGIONS))) as $batch) {
             /** @var list<array{RegionInfo, string, string}> $segments */
             $segments = iterator_to_array($clipper->clipReverse($batch, $startKey, $endKey), false);
             if ($segments === []) {
@@ -2035,7 +2038,9 @@ final readonly class RawKvScanner
         // Enumerate regions up-front (dispatch phase) so the cache is warm
         // for every sub-range send; this mirrors scan()'s outer loop. The
         // regions are loaded in bounded batches (issue #282), so no single
-        // PD response holds every region of the range.
+        // PD response holds every region of the range. The whole list is
+        // still materialised before dispatch — the documented batchScan
+        // limitation of issue #672 (see docs/advanced.md).
         $regions = $this->resolveScanRegions($startKey, $endKey, RegionScanBatch::MAX_REGIONS);
 
         $segments = [];
