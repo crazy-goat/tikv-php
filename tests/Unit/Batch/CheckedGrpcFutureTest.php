@@ -223,6 +223,6 @@ class CheckedGrpcFutureTest extends TestCase
             static fn(): \Google\Protobuf\Internal\Message => new RawGetResponse(),
         );
         $synthetic->cancel();
-        $this->assertFalse($synthetic->isCompleted(), 'cancel() on a synthetic future has nothing to cancel');
+        $this->assertTrue($synthetic->isCompleted(), 'cancel() settles a synthetic future with no underlying I/O');
     }
 }
