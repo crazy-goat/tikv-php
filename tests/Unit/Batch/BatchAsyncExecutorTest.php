@@ -196,7 +196,8 @@ class BatchAsyncExecutorTest extends TestCase
         try {
             $executor->executeParallel($calls);
             $this->fail('Expected the TypeError to propagate');
-        } catch (\TypeError $e) {
+        } catch (\Throwable $e) {
+            $this->assertInstanceOf(\TypeError::class, $e);
             $this->assertSame('malformed request', $e->getMessage());
         }
 
