@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Tests\Unit\TxnKv;
 
 use CrazyGoat\Proto\Errorpb\EpochNotMatch;
+use CrazyGoat\Proto\Kvrpcpb\Action;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
 use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\CommitRequest;
@@ -8216,10 +8217,12 @@ class TransactionTest extends TestCase
         $lockedResponse->setError($keyError);
 
         $checkTxnStatusResponse = new \CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse();
-        // commitVersion=0 means the locking transaction was not committed:
-        // the resolver must roll its lock back via KvResolveLock.
+        // The locking transaction expired and was rolled back (explicit
+        // action; a zeroed NoAction status is undetermined since #846):
+        // the resolver rolls its lock back via KvResolveLock.
         $checkTxnStatusResponse->setCommitVersion(0);
         $checkTxnStatusResponse->setLockTtl(0);
+        $checkTxnStatusResponse->setAction(Action::TTLExpireRollback);
 
         $resolveLockResponse = new \CrazyGoat\Proto\Kvrpcpb\ResolveLockResponse();
 

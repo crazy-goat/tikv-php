@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\TxnKv;
 
+use CrazyGoat\Proto\Kvrpcpb\Action;
 use CrazyGoat\Proto\Kvrpcpb\BatchGetResponse;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
 use CrazyGoat\Proto\Kvrpcpb\CommitResponse;
@@ -134,6 +135,9 @@ final class OuterRpcDeadlineClampTest extends TestCase
         $response = new CheckTxnStatusResponse();
         $response->setCommitVersion(0);
         $response->setLockTtl(0);
+        // Explicit rollback action: a zeroed NoAction status is undetermined
+        // since issue #846 and would retry instead of resolving.
+        $response->setAction(Action::TTLExpireRollback);
 
         return $response;
     }

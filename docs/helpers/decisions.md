@@ -1605,8 +1605,12 @@ transaction do not block the others: they are resolved first, and one
 `TxnRetryableException` follows. Pinned by `LockResolverBatchTest` and
 `ResolvedTxnStatusCacheTest`.
 
-Known follow-up: `NoAction` with `lock_ttl = 0` and `commit_ts = 0` is resolved as
-rolled back but is not cached, unlike client-go.
+A zeroed `NoAction`/`MinCommitTSPushed` status (`lock_ttl = 0`,
+`commit_ts = 0`, not final) is undetermined, not rolled back (issue #846):
+with `rollback_if_not_exist` set, TiKV answers an explicit rollback action
+for a transaction it actually rolled back, so `resolveLockWithStatus()`
+throws `TxnRetryableException` for the undetermined case and lets the
+caller's retry executor re-check, matching client-go.
 
 Cache lifetime tests: `TxnKvClientTest::testTransactionsShareOneResolvedStatusCache`
 (second transaction meets the same lock, one `KvCheckTxnStatus`);

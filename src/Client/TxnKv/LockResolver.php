@@ -291,7 +291,7 @@ final readonly class LockResolver
     }
 
     /**
-     * @param array{commitTs: ?int, lockTtl: ?int, final: bool} $status
+     * @param array{commitTs: ?int, action: int, lockTtl: ?int, final: bool} $status
      */
     private function resolveLockWithStatus(
         LockInfo $lock,
@@ -351,8 +351,28 @@ final readonly class LockResolver
                 );
             }
 
-            // The status check reported no commit and no live lock, so TiKV
-            // has expired or rolled back the transaction and resolution is safe.
+            // Issue #846: a zeroed NoAction/MinCommitTSPushed status (no commit,
+            // no live-lock TTL) is NOT a rollback proof — with
+            // rollback_if_not_exist TiKV answers an explicit rollback action
+            // for a transaction it rolled back, so an undetermined status
+            // must retry through the caller's executor instead of resolving
+            // the lock as rolled back.
+            $action = $status['action'];
+            if ($action === Action::NoAction || $action === Action::MinCommitTSPushed) {
+                if ($this->debugEnabled) {
+                    $this->logger->debug('Transaction status undetermined, retrying operation', [
+                        'key' => KeyRedactor::redact((string) $lock->getKey()),
+                    ]);
+                }
+                throw new TxnRetryableException(
+                    'Transaction status is undetermined; retrying operation',
+                    BackoffType::TxnLock,
+                );
+            }
+
+            // The status check reported an explicit rollback action and no
+            // live lock, so TiKV has expired or rolled back the transaction
+            // and resolution is safe.
             $this->resolveLockRolledBack($lock, $lockTs, $deadlineAtMs, $notLeaderOwnedByRetryExecutor);
         } else {
             $this->resolveLockRolledBack($lock, $lockTs, $deadlineAtMs, $notLeaderOwnedByRetryExecutor);
@@ -438,7 +458,7 @@ final readonly class LockResolver
      * when known, otherwise a KvCheckTxnStatus round trip whose result is
      * cached when it is final (issue #428).
      *
-     * @return array{commitTs: ?int, lockTtl: ?int, final: bool}
+     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool}
      */
     private function resolveStatus(
         string $primaryKey,
@@ -454,7 +474,7 @@ final readonly class LockResolver
                     'commitTs' => $cached,
                 ]);
             }
-            return ['commitTs' => $cached, 'lockTtl' => 0, 'final' => true];
+            return ['commitTs' => $cached, 'action' => Action::NoAction, 'lockTtl' => 0, 'final' => true];
         }
 
         $status = $this->checkTxnStatus(
@@ -471,7 +491,7 @@ final readonly class LockResolver
     }
 
     /**
-     * @return array{commitTs: ?int, lockTtl: ?int, final: bool}
+     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool}
      */
     private function checkTxnStatus(
         string $primaryKey,
@@ -569,6 +589,7 @@ final readonly class LockResolver
 
         return [
             'commitTs' => $commitTs,
+            'action' => $action,
             'lockTtl' => $lockTtl,
             // Only a commit or an explicit rollback is final. NoAction,
             // MinCommitTSPushed, pessimistic rollback and "lock not exist,

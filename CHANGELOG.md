@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- A zeroed `NoAction`/`MinCommitTSPushed` transaction status (issue #846) is no longer resolved as rolled back: `LockResolver` throws `TxnRetryableException` so the caller re-checks, matching the documented rule that only an explicit rollback action (`TTLExpireRollback` / `LockNotExistRollback`) proves a rollback.
 - `Transaction::scan()` (and `PdClient::scanRegions()`) now reject a reversed range with `InvalidArgumentException` before any RPC, like the RawKV scanners, instead of returning an undefined empty result (issue #850).
 - `examples/ttl.php` and the TTL snippets in `docs/troubleshooting.md` now use the three-state `getKeyTTLResult()` instead of presenting `getKeyTTL() === null` as a complete answer (issue #899).
 - `docs/error-handling.md` now lists every public `RawKvClient` method in the RawKvClient Operations table — the missing `reapIdleChannels()` row plus `refreshRegionCache()`, `preloadRegions()` and `__destruct()` — and `RawKvOperationsTableGuardTest` fails if a future public method lacks a row (issue #812).

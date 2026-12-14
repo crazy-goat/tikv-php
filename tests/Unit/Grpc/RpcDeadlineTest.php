@@ -243,9 +243,10 @@ class RpcDeadlineTest extends TestCase
 
     public function testLockResolverRolledBackPathPassesTheLockResolveDeadline(): void
     {
-        // commitVersion 0 with no live TTL: TiKV has determined the
-        // transaction, so the rollback resolve runs.
-        $this->lockResolver(0)->resolveLock('some-key', $this->lockInfo());
+        // commitVersion 0 with an explicit rollback action: TiKV has
+        // determined the transaction, so the rollback resolve runs. A
+        // zeroed NoAction status is undetermined instead (issue #846).
+        $this->lockResolver(0, Action::TTLExpireRollback)->resolveLock('some-key', $this->lockInfo());
 
         $this->assertDeadlineOn('KvResolveLock', self::LOCK_RESOLVE_DEADLINE_MS);
     }
@@ -522,9 +523,9 @@ class RpcDeadlineTest extends TestCase
         );
     }
 
-    private function lockResolver(int $commitVersion): LockResolver
+    private function lockResolver(int $commitVersion, int $action = Action::NoAction): LockResolver
     {
-        return $this->lockResolverWith($this->pdClientMock(), $commitVersion);
+        return $this->lockResolverWith($this->pdClientMock(), $commitVersion, $action);
     }
 
     /**
@@ -532,13 +533,13 @@ class RpcDeadlineTest extends TestCase
      * KvCheckTxnStatus with $commitVersion, plus the store lookups its
      * RegionResolver needs.
      */
-    private function lockResolverWith(PdClientInterface&MockObject $pdClient, int $commitVersion): LockResolver
+    private function lockResolverWith(PdClientInterface&MockObject $pdClient, int $commitVersion, int $action = Action::NoAction): LockResolver
     {
         $regionCache = $this->createMock(RegionCacheInterface::class);
         $regionCache->method('getByKey')->willReturn($this->region);
 
         $grpc = $this->recordingGrpc(fn(string $method): Message => match ($method) {
-            'KvCheckTxnStatus' => $this->checkTxnStatusResponse($commitVersion),
+            'KvCheckTxnStatus' => $this->checkTxnStatusResponse($commitVersion, $action),
             'KvCheckSecondaryLocks' => $this->checkSecondaryLocksResponse(),
             'KvResolveLock' => new ResolveLockResponse(),
             default => throw new \RuntimeException("Unexpected method: {$method}"),
@@ -584,11 +585,11 @@ class RpcDeadlineTest extends TestCase
         return $lock;
     }
 
-    private function checkTxnStatusResponse(int $commitVersion): CheckTxnStatusResponse
+    private function checkTxnStatusResponse(int $commitVersion, int $action = Action::NoAction): CheckTxnStatusResponse
     {
         $response = new CheckTxnStatusResponse();
         $response->setCommitVersion($commitVersion);
-        $response->setAction(Action::NoAction);
+        $response->setAction($action);
         $response->setLockTtl(0);
 
         return $response;
