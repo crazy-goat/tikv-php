@@ -133,7 +133,7 @@ final class BeginOperationGuardTest extends TestCase
                 if (str_contains($body, 'beginOperation()')) {
                     continue;
                 }
-                if (in_array($method, self::HELPERS[$file] ?? [], true)) {
+                if (in_array($method, self::HELPERS[$file], true)) {
                     continue;
                 }
                 $violations[] = "$file::$method dispatches through execute()/executeParallel* without beginOperation() and is not on the reviewed helper allowlist";
