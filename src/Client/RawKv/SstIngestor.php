@@ -481,8 +481,9 @@ final readonly class SstIngestor
                 // Containment guard (issue #895 review): a resolver that
                 // returns a region not containing the first key would make
                 // the split recursion below consume nothing and loop.
-                // Fail closed as a retryable region error instead; a
-                // deterministic bad answer then exhausts the budget.
+                // Fail closed instead: without an errorKind the classifier
+                // treats this RegionException as fatal, so a contract
+                // violation stops here rather than burning the budget.
                 if (!KeyOrder::inRange($keys[0], $region->startKey, $region->endKey)) {
                     throw new RegionException('SST ingest', sprintf(
                         'Resolved region %d does not contain its first key %s',
