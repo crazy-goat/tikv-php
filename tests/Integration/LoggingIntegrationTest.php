@@ -280,7 +280,9 @@ class LoggingIntegrationTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('RaftEntryTooLarge'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('RaftEntryTooLarge'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         try {
             $client->get('bigkey');
@@ -299,7 +301,9 @@ class LoggingIntegrationTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('ServerIsBusy'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('ServerIsBusy'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         try {
             $client->get('busykey');
@@ -327,7 +331,9 @@ class LoggingIntegrationTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('DataIsNotReady'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('DataIsNotReady'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $rawKey = 'user_email:alice@example.com';
 

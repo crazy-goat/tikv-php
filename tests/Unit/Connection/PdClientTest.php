@@ -1464,7 +1464,9 @@ class PdClientTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('Some other PD error', 2));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => throw new GrpcException('Some other PD error', 2), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new PdClient($grpc, 'pd:2379');
 
@@ -1570,7 +1572,9 @@ class PdClientTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('mismatch cluster id, need 999 but got 0', 2));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetRegion' => throw new GrpcException('mismatch cluster id, need 999 but got 0', 2), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new PdClient($grpc, 'pd:2379', expectedClusterId: 12345);
 

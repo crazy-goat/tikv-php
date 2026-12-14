@@ -168,7 +168,9 @@ class PdClientPingTest extends TestCase
         $grpc = $this->createMock(GrpcClientInterface::class);
         $grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('connection refused', 14));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'GetMembers' => throw new GrpcException('connection refused', 14), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new PdClient($grpc, 'pd:2379');
 

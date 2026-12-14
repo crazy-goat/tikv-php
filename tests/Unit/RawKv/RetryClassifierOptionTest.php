@@ -62,7 +62,9 @@ class RetryClassifierOptionTest extends TestCase
         // classifier makes it fatal, so the client must issue one RPC only.
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('DataIsNotReady'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('DataIsNotReady'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new RawKvClient(
             $this->pdClient,
@@ -83,7 +85,9 @@ class RetryClassifierOptionTest extends TestCase
         // operations).
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('DataIsNotReady'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawScan' => throw new TiKvException('DataIsNotReady'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $client = new RawKvClient(
             $this->pdClient,
@@ -106,7 +110,9 @@ class RetryClassifierOptionTest extends TestCase
         // verdict stops it on the first attempt.
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('DataIsNotReady'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => throw new TiKvException('DataIsNotReady'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $seen = [];
         $client = new RawKvClient(

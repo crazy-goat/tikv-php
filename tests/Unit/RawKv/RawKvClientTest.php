@@ -3472,7 +3472,9 @@ class RawKvClientTest extends TestCase
         // The typed exception keeps the transport failure as `previous`.
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('Deadline Exceeded', 4));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => throw new GrpcException('Deadline Exceeded', 4), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         try {
             $this->client->compareAndSwap('key', 'old', 'new');
@@ -3519,7 +3521,9 @@ class RawKvClientTest extends TestCase
         // not happen, so this must not look like an indeterminate outcome.
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new GrpcException('Unauthenticated', 16));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => throw new GrpcException('Unauthenticated', 16), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $this->expectException(GrpcException::class);
 
@@ -3628,7 +3632,9 @@ class RawKvClientTest extends TestCase
         $previous = new GrpcException('Unavailable', 14);
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException($previous);
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawCompareAndSwap' => throw $previous, default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         try {
             $this->client->putIfAbsent('lock:resource', 'owner-1');
@@ -3988,7 +3994,9 @@ class RawKvClientTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('RaftEntryTooLarge'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('RaftEntryTooLarge'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('RaftEntryTooLarge');
@@ -4005,7 +4013,9 @@ class RawKvClientTest extends TestCase
 
         $this->grpc->expects($this->once())
             ->method('call')
-            ->willThrowException(new TiKvException('KeyNotInRegion'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('KeyNotInRegion'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('KeyNotInRegion');
@@ -4047,7 +4057,9 @@ class RawKvClientTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('ServerIsBusy'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('ServerIsBusy'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         try {
             $client->get('key');
@@ -4167,7 +4179,9 @@ class RawKvClientTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('ServerIsBusy'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('ServerIsBusy'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $logger->expects($this->once())
             ->method('error')
@@ -4192,7 +4206,9 @@ class RawKvClientTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
         $this->grpc->method('call')
-            ->willThrowException(new TiKvException('RaftEntryTooLarge'));
+            ->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+                'RawGet' => throw new TiKvException('RaftEntryTooLarge'), default => throw new \RuntimeException("Unexpected method: $method")
+            });
 
         $logger->expects($this->once())
             ->method('error')
