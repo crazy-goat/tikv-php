@@ -15,7 +15,8 @@ use PHPUnit\Framework\TestCase;
  * proportion, so this test is the pragmatic stand-in: it tokenises every
  * src/Client file, finds `sprintf()` calls and double-quoted interpolated
  * strings whose message mentions a key and fails unless the call also contains
- * a `KeyRedactor::redact()` invocation (or interpolates a redacted variable
+ * a redaction invocation — `KeyRedactor::redact()` or
+ * `$this->keyRedactor->redactKey()` (issue #811) — (or interpolates a redacted variable
  * rather than a key variable).
  *
  * Scanning the sprintf argument list (rather than a regex over the raw text)
@@ -116,6 +117,11 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             1,
             $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s", $key));'),
         );
+        // The static form redacts too: its $key argument is inside the call.
+        self::assertSame(
+            0,
+            $detectSprintf->invoke($this, '<?php throw new \RuntimeException(sprintf("failed for key %s", KeyRedactor::redact($key)));'),
+        );
         // One redacted argument must not mask a raw key next to it.
         self::assertSame(
             1,
@@ -125,7 +131,8 @@ class ExceptionMessageRedactionGuardTest extends TestCase
 
     /**
      * Number of `sprintf()` calls in the source that carry a key-bearing
-     * message but no `KeyRedactor::redact()` in their argument list.
+     * message but no redaction invocation (`KeyRedactor::redact()` or
+     * `redactKey()`) in their argument list.
      */
     private function sprintfKeyMessagesMissingRedaction(string $code): int
     {
@@ -209,6 +216,12 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                     if ($current[1] === 'redactKey') {
                         $pendingRedactCall = true;
                     }
+                }
+                // The static form `KeyRedactor::redact($key)` redacts too
+                // (issue #811 review): its argument is inside the redaction
+                // call, not a raw key argument.
+                if ($current[0] === T_STRING && $current[1] === 'redact') {
+                    $pendingRedactCall = true;
                 }
             }
 

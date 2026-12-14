@@ -2557,7 +2557,8 @@ must never parse keys out of `getMessage()`. A guard test
 (`tests/Unit/Security/ExceptionMessageRedactionGuardTest.php`) tokenises
 `src/Client` and fails any `sprintf()` call whose format string carries a
 key-bearing message (`for key`) but whose arguments lack a
-`KeyRedactor::redact()` invocation, so the pattern cannot silently return.
+redaction invocation (`KeyRedactor::redact()` or `redactKey()`), so the
+pattern cannot silently return.
 
 ## `KeyRedactor::redact()` output is unquoted for non-empty keys — pass it to an unquoted `%s`, and anchor key-redaction guards to the `sprintf()` argument list
 
@@ -2582,7 +2583,8 @@ of #309 (SEC-06):
    named `rawKey: $key` argument, and a legal refactor to positional
    constructor arguments would have made it fail on the *correctly redacted*
    code. The final guard tokenises the file, locates each `sprintf()` call,
-   and requires a `KeyRedactor::redact()` token inside that call, which is
+   and requires a redaction token (`KeyRedactor::redact()` or `redactKey()`)
+inside that call, which is
    immune to quoting and to unrelated `$key` arguments on adjacent
    constructors. Any future source-scanning guard should follow the same
    "inspect the call, not the file text" rule.

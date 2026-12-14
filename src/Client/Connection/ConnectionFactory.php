@@ -200,6 +200,11 @@ final class ConnectionFactory
         // configured on TimeoutConfig and read from the client (issue #260).
         $timeoutConfig = self::buildTimeoutConfig($options);
         $resolvedClusterId = null;
+        // Validate (and resolve) options['keyRedactor'] before any PD RPC
+        // below: with API V2 an invalid value must surface as the
+        // configuration error, not as a keyspace-resolution transport
+        // failure (issue #811 review).
+        $codecKeyRedactor = self::resolveKeyRedactor($options);
         if ($apiVersion === 2 && !$resolvedCodec instanceof CodecV2) {
             $keyspaceName = self::resolveKeyspaceName($options);
             $probePdClient = new PdClient(
@@ -215,7 +220,7 @@ final class ConnectionFactory
             );
             try {
                 $keyspaceId = (new KeyspaceResolver($probePdClient))->resolve($keyspaceName);
-                $resolvedCodec = new CodecV2($resolvedMode, $keyspaceId, $keyspaceName, keyRedactor: self::resolveKeyRedactor($options));
+                $resolvedCodec = new CodecV2($resolvedMode, $keyspaceId, $keyspaceName, keyRedactor: $codecKeyRedactor);
                 $resolvedClusterId = $probePdClient->getClusterId();
             } catch (\Throwable $e) {
                 if ($ownsGrpcClient) {

@@ -64,6 +64,33 @@ class KeyRedactorOptionTest extends TestCase
         RawKvClient::create(['127.0.0.1:2379'], options: ['keyRedactor' => 'nope']);
     }
 
+    public function testCreateAcceptsAValidRedactorInstance(): void
+    {
+        // The valid form must build without touching PD: the supplied
+        // transport stands in for the channel, and the V1 factory path
+        // probes nothing.
+        $client = RawKvClient::create(['127.0.0.1:2379'], options: [
+            'grpcClient' => $this->createMock(GrpcClientInterface::class),
+            'keyRedactor' => new SpyKeyRedactor(),
+        ]);
+
+        $client->close();
+        self::addToAssertionCount(1);
+    }
+
+    public function testV2CreateRejectsANonRedactorBeforeAnyPdRpc(): void
+    {
+        // Issue #811 (review): with API V2 the keyspace resolution costs
+        // a PD RPC; the configuration error must still win.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/keyRedactor/');
+
+        RawKvClient::create(['127.0.0.1:2379'], options: [
+            'apiVersion' => 2,
+            'keyRedactor' => 'nope',
+        ]);
+    }
+
     public function testTxnKvCreateRejectsANonRedactorOption(): void
     {
         $this->expectException(InvalidArgumentException::class);
