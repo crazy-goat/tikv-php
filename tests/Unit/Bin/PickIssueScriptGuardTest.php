@@ -186,6 +186,42 @@ class PickIssueScriptGuardTest extends TestCase
         }
     }
     #[DataProvider('stripCommentProvider')]
+
+    public function testIsoToEpochParsesAsUtcRegardlessOfTimezone(): void
+    {
+        $body = $this->functionBody('iso_to_epoch');
+
+        self::assertStringContainsString('date -u -d', $body, 'GNU branch must pass -u (issue #659).');
+        self::assertStringContainsString('date -u -j', $body, 'BSD branch must pass -u (issue #659).');
+
+        // Behavioural pin: run the extracted function under a non-UTC TZ on
+        // both date flavours and require the true UTC epoch.
+        if (!function_exists('exec') || trim((string) shell_exec('command -v bash')) === '') {
+            self::markTestSkipped('bash is not available in this environment.');
+        }
+
+        $script = "if date -d @0 +%s >/dev/null 2>&1; then DATE_GNU=1; else DATE_GNU=0; fi\n"
+            . "iso_to_epoch() {\n" . $body . "\n}\n"
+            . "iso_to_epoch '2026-08-09T13:28:00Z'\n";
+        $tmp = tempnam(sys_get_temp_dir(), 'pick-issue-epoch-');
+        self::assertNotFalse($tmp);
+        try {
+            file_put_contents($tmp, $script);
+            $output = [];
+            $exit = 0;
+            exec('TZ=Europe/Warsaw bash ' . escapeshellarg($tmp) . ' 2>/dev/null', $output, $exit);
+
+            self::assertSame(0, $exit);
+            self::assertSame(
+                ['1786282080'],
+                $output,
+                'created_at must parse as UTC under TZ=Europe/Warsaw (issue #659).',
+            );
+        } finally {
+            @unlink($tmp);
+        }
+    }
+    #[DataProvider('stripCommentProvider')]
     public function testStripCommentFollowsTheShellQuotingRules(string $line, string $expected): void
     {
         self::assertSame($expected, $this->stripComment($line));
