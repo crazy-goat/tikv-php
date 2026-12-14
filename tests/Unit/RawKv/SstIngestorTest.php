@@ -759,14 +759,14 @@ class SstIngestorTest extends TestCase
             endKey: '',
         );
 
-        $splitHappened = false;
+        $splitHappened = new \ArrayObject(['done' => false]);
         $this->pdClient->method('scanRegions')->willReturn([$fullRegion]);
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getAllStores')->willReturn([$store]);
         $this->pdClient->method('getRegion')->willReturnCallback(
-            static function (string $key) use (&$splitHappened, $fullRegion, $shrunkRegion, $secondRegion): RegionInfo {
+            static function (string $key) use ($splitHappened, $fullRegion, $shrunkRegion, $secondRegion): RegionInfo {
                 if (KeyOrder::lt($key, 'm')) {
-                    return $splitHappened ? $shrunkRegion : $fullRegion;
+                    return $splitHappened['done'] ? $shrunkRegion : $fullRegion;
                 }
 
                 return $secondRegion;
@@ -805,7 +805,7 @@ class SstIngestorTest extends TestCase
                 string $service,
                 string $method,
                 \Google\Protobuf\Internal\Message $request,
-            ) use (&$ingestRegionIds, &$splitHappened): Message {
+            ) use (&$ingestRegionIds, $splitHappened): Message {
                 if ($method === 'SwitchMode') {
                     return new SwitchModeResponse();
                 }
@@ -819,7 +819,7 @@ class SstIngestorTest extends TestCase
                 if (count($ingestRegionIds) === 1) {
                     // The split lands between attempts: the cache entry is
                     // invalidated, so the retry resolves the shrunk region.
-                    $splitHappened = true;
+                    $splitHappened['done'] = true;
                     $error = new Error();
                     $error->setMessage('epoch not match');
                     $error->setEpochNotMatch(new EpochNotMatch());
