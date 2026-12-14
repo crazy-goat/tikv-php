@@ -852,10 +852,104 @@ class TxnKvClientTest extends TestCase
         $client = new TxnKvClient($pdClient, $grpc);
         $txn = $client->beginOptimistic();
 
-        $this->assertSame(3000, (new \ReflectionProperty(Transaction::class, 'optimisticLockTtlMs'))->getValue($txn));
+        $this->assertSame(10000, (new \ReflectionProperty(Transaction::class, 'optimisticLockTtlMs'))->getValue($txn));
         $this->assertSame(30000, (new \ReflectionProperty(Transaction::class, 'pessimisticLockTtlMs'))->getValue($txn));
     }
 
+    /**
+     * Issue #851: begin() warns when the write timeout reaches the lock
+     * TTL — at equality a single write RPC can already consume the whole
+     * lock lifetime. Boundary: equal warns, just below stays silent.
+     */
+    public function testBeginWarnsWhenWriteTimeoutEqualsLockTtl(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())->method('warning')
+            ->with(
+                $this->stringContains('issue #851'),
+                ['writeTimeoutMs' => 10000, 'lockTtlMs' => 10000, 'pessimistic' => false],
+            );
+
+        $client = new TxnKvClient(
+            $pdClient,
+            $grpc,
+            logger: $logger,
+            timeoutConfig: new \CrazyGoat\TiKV\Client\Grpc\TimeoutConfig(writeTimeoutMs: 10000),
+        );
+        $client->begin(['pessimistic' => false]);
+    }
+
+    public function testBeginWarnsWhenWriteTimeoutExceedsLockTtl(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())->method('warning')
+            ->with(
+                $this->stringContains('issue #851'),
+                ['writeTimeoutMs' => 20000, 'lockTtlMs' => 10000, 'pessimistic' => false],
+            );
+
+        $client = new TxnKvClient(
+            $pdClient,
+            $grpc,
+            logger: $logger,
+            timeoutConfig: new \CrazyGoat\TiKV\Client\Grpc\TimeoutConfig(writeTimeoutMs: 20000),
+        );
+        $client->begin(['pessimistic' => false]);
+    }
+
+    public function testBeginStaysSilentWhenWriteTimeoutIsBelowLockTtl(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->never())->method('warning')
+            ->with($this->stringContains('issue #851'));
+
+        $client = new TxnKvClient(
+            $pdClient,
+            $grpc,
+            logger: $logger,
+            timeoutConfig: new \CrazyGoat\TiKV\Client\Grpc\TimeoutConfig(writeTimeoutMs: 9999),
+        );
+        $client->begin(['pessimistic' => false]);
+    }
+
+    /**
+     * Issue #851: the pessimistic mode compares against the pessimistic
+     * TTL, so the default write timeout (5000) stays silent against the
+     * default pessimistic TTL (30000) and warns at equality only.
+     */
+    public function testBeginWarnsInPessimisticModeAtEquality(): void
+    {
+        $pdClient = $this->createMock(PdClientInterface::class);
+        $pdClient->method('getTimestamp')->willReturn(6000);
+        $pdClient->method('getClusterId')->willReturn(null);
+        $grpc = $this->createMock(GrpcClientInterface::class);
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->expects($this->once())->method('warning')
+            ->with(
+                $this->stringContains('issue #851'),
+                ['writeTimeoutMs' => 30000, 'lockTtlMs' => 30000, 'pessimistic' => true],
+            );
+
+        $client = new TxnKvClient(
+            $pdClient,
+            $grpc,
+            logger: $logger,
+            timeoutConfig: new \CrazyGoat\TiKV\Client\Grpc\TimeoutConfig(writeTimeoutMs: 30000),
+        );
+        $client->begin(['pessimistic' => true]);
+    }
     /**
      * @return iterable<string, array{string, mixed, string}>
      */

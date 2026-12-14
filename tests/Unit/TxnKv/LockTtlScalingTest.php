@@ -38,7 +38,7 @@ use Psr\Log\NullLogger;
  * - AC-1: lock_ttl scales with the write set and is capped.
  * - AC-2: a prewrite loop that exceeds half the computed TTL heartbeats the
  *   primary lock (and a fast loop does not).
- * - AC-3: a large mutation count produces a lock_ttl above the 3000 ms
+ * - AC-3: a large mutation count produces a lock_ttl above the 10000 ms
  *   baseline.
  *
  * The cache is the REAL RegionCache so grouping/heartbeat resolution behaves
@@ -105,8 +105,8 @@ final class LockTtlScalingTest extends TestCase
 
     /**
      * AC-3: drive a real Transaction::commit() and capture the PrewriteRequest.
-     * With 500 mutations the TTL is 3000 + 500 * 10 = 8000 ms, comfortably
-     * above the 3000 ms baseline that used to be hardcoded.
+     * With 500 mutations the TTL is 10000 + 500 * 10 = 15000 ms, comfortably
+     * above the 10000 ms baseline (issue #851).
      */
     public function testOptimisticLockTtlScalesWithMutationCount(): void
     {
@@ -138,12 +138,12 @@ final class LockTtlScalingTest extends TestCase
         $txn->commit();
 
         self::assertCount(1, $this->prewriteRequests);
-        // Base 8000 ms scaled by the capped fan-out window factor
+        // Base 15000 ms scaled by the capped fan-out window factor
         // (issue #789): 500 sub-batches at the default cap of 16 make 32
         // windows, factored as 2 * 32 - 1 = 63 (prewrite + commit windows),
-        // so the carried TTL is 8000 * 63 = 504000 ms.
-        self::assertSame(504000, (int) $this->prewriteRequests[0]->getLockTtl());
-        self::assertGreaterThan(3000, (int) $this->prewriteRequests[0]->getLockTtl());
+        // so the carried TTL is 15000 * 63 = 945000 ms.
+        self::assertSame(945000, (int) $this->prewriteRequests[0]->getLockTtl());
+        self::assertGreaterThan(10000, (int) $this->prewriteRequests[0]->getLockTtl());
     }
 
     /**
@@ -162,14 +162,14 @@ final class LockTtlScalingTest extends TestCase
         self::assertSame(120000, $method->invoke($committer, $mutations));
         // A single mutation is still above the baseline, and an empty write
         // set is exactly the baseline.
-        self::assertSame(3010, $method->invoke($committer, [new Mutation()]));
-        self::assertSame(3000, $method->invoke($committer, []));
+        self::assertSame(10010, $method->invoke($committer, [new Mutation()]));
+        self::assertSame(10000, $method->invoke($committer, []));
     }
 
     /**
      * AC-2: the primary's region is prewritten first; when the clock jumps
      * past half the computed TTL before the second region's turn, the loop
-     * sends a KvTxnHeartBeat for the primary with advise_lock_ttl > 3000.
+     * sends a KvTxnHeartBeat for the primary with advise_lock_ttl > 10000.
      * The second region's check (clock unchanged) must not fire again.
      */
     public function testPrewriteLoopHeartbeatsPrimaryWhenHalfTtlElapsed(): void
@@ -178,7 +178,7 @@ final class LockTtlScalingTest extends TestCase
         $region2 = $this->makeRegion(2, 'b1', '');
         $this->pdClient->method('scanRegions')->willReturn([$region1, $region2]);
         $this->pdClient->method('getRegion')->willReturn($region1);
-        $this->stubCommitRpc(prewriteClockJumpMs: 5000);
+        $this->stubCommitRpc(prewriteClockJumpMs: 6000);
 
         $committer = $this->createCommitter(fn(): int => $this->nowMs);
 
@@ -189,9 +189,9 @@ final class LockTtlScalingTest extends TestCase
         $committer->commit($state, $this->createRetryExecutor(), static fn(): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(1, $this->heartbeatRequests);
-        self::assertGreaterThan(3000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
-        // TiKV counts the TTL from the start: uptime (5000) + TTL (3020).
-        self::assertSame(8020, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        self::assertGreaterThan(10000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        // TiKV counts the TTL from the start: uptime (6000) + TTL (10020).
+        self::assertSame(16020, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
         self::assertSame('a1', $this->heartbeatRequests[0]->getPrimaryLock());
     }
 

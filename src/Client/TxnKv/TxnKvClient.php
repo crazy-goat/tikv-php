@@ -921,7 +921,7 @@ final class TxnKvClient
      *     overrides it for this transaction only. `0` means "let TiKV use
      *     its own default timeout"; a positive value is capped by the
      *     request's gRPC deadline. Must be >= 0.
-     *     `optimisticLockTtlMs` (default 3000) and `pessimisticLockTtlMs`
+     *     `optimisticLockTtlMs` (default 10000) and `pessimisticLockTtlMs`
      *     (default 30000) set the lock TTLs in milliseconds, each between 1 and
      *     120000 (issue #429). A pessimistic transaction extends its primary
      *     lock automatically once half of the TTL has elapsed.
@@ -1074,12 +1074,47 @@ final class TxnKvClient
             keyRedactor: $this->keyRedactor,
         );
 
+        $this->warnWhenWriteTimeoutReachesLockTtl($pessimistic, $optimisticLockTtlMs, $pessimisticLockTtlMs);
+
         $this->pruneFinishedTransactions();
         $this->liveTransactions[] = \WeakReference::create($transaction);
 
         return $transaction;
     }
 
+    /**
+     * Warn when one write RPC can outlive the lock it writes (issue #851).
+     *
+     * The lock TTL is counted from the transaction start, so a write
+     * attempt that occupies the wire for `writeTimeoutMs` needs a base TTL
+     * strictly above that timeout; at equality a single attempt can already
+     * reach the expiry point. The comparison uses the resolved baseline
+     * (before per-mutation scaling and uptime additions), which is the
+     * smallest TTL an optimistic lock of this transaction can carry.
+     * Warning only: the defaults satisfy `writeTimeoutMs < lockTtlMs`, and
+     * a hard rejection would break deliberate configurations whose stores
+     * answer far below both bounds.
+     */
+    private function warnWhenWriteTimeoutReachesLockTtl(
+        bool $pessimistic,
+        int $optimisticLockTtlMs,
+        int $pessimisticLockTtlMs,
+    ): void {
+        $lockTtlMs = $pessimistic ? $pessimisticLockTtlMs : $optimisticLockTtlMs;
+        if ($this->timeoutConfig->writeTimeoutMs < $lockTtlMs) {
+            return;
+        }
+
+        $this->logger->warning(
+            'The write timeout is not below the lock TTL: a single write RPC can outlive the lock it writes. '
+            . 'Raise the lock TTL (optimisticLockTtlMs / pessimisticLockTtlMs) or lower writeTimeoutMs (issue #851).',
+            [
+                'writeTimeoutMs' => $this->timeoutConfig->writeTimeoutMs,
+                'lockTtlMs' => $lockTtlMs,
+                'pessimistic' => $pessimistic,
+            ],
+        );
+    }
     /**
      * Begin a new transaction in optimistic mode.
      *
