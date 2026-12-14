@@ -3546,8 +3546,10 @@ could run N times longer than the deadline. All windows now share one budget. A 
 must make the pre-window check the only way to fail: a test that trips inside one window's
 wait does not prove the shared budget.
 
-The experimental BatchCommands multiplex path (`RawKvBatch::tryMultiplex`) is bounded per call
-only. It does not use the batch deadline.
+The experimental BatchCommands multiplex path (`RawKvBatch::tryMultiplex`) shares the operation's
+batch deadline since issue #855: the budget is anchored at operation entry, re-checked between
+store round trips, and each round trip is capped at the remaining budget (and at the per-call
+timeout). A multiplexed batch that exhausts the budget raises `BatchDeadlineExceededException`;
 
 ## Destructors log best-effort and skip rollback during shutdown (#287)
 

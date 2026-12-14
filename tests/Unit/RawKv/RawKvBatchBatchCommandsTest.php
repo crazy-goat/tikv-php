@@ -11,8 +11,10 @@ use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\Proto\Tikvpb\BatchCommandsRequest;
 use CrazyGoat\Proto\Tikvpb\BatchCommandsResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchCommands\BatchCommandsMultiplexer;
+use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\BatchDeadlineExceededException;
 use CrazyGoat\TiKV\Client\Exception\KeyErrorException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
@@ -77,12 +79,12 @@ final class RawKvBatchBatchCommandsTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($store);
     }
 
-    private function createRawKvBatch(?BatchCommandsMultiplexer $multiplexer): RawKvBatch
+    private function createRawKvBatch(?BatchCommandsMultiplexer $multiplexer, ?TimeoutConfig $timeoutConfig = null): RawKvBatch
     {
         return new RawKvBatch(
             $this->grpc,
             new RegionResolver($this->pdClient, $this->regionCache),
-            new TimeoutConfig(),
+            $timeoutConfig ?? new TimeoutConfig(),
             new NullLogger(),
             batchCommands: $multiplexer,
         );
@@ -180,5 +182,170 @@ final class RawKvBatchBatchCommandsTest extends TestCase
 
         self::assertCount(1, $fake->exchanges, 'batchPut sub-batches on one store must share one stream round trip');
         self::assertCount(2, $fake->exchanges[0]['ids']);
+    }
+
+    /**
+     * Issue #855: the batch deadline is anchored at operation entry, so
+     * time spent resolving regions counts. When it is already exhausted
+     * before the multiplexed dispatch, no store is dispatched and the
+     * pending fallback reports BatchDeadlineExceededException.
+     */
+    public function testBatchGetMultiplexedDeadlineExhaustedBeforeDispatch(): void
+    {
+        $this->stubClusterWithSlowScan();
+        $this->grpc->expects($this->never())->method('getChannel');
+
+        $fake = new FakeBatchCommandsTransport();
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake), $this->tinyTimeouts(10));
+
+        try {
+            $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
+            self::fail('Expected BatchDeadlineExceededException');
+        } catch (BatchDeadlineExceededException $e) {
+            self::assertSame(10, $e->getDeadlineMs());
+        }
+
+        self::assertCount(0, $fake->exchanges, 'no store may be dispatched past the batch deadline');
+    }
+
+    /**
+     * Issue #855: the remaining budget is re-checked between stores. The
+     * first store round trip consumes the whole budget, so the second
+     * store is never dispatched and the operation reports the deadline.
+     */
+    public function testBatchGetMultiplexedDeadlineStopsBetweenStores(): void
+    {
+        $this->stubTwoStoreCluster();
+        $this->grpc->expects($this->never())->method('getChannel');
+
+        $fake = new FakeBatchCommandsTransport();
+        $fake->delayMs = 60;
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake), $this->tinyTimeouts(40));
+
+        $this->expectException(BatchDeadlineExceededException::class);
+
+        try {
+            $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
+        } finally {
+            self::assertCount(1, $fake->exchanges, 'the second store must not be dispatched past the deadline');
+        }
+    }
+
+    /**
+     * Issue #855: with the batch deadline disabled (0) the multiplexed
+     * path keeps dispatching every store, slow round trips included.
+     */
+    public function testBatchGetMultiplexedWithoutDeadlineDispatchesEveryStore(): void
+    {
+        $this->stubTwoStoreCluster();
+        $this->grpc->expects($this->never())->method('getChannel');
+
+        $fake = new FakeBatchCommandsTransport();
+        $fake->delayMs = 25;
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake), $this->tinyTimeouts(0));
+
+        $results = $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
+
+        self::assertCount(2, $fake->exchanges);
+        self::assertSame('v:a', $results['a']);
+        self::assertSame('v:z', $results['z']);
+    }
+
+    /**
+     * Issue #855 review: a stream failure on one store falls back only
+     * that store's entries; the answered store keeps its multiplexed
+     * response instead of being discarded and re-run unary.
+     */
+    public function testBatchGetSecondStoreStreamFailureFallsBackOnlyThatStore(): void
+    {
+        $this->stubTwoStoreCluster();
+
+        $fake = new FakeBatchCommandsTransport();
+        $fake->throwForAddress = 'tikv2:20160';
+        $batch = $this->createRawKvBatch(new BatchCommandsMultiplexer($fake));
+
+        // Unary fallback for the failed store only: one RawBatchGet round
+        // trip answering the 'z' sub-batch.
+        $pair = new KvPair();
+        $pair->setKey('z');
+        $pair->setValue('v:z');
+        $unaryResponse = new RawBatchGetResponse();
+        $unaryResponse->setPairs([$pair]);
+        $this->grpc->method('callAsync')->willReturnCallback(
+            static fn(string $addr, string $service, string $method): GrpcFuture => match ($method) {
+                'RawBatchGet' => GrpcFuture::fromWaiter(static fn(): RawBatchGetResponse => $unaryResponse),
+                default => throw new \RuntimeException("Unexpected method: $method"),
+            },
+        );
+
+        $results = $batch->batchGet(['a', 'z'], $this->createRetryExecutor());
+
+        self::assertSame('v:a', $results['a'], 'the answered store keeps its multiplexed response');
+        self::assertSame('v:z', $results['z'], 'the failed store recovers on the unary path');
+        self::assertCount(2, $fake->exchanges, 'both stores were attempted on the stream');
+    }
+    private function tinyTimeouts(int $batchDeadlineMs): TimeoutConfig
+    {
+        // TimeoutConfig requires a positive batch deadline to be at least
+        // every fan-out per-call timeout (issue #275), so pin them all.
+        return new TimeoutConfig(
+            writeTimeoutMs: 10,
+            batchReadTimeoutMs: 10,
+            batchWriteTimeoutMs: 10,
+            scanTimeoutMs: 10,
+            deleteRangeTimeoutMs: 10,
+            checksumTimeoutMs: 10,
+            ingestTimeoutMs: 10,
+            batchDeadlineMs: $batchDeadlineMs,
+        );
+    }
+
+    private function stubClusterWithSlowScan(): void
+    {
+        $regions = [
+            1 => $this->region(1, '', 'm'),
+            2 => $this->region(2, 'm', ''),
+        ];
+        // Region resolution alone blows the 10 ms budget of the test above:
+        // every cache lookup takes 25 ms of wall time.
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static function (string $key) use ($regions): RegionInfo {
+                usleep(25_000);
+
+                return KeyOrder::lt($key, 'm') ? $regions[1] : $regions[2];
+            },
+        );
+        $this->pdClient->method('scanRegions')->willReturn(array_values($regions));
+        $store = new Store();
+        $store->setId(1);
+        $store->setAddress('tikv1:20160');
+        $this->pdClient->method('getStore')->willReturn($store);
+    }
+
+    private function stubTwoStoreCluster(): void
+    {
+        $region2 = new RegionInfo(
+            regionId: 2,
+            leaderPeerId: 1,
+            leaderStoreId: 2,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'm',
+            endKey: '',
+        );
+        $regions = [1 => $this->region(1, '', 'm'), 2 => $region2];
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): RegionInfo => KeyOrder::lt($key, 'm') ? $regions[1] : $regions[2],
+        );
+        $this->pdClient->method('scanRegions')->willReturn(array_values($regions));
+        $this->pdClient->method('getStore')->willReturnCallback(
+            static function (int $storeId): Store {
+                $store = new Store();
+                $store->setId($storeId);
+                $store->setAddress('tikv' . $storeId . ':20160');
+
+                return $store;
+            },
+        );
     }
 }
