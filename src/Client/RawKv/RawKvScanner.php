@@ -546,7 +546,7 @@ final readonly class RawKvScanner
 
         $results = [];
         $remaining = $limit;
-        $clipper = new RegionRangeClipper();
+        new RegionRangeClipper();
 
         foreach ($this->reverseRegionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
             /** @var list<array{RegionInfo, string, string}> $segments */

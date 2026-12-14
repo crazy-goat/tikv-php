@@ -355,7 +355,7 @@ final class RawKvScannerRegionBatchTest extends TestCase
 
         // The unbounded page fans its segments out over callAsync.
         $this->grpc->method('callAsync')->willReturnCallback(
-            fn(string $address, string $service, string $method, RawScanRequest $request) => \CrazyGoat\TiKV\Client\Batch\GrpcFuture::completed($this->scanResponseFor($request)),
+            fn(string $address, string $service, string $method, RawScanRequest $request): \CrazyGoat\TiKV\Client\Batch\GrpcFuture => \CrazyGoat\TiKV\Client\Batch\GrpcFuture::completed($this->scanResponseFor($request)),
         );
 
         $result = $this->scanner()->scan('k000', '', 0, false);
