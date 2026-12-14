@@ -3775,7 +3775,9 @@ class RawKvClientTest extends TestCase
         $response->setChecksum(7);
         $response->setTotalKvs(1);
         $response->setTotalBytes(2);
-        $this->grpc->method('callAsync')->willReturn(GrpcFuture::completed($response));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawChecksum' => GrpcFuture::completed($response), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->client->checksum('a', 'z');
 
@@ -4930,9 +4932,12 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->regionCache->method('put');
 
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -4984,9 +4989,12 @@ class RawKvClientTest extends TestCase
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->regionCache->method('put');
 
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);

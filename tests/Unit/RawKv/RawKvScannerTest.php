@@ -218,7 +218,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair1, $pair2]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->scanner->scan('a', 'z', 100, false);
 
@@ -437,7 +439,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->scanner->scan('a', 'z', 100, true);
 
@@ -513,7 +517,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->scanner->scanPrefix('prefix', 100, false);
 
@@ -1232,7 +1238,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->scanner->scan('m', 'z', 100, false);
 
@@ -1257,7 +1265,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $result = $this->scanner->scan('a', 'm', 100, false);
 
@@ -1334,7 +1344,9 @@ class RawKvScannerTest extends TestCase
         $response2 = new RawScanResponse();
         $response2->setKvs($pairs2);
 
-        $this->grpc->method('call')->willReturn($response2);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response2, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         // Limit 2, all satisfied from r2 (first region in reverse order)
         $result = $this->scanner->reverseScan('z', 'a', 2, false);
@@ -1366,7 +1378,9 @@ class RawKvScannerTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawScan' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         // Prefix consisting entirely of 0xFF bytes → endKey becomes ''
         $result = $this->scanner->scanPrefix("\xff\xff\xff", 100, false);

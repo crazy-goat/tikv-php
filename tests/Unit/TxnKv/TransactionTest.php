@@ -6135,7 +6135,10 @@ class TransactionTest extends TestCase
         $response = new GetResponse();
         $response->setNotFound(false);
         $response->setValue('some-value');
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvGet' => $response,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $txn = $this->createTransaction(['pessimistic' => false]);
 

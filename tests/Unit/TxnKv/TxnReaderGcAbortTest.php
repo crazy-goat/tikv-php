@@ -98,7 +98,10 @@ final class TxnReaderGcAbortTest extends TestCase
     public function testGetThrowsTypedGcExceptionOnAbort(): void
     {
         $this->regionCache->method('getByKey')->willReturn($this->testRegion);
-        $this->grpc->method('call')->willReturn($this->gcAbortResponse());
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvGet' => $this->gcAbortResponse(),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $txn = $this->createTransaction();
 
@@ -142,7 +145,10 @@ final class TxnReaderGcAbortTest extends TestCase
         $response->setError($keyError);
 
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvScan' => $response,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $txn = $this->createTransaction();
 
@@ -163,7 +169,10 @@ final class TxnReaderGcAbortTest extends TestCase
         $keyError->setAbort('some other abort reason');
         $response->setError($keyError);
 
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvGet' => $response,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $txn = $this->createTransaction();
 
@@ -235,7 +244,10 @@ final class TxnReaderGcAbortTest extends TestCase
         $response->setError($keyError);
 
         $this->pdClient->method('scanRegions')->willReturn([$this->testRegion]);
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvBatchGet' => $response,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         $txn = $this->createTransaction();
 

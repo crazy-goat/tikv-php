@@ -211,11 +211,14 @@ class RetryClassifierOptionTest extends TestCase
             epochVersion: 1,
         );
         $this->regionCache->method('getByKey')->willReturn($region);
-        $this->grpc->method('call')->willThrowException(new RegionException(
-            'RawGet',
-            'epoch not match',
-            errorKind: ErrorKind::EpochNotMatch,
-        ));
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawGet' => throw new RegionException(
+                'RawGet',
+                'epoch not match',
+                errorKind: ErrorKind::EpochNotMatch,
+            ),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
         $this->regionCache->expects($this->once())
             ->method('invalidate')
             ->with(1, 'fatal_region_error');

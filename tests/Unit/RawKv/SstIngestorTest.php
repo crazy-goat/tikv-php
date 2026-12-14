@@ -161,9 +161,12 @@ class SstIngestorTest extends TestCase
         $store = $this->defaultStore();
         $region = $this->defaultRegion();
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -217,9 +220,12 @@ class SstIngestorTest extends TestCase
         $store = $this->defaultStore();
         $region = $this->defaultRegion();
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -275,9 +281,12 @@ class SstIngestorTest extends TestCase
         $region = $this->defaultRegion();
         $store = $this->defaultStore();
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -409,9 +418,12 @@ class SstIngestorTest extends TestCase
         $region = $this->defaultRegion();
         $store = $this->defaultStore();
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -659,8 +671,9 @@ class SstIngestorTest extends TestCase
         $this->pdClient->method('getAllStores')->willReturn([$store]);
         $this->pdClient->method('getRegion')->willReturn($freshRegion2);
 
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -755,8 +768,9 @@ class SstIngestorTest extends TestCase
         $this->pdClient->method('getAllStores')->willReturn([$store]);
         $this->pdClient->method('getRegion')->willReturn($freshRegion3);
 
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -860,8 +874,9 @@ class SstIngestorTest extends TestCase
         $this->pdClient->method('getStore')->willReturn($store);
         $this->pdClient->method('getAllStores')->willReturn([$store]);
 
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -916,8 +931,9 @@ class SstIngestorTest extends TestCase
         $region = $this->defaultRegion();
 
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $writeResponse = new RawWriteResponse();
         $writeResponse->setMetas([new SSTMeta()]);
@@ -990,7 +1006,10 @@ class SstIngestorTest extends TestCase
         $error->setMessage('permanent ingest failure');
         $ingestResponse = new IngestResponse();
         $ingestResponse->setError($error);
-        $this->grpc->method('call')->willReturn($ingestResponse);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => $ingestResponse,
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        });
 
         /** @var array<string, list<int>> $modesByAddress */
         $modesByAddress = [];
@@ -1052,8 +1071,9 @@ class SstIngestorTest extends TestCase
         $store = $this->defaultStore();
         $region = $this->defaultRegion();
         $this->setupStandardPdMocks($region, $store);
-        $this->grpc->method('callAsync')
-            ->willReturn(GrpcFuture::completed(new SwitchModeResponse()));
+        $this->grpc->method('callAsync')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'SwitchMode' => GrpcFuture::completed(new SwitchModeResponse()), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $rawKey = 'user_email:alice@example.com';
 
@@ -1109,7 +1129,9 @@ class SstIngestorTest extends TestCase
         $this->grpc->method('callStreaming')->willReturn($writeResponse);
 
         // Ingest RPCs still use the blocking call(); return a bare response.
-        $this->grpc->method('call')->willReturn(new IngestResponse());
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'Ingest' => new IngestResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $switchedAddresses = [];
         $this->grpc->method('callAsync')

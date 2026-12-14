@@ -60,6 +60,11 @@ class RetryDeadlineTest extends TestCase
 
     /**
      * GrpcClientInterface double that always answers ServerIsBusy.
+     *
+     * Deliberately method-agnostic (issue #794 survivor): the callers drive
+     * both RawGet and RawPut through this helper, and the throw must fire
+     * before any method routing matters — pinning one method name would
+     * silently un-stub the other caller.
      */
     private function alwaysServerBusy(): void
     {
@@ -150,7 +155,9 @@ class RetryDeadlineTest extends TestCase
         $error->setServerIsBusy(new \CrazyGoat\Proto\Errorpb\ServerIsBusy());
         $response = new RawGetResponse();
         $response->setRegionError($error);
-        $this->grpc->method('call')->willReturn($response);
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawGet' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $startMs = (int) (microtime(true) * 1000);
 

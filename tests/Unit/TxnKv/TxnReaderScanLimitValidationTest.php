@@ -113,7 +113,9 @@ final class TxnReaderScanLimitValidationTest extends TestCase
         $store->setAddress('127.0.0.1:20160');
         $this->pdClient->method('getStore')->willReturn($store);
 
-        $this->grpc->method('call')->willReturn(new ScanResponse());
+        $this->grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'KvScan' => new ScanResponse(), default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $this->assertSame([], $this->scan(0, 1));
     }

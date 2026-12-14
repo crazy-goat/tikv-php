@@ -45,7 +45,9 @@ class RawKvClientOwnershipTest extends TestCase
 
         $response = new RawGetResponse();
         $response->setValue('still-open');
-        $grpc->method('call')->willReturn($response);
+        $grpc->method('call')->willReturnCallback(fn(string $addr, string $service, string $method): object => match ($method) {
+            'RawGet' => $response, default => throw new \RuntimeException("Unexpected method: $method")
+        });
 
         $first = new RawKvClient($pdClient, $grpc, $regionCache);
         $second = new RawKvClient($pdClient, $grpc, $regionCache);
