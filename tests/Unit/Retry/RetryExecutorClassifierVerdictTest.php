@@ -6,6 +6,7 @@ namespace CrazyGoat\TiKV\Tests\Unit\Retry;
 
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
@@ -96,6 +97,46 @@ class RetryExecutorClassifierVerdictTest extends TestCase
         self::assertSame(1, $calls, 'a fatal verdict must not be retried');
     }
 
+
+    /**
+     * Issue #907: an indeterminate CAS arrives wrapped in
+     * CasIndeterminateException, so the fatal path's GrpcException
+     * check never ran the broken-channel cleanup (#534). The transport
+     * failure must be unwrapped and the channel closed.
+     */
+    public function testFatalCasIndeterminateClosesTheBrokenChannel(): void
+    {
+        $error = new CasIndeterminateException(
+            'outcome unknown',
+            new GrpcException(
+                'connection reset',
+                GrpcStatusCode::Unavailable->value,
+                self::DEAD_ADDRESS,
+            ),
+        );
+
+        $this->grpc->expects($this->once())
+            ->method('closeChannel')
+            ->with(self::DEAD_ADDRESS);
+
+        $calls = 0;
+        $caught = null;
+        try {
+            $this->createExecutor()->execute(
+                self::KEY,
+                function () use (&$calls, $error): string {
+                    $calls++;
+                    throw $error;
+                },
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            );
+        } catch (CasIndeterminateException $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($error, $caught, 'the original exception must propagate unchanged');
+        self::assertSame(1, $calls, 'a fatal verdict must not be retried');
+    }
     public function testFatalVerdictDoesNotFallThroughToTheBuiltInClassifier(): void
     {
         // The built-in classifier would retry DataIsNotReady immediately;

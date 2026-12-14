@@ -225,13 +225,45 @@ final readonly class RetryExecutor
                         // Before the RetryVerdict contract the classifier had
                         // to throw to force a fatal verdict, which skipped
                         // this block and left the dead channel open.
-                        if ($e instanceof GrpcException && $this->indicatesBrokenConnection($e)) {
+                        $transportFailure = $this->transportFailureOf($e);
+                        $isStoreNotMatch = $e instanceof RegionException
+                            && $e->errorKind === ErrorKind::StoreNotMatch;
+                        $brokenTransport = $transportFailure instanceof \CrazyGoat\TiKV\Client\Exception\GrpcException
+                            && $this->indicatesBrokenConnection($transportFailure);
+
+                        // Issue #907: the store cleanup below unwraps a
+                        // CasIndeterminateException first — a CAS
+                        // transport failure arrives wrapped, so the plain
+                        // GrpcException check never ran it. The region
+                        // lookup stays inside the cleanup branch: it is
+                        // only needed to name the failed store. The
+                        // address drop mirrors the retry path, which
+                        // drops it for any transport failure; only the
+                        // channel close is limited to a broken
+                        // connection above.
+                        if ($transportFailure instanceof GrpcException || $isStoreNotMatch) {
                             $cached = $this->regionCache->getByKey($key);
                             $failedStoreId = $this->targetStoreIdOf($targetStoreId)
                                 ?? ($cached instanceof RegionInfo ? $cached->leaderStoreId : null);
-                            $this->closeBrokenChannel($e, $failedStoreId);
-                        }
 
+                            if ($brokenTransport) {
+                                $this->closeBrokenChannel($transportFailure, $failedStoreId);
+                            }
+
+                            // Issue #907: drop the failed store's cached
+                            // address on the fatal path too, mirroring the
+                            // retry path below — a rescheduled store keeps
+                            // its ID and changes its address, and the
+                            // stale entry would otherwise survive for its
+                            // whole TTL.
+                            $this->invalidateStoreForRetry(
+                                $e,
+                                $cached instanceof RegionInfo
+                                    ? $cached
+                                    : ($e instanceof RegionException ? $e->cachedRegion : null),
+                                $failedStoreId,
+                            );
+                        }
                         // Metric emission stays with RegionCache::invalidate()
                         // (#474 — see invalidateRegionForFatalError()).
                         $this->invalidateRegionForFatalError($e, $key);
@@ -803,7 +835,9 @@ final readonly class RetryExecutor
             return;
         }
 
-        if ($e instanceof GrpcException) {
+        // Issue #907: a CAS transport failure arrives wrapped in
+        // CasIndeterminateException; unwrap it like the fatal path does.
+        if ($this->transportFailureOf($e) instanceof \CrazyGoat\TiKV\Client\Exception\GrpcException) {
             $storeId = $failedStoreId ?? ($cached instanceof RegionInfo ? $cached->leaderStoreId : null);
             if ($storeId !== null) {
                 $this->regionResolver->invalidateStore($storeId, 'transport_error');
@@ -834,6 +868,28 @@ final readonly class RetryExecutor
     }
 
     /**
+     * The transport failure behind an exception, when it carries one:
+     * the `GrpcException` itself, or the previous of a
+     * {@see CasIndeterminateException} wrapping one (issue #907). A CAS
+     * wrapped around a `RegionException` (an `UndeterminedResult`
+     * answer) has no transport failure and yields null.
+     */
+    private function transportFailureOf(TiKvException $e): ?GrpcException
+    {
+        if ($e instanceof GrpcException) {
+            return $e;
+        }
+
+        if ($e instanceof CasIndeterminateException) {
+            $previous = $e->getPrevious();
+
+            return $previous instanceof GrpcException ? $previous : null;
+        }
+
+        return null;
+    }
+
+    /**
      * Record a failed attempt against the store the RPC actually targeted
      * (issue #424, GAP-10).
      *
@@ -854,15 +910,9 @@ final readonly class RetryExecutor
      */
     private function recordStoreFailure(TiKvException $e): void
     {
-        if ($e instanceof CasIndeterminateException) {
-            $previous = $e->getPrevious();
-            if (!$previous instanceof GrpcException) {
-                return;
-            }
-            $e = $previous;
-        }
+        $e = $this->transportFailureOf($e);
 
-        if (!$e instanceof GrpcException || $e->targetAddress === null) {
+        if (!$e instanceof \CrazyGoat\TiKV\Client\Exception\GrpcException || $e->targetAddress === null) {
             return;
         }
 

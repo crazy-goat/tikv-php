@@ -11,6 +11,7 @@ use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\StoreCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
+use CrazyGoat\TiKV\Client\Exception\CasIndeterminateException;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\RegionException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
@@ -304,6 +305,92 @@ class RetryExecutorStoreInvalidationTest extends TestCase
         $this->assertSame(self::NEW_ADDRESS, $storeCache->get(self::STORE_ID)?->getAddress());
     }
 
+
+    /**
+     * Issue #907: a fatal CAS transport failure must also drop the
+     * failed store's cached address, like the retryable path does —
+     * a rescheduled store keeps its ID and changes its address.
+     */
+    public function testFatalCasTransportFailureDropsTheStoreAddress(): void
+    {
+        [$storeCache, $regionCache, $resolver] = $this->cacheWithStaleAddress();
+
+        $rpcCalls = 0;
+        $this->installPdClientUsingStoreCache($storeCache, $rpcCalls);
+
+        $this->grpc->expects($this->once())
+            ->method('closeChannel')
+            ->with(self::OLD_ADDRESS);
+
+        $error = new CasIndeterminateException(
+            'outcome unknown',
+            new GrpcException('connection reset', GrpcStatusCode::Unavailable->value, self::OLD_ADDRESS),
+        );
+
+        $caught = null;
+        try {
+            $this->executor($regionCache, $resolver)->execute(
+                self::KEY,
+                static function () use ($error): string {
+                    throw $error;
+                },
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            );
+        } catch (CasIndeterminateException $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($error, $caught, 'a fatal verdict must rethrow the original exception');
+
+        self::assertNull(
+            $storeCache->get(self::STORE_ID),
+            'the fatal path must drop the stale store entry',
+        );
+        self::assertSame(self::NEW_ADDRESS, $resolver->resolveStoreAddress(self::STORE_ID));
+        self::assertSame(1, $rpcCalls, 'the next resolution must ask PD again');
+    }
+
+    /**
+     * Issue #907 (review): the address drop mirrors the retry path and
+     * is not limited to a broken connection — a fatal CAS wrapping a
+     * DeadlineExceeded drops the stale address without closing the
+     * channel.
+     */
+    public function testFatalCasDeadlineExceededDropsStoreWithoutClosingChannel(): void
+    {
+        [$storeCache, $regionCache, $resolver] = $this->cacheWithStaleAddress();
+
+        $rpcCalls = 0;
+        $this->installPdClientUsingStoreCache($storeCache, $rpcCalls);
+
+        $this->grpc->expects($this->never())->method('closeChannel');
+
+        $error = new CasIndeterminateException(
+            'outcome unknown',
+            new GrpcException('deadline', GrpcStatusCode::DeadlineExceeded->value, self::OLD_ADDRESS),
+        );
+
+        $caught = null;
+        try {
+            $this->executor($regionCache, $resolver)->execute(
+                self::KEY,
+                static function () use ($error): string {
+                    throw $error;
+                },
+                static fn(TiKvException $e): RetryVerdict => RetryVerdict::fatal(),
+            );
+        } catch (CasIndeterminateException $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($error, $caught, 'a fatal verdict must rethrow the original exception');
+        self::assertNull(
+            $storeCache->get(self::STORE_ID),
+            'any fatal transport failure must drop the stale store entry',
+        );
+        self::assertSame(self::NEW_ADDRESS, $resolver->resolveStoreAddress(self::STORE_ID));
+        self::assertSame(1, $rpcCalls, 'the next resolution must ask PD again');
+    }
     public function testServerIsBusyRetryKeepsTheStoreAddress(): void
     {
         [$storeCache, $regionCache, $resolver] = $this->cacheWithStaleAddress();
