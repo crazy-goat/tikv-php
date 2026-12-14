@@ -446,7 +446,7 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             }
 
             if (
-                $token === ';' || $token === ',' || $token === '=' || $token === '?' || $token === ':'
+                in_array($token, [';', ',', '=', '?', ':'], true)
                 || (is_array($token) && in_array($token[0], [T_RETURN, T_THROW, T_ECHO, T_PRINT, T_DOUBLE_ARROW], true))
             ) {
                 $stack[$top][1] = [];
