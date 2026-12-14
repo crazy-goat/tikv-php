@@ -260,6 +260,9 @@ stay inline because they poll the host-published PD endpoint
 (`127.0.0.1:2379`) from the runner without entering the `pd` container,
 whereas the script gate probes PD inside the container via `compose exec`;
 they assert the same condition (every store Up and `MIN_PEERS >= 3`).
+The script gate additionally requires every service container to report
+healthy — `pd` via its API health endpoint and each TiKV via its 20180
+status port (issue #904); the inline waits keep the store/peer condition only.
 
 ## A test that reads a value out of the file under test pins the relation, not the value (issue #731)
 
