@@ -26,6 +26,9 @@ policy now classifies as internal.
 ### Added
 
 <<<<<<< HEAD
+- `deleteRange()` and `checksum()` now fetch the region list from PD in bounded batches (`RegionScanBatch::MAX_REGIONS` per `scanRegions()` call, continuing at the last region's end key) instead of one unbounded enumeration of every region in the range (issue #671).
+=======
+<<<<<<< HEAD
 - A new guard test fails when `new Context()` appears in `src/Client` outside `RegionContextFactory`, and the transaction priority is now pinned on the `TxnHeartBeat` context as well (the KvGet/KvBatchGet/KvScan/KvPrewrite/KvCommit/KvPessimisticLock and rollback contexts were already pinned) (issue #669).
 =======
 <<<<<<< HEAD
@@ -33,6 +36,7 @@ policy now classifies as internal.
 =======
 - `GrpcFuture::fail()` now cancels the underlying gRPC call best-effort (issue #657): a PHP-level failure while the C call is still pending releases it immediately instead of leaving it until its deadline, since a later `cancel()` returns early on the completed future.
 - `TlsConfigBuilderTest` no longer leaks a fixed-name `outside.crt` into the system temp directory: the sandbox name is now random (`bin2hex(random_bytes(8))`), the outside fixture lives in its own sibling sandbox removed in `tearDown()`, and `removeTree()` returns early for a missing directory (issue #663).
+>>>>>>> origin/master
 >>>>>>> origin/master
 >>>>>>> origin/master
 - `RegionScanBatch::forRowBudget()` now floors every PD regions request at four regions, so a small-limit scan over a long run of empty regions pays a quarter of the PD round trips a row-budget-sized request would (issue #674).
