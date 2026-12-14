@@ -350,7 +350,7 @@ final readonly class LockResolver
             // for a transaction it rolled back, so an undetermined status
             // must retry through the caller's executor instead of resolving
             // the lock as rolled back.
-            $action = $status['action'] ?? Action::NoAction;
+            $action = $status['action'];
             if ($action === Action::NoAction || $action === Action::MinCommitTSPushed) {
                 if ($this->debugEnabled) {
                     $this->logger->debug('Transaction status undetermined, retrying operation', [
