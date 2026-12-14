@@ -2,7 +2,7 @@
 # Generate PHP message classes and gRPC service stubs from TiKV proto files.
 #
 # Usage:
-#   docker-compose run --rm php-client sh /app/scripts/generate-proto.sh
+#   docker compose run --rm php-client sh /app/scripts/generate-proto.sh
 #
 # This script:
 #   1. Copies only the needed .proto files to a temp directory

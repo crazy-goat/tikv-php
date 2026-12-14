@@ -282,7 +282,7 @@ class RegionResolverStoreAddressTest extends TestCase
 
     public function testDefaultPolicyAllowsSingleLabelStoreHost(): void
     {
-        // E2E topology: pd:2379 + tikv1:20160 (docker-compose short names).
+        // E2E topology: pd:2379 + tikv1:20160 (Compose service names).
         $this->pdClient->expects($this->once())->method('getStore')
             ->willReturn($this->store('tikv1:20160'));
 

@@ -1977,7 +1977,7 @@ requests succeed — not that `ru_consumption` grew. Reason: PD's
 `ru_consumption` is filled from the resource-manager token-bucket stream,
 which a resource-manager client (TiDB) feeds; TiKV itself only consumes the
 request priority from `Context.resource_control_context` and a native TiKV
-client is not a resource-manager client. With the docker-compose cluster the
+client is not a resource-manager client. With the Compose-based cluster the
 field therefore stays empty even though the request carries the group. The
 wire-level assertion (both fields land on the `Context`) lives in the Unit
 suite, where the captured request is available. Do not "fix" this by

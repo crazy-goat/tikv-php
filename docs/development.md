@@ -824,7 +824,7 @@ one line each — this cluster's boundaries all came from a `SplitRegion` RPC at
 the user key `rawkv-188-txnsplit`:
 
 ```bash
-docker-compose run --rm -T -e PD_ENDPOINTS=pd:2379 php-client php -r '
+docker compose run --rm -T -e PD_ENDPOINTS=pd:2379 php-client php -r '
 require "/app/vendor/autoload.php";
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\Mode;
@@ -849,7 +849,7 @@ foreach ([Mode::Raw, Mode::Txn] as $mode) {
 build is needed):
 
 ```bash
-docker-compose up -d pd tikv1 tikv2 tikv3
+docker compose up -d pd tikv1 tikv2 tikv3
 ```
 
 **2. Split the keyspace at a key of your choice.** `pd-ctl` takes keys
@@ -859,13 +859,13 @@ are the bytes the new region starts at:
 ```bash
 KEY='rawkv-188-split-point'
 HEX=$(printf '%s' "$KEY" | od -An -tx1 | tr -d ' \n')
-docker-compose exec -T pd /pd-ctl region key "$HEX"          # JSON; take its "id"
-docker-compose exec -T pd /pd-ctl operator add split-region <id> \
+docker compose exec -T pd /pd-ctl region key "$HEX"          # JSON; take its "id"
+docker compose exec -T pd /pd-ctl operator add split-region <id> \
     --keys "$HEX" --policy usekey
 ```
 
 The split is asynchronous (about 9 s here). Poll until the boundary is there —
-`docker-compose exec -T pd /pd-ctl operator show` prints `[]` again and
+`docker compose exec -T pd /pd-ctl operator show` prints `[]` again and
 `http://localhost:2379/pd/api/v1/regions` lists one more region whose
 `start_key` is your hex — before you write anything. Do not re-run the command
 for a key that already has a boundary: PD accepts it, leaves an operator that
@@ -877,7 +877,7 @@ operator, maybe already have one` until that operator's 1 min timeout expires
 key in the client's own key space, so this is issue #188's vector verbatim:
 
 ```bash
-docker-compose run --rm -T -e PD_ENDPOINTS=pd:2379 php-client php -r '
+docker compose run --rm -T -e PD_ENDPOINTS=pd:2379 php-client php -r '
 require "/app/vendor/autoload.php";
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;
 $boundary = "rawkv-188-split-point";   // the key the region now starts at
@@ -899,7 +899,7 @@ symptom.
 
 If the batch fails with `Retry attempt cap (30) exhausted` while the keys
 themselves are fine, that is the store-side region information lagging, not the
-window: `docker-compose run` recreates the `tikv` containers it depends on (see
+window: `docker compose run` recreates the `tikv` containers it depends on (see
 `docs/helpers/faq.md`), and a request that reaches a store which has not applied
 the new split yet burns the whole retry budget. Wait a few seconds and re-run
 before suspecting the client.
@@ -908,7 +908,7 @@ before suspecting the client.
 cluster, and *this* one is not MCE-shaped, which costs you two things:
 
 ```bash
-docker-compose exec -T pd /pd-ctl operator add merge-region <new-region> <previous-region>
+docker compose exec -T pd /pd-ctl operator add merge-region <new-region> <previous-region>
 ```
 
 - Every `Mode::Txn` bundle — the whole TxnKV path, `tests/E2E/TxnKvE2ETest.php` —
