@@ -168,6 +168,13 @@ final readonly class BatchAsyncExecutor
                 $this->logger->warning('Region failed during dispatch', $this->logContext($slot, $labels) + [
                     'error' => $e->getMessage(),
                 ]);
+            } catch (\Throwable $e) {
+                // Same escape as the wait phase (issue #656): a non-TiKv
+                // throwable from a dispatch callable must cancel the sends
+                // already in flight before propagating, or they leak until
+                // their deadlines.
+                $this->cancelAll($futures);
+                throw $e;
             }
         }
 

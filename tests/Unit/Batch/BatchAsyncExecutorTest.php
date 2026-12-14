@@ -168,6 +168,41 @@ class BatchAsyncExecutorTest extends TestCase
         $this->assertCount(2, $results);
     }
 
+    /**
+     * Issue #656: a non-TiKv throwable from a dispatch callable cancels
+     * the futures already dispatched before it propagates — the dispatch
+     * phase must behave like the wait phase's Throwable escape.
+     */
+    public function testDispatchPhaseNonTiKvThrowableCancelsDispatchedFutures(): void
+    {
+        $executor = new BatchAsyncExecutor(new NullLogger());
+
+        $cancels = 0;
+        $inFlight = GrpcFuture::fromWaiter(
+            static fn(): RawGetResponse => new RawGetResponse(),
+            static function () use (&$cancels): void {
+                $cancels++;
+            },
+        );
+
+        $calls = [
+            1 => static fn(): GrpcFuture => $inFlight,
+            2 => static function (): never {
+                throw new \TypeError('malformed request');
+            },
+            3 => static fn(): string => 'never reached',
+        ];
+
+        try {
+            $executor->executeParallel($calls);
+            $this->fail('Expected the TypeError to propagate');
+        } catch (\Throwable $e) {
+            $this->assertInstanceOf(\TypeError::class, $e);
+            $this->assertSame('malformed request', $e->getMessage());
+        }
+
+        $this->assertSame(1, $cancels, 'the already-dispatched future must be cancelled exactly once');
+    }
     // ========================================================================
     // Mixed dispatch-phase and wait-phase failures
     // ========================================================================
