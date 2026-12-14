@@ -871,7 +871,8 @@ class OnePhaseAsyncCommitTest extends TestCase
             ?object $request = null,
         ) use (&$resolveRegionIds, &$queue, &$index, $resolved): object {
             if ($request instanceof ResolveLockRequest) {
-                $resolveRegionIds[] = (int) $request->getContext()->getRegionId();
+                $context = $request->getContext();
+                $resolveRegionIds[] = $context === null ? -1 : (int) $context->getRegionId();
                 return $resolved;
             }
             $call = $queue[$index++] ?? null;
