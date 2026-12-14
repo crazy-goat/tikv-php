@@ -41,6 +41,35 @@ final class RetryBudget
         return $this->startTimeMs;
     }
 
+    public function deadlineMs(): int
+    {
+        return $this->deadlineMs;
+    }
+
+    /**
+     * Wall-clock milliseconds elapsed since the operation started, or 0
+     * when the deadline is disabled (no start was recorded). The single
+     * home of the elapsed-time formula (issue #859); RetryExecutor reads
+     * its deadline checks from here instead of recomputing.
+     */
+    public function elapsedMs(): int
+    {
+        if ($this->startTimeMs <= 0) {
+            return 0;
+        }
+
+        return (int) (microtime(true) * 1000) - $this->startTimeMs;
+    }
+
+    /**
+     * Whether the wall-clock deadline is enabled and already reached.
+     * A disabled deadline is never exhausted.
+     */
+    public function isDeadlineExhausted(): bool
+    {
+        return $this->deadlineMs > 0 && $this->elapsedMs() >= $this->deadlineMs;
+    }
+
     /**
      * Remaining wall-clock budget in milliseconds, or 0 when the deadline is
      * disabled.
@@ -57,11 +86,8 @@ final class RetryBudget
             return 0;
         }
 
-        $elapsedMs = (int) (microtime(true) * 1000) - $this->startTimeMs;
-
-        return max(1, $this->deadlineMs - $elapsedMs);
+        return max(1, $this->deadlineMs - $this->elapsedMs());
     }
-
     public function totalBackoffMs(): int
     {
         return $this->totalBackoffMs;

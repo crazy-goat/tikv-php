@@ -15,6 +15,7 @@ use CrazyGoat\TiKV\Client\Retry\RetryBudget;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
+use LogicException;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
@@ -60,6 +61,42 @@ class RetryOperationBudgetTest extends TestCase
         self::assertSame(0, (new RetryBudget((int) (microtime(true) * 1000), 0))->remainingDeadlineMs());
     }
 
+    public function testElapsedAndExhaustionComeFromOneFormula(): void
+    {
+        // Issue #859: elapsed/deadline math lives only in RetryBudget.
+        $budget = new RetryBudget((int) (microtime(true) * 1000) - 100, 50);
+
+        self::assertGreaterThanOrEqual(100, $budget->elapsedMs());
+        self::assertTrue($budget->isDeadlineExhausted());
+        self::assertSame(50, $budget->deadlineMs());
+    }
+
+    public function testDisabledDeadlineHasNoElapsedAndIsNeverExhausted(): void
+    {
+        self::assertSame(0, (new RetryBudget(0, 0))->elapsedMs());
+        self::assertFalse((new RetryBudget(0, 0))->isDeadlineExhausted());
+        self::assertFalse((new RetryBudget((int) (microtime(true) * 1000), 0))->isDeadlineExhausted());
+    }
+
+    public function testRequireCurrentBudgetThrowsForStandaloneExecutor(): void
+    {
+        $standalone = $this->executor(maxBackoffMs: 100, deadlineMs: 1000);
+
+        self::assertNull($standalone->currentBudget(), 'a standalone executor keeps the nullable read');
+
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessageMatches('/beginOperation\(\)/');
+        $standalone->requireCurrentBudget();
+    }
+
+    public function testRequireCurrentBudgetReturnsTheBegunBudget(): void
+    {
+        $begun = $this->executor(maxBackoffMs: 100, deadlineMs: 1000)->beginOperation();
+
+        self::assertInstanceOf(RetryBudget::class, $begun->requireCurrentBudget());
+        self::assertSame($begun->currentBudget(), $begun->requireCurrentBudget());
+        self::assertGreaterThan(0, $begun->requireCurrentBudget()->remainingDeadlineMs());
+    }
     public function testBeginOperationSharesTheBackoffBudgetAcrossExecuteCalls(): void
     {
         $executor = $this->executor(
