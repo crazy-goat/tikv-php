@@ -9,12 +9,14 @@ use CrazyGoat\TiKV\Client\Region\RegionScanBatch;
 use PHPUnit\Framework\TestCase;
 
 /**
- * The cursor-trimming helpers of {@see RegionScanBatch}.
+ * The batch helpers of {@see RegionScanBatch}.
  *
- * A scan loads its regions in bounded batches, so a split or merge between
- * two batches can make a later region overlap the part of the range the
- * previous batch already read. The forward path trims the region's start to
- * the cursor; the reverse path (issue #198) trims its end.
+ * A scan loads its regions in bounded batches, so a split or merge
+ * between two batches can make a later region overlap the part of the
+ * range the previous batch already read. The forward and reverse paths
+ * clip segments at their cursors (issue #673) instead of receiving
+ * doctored RegionInfo copies; this class only drops regions that lie
+ * entirely below the cursor.
  */
 final class RegionScanBatchTest extends TestCase
 {
@@ -44,36 +46,33 @@ final class RegionScanBatchTest extends TestCase
         $this->assertSame(RegionScanBatch::MAX_REGIONS, RegionScanBatch::forRowBudget(10_000));
     }
 
-    public function testTrimEndToCursorClampsARegionThatExtendsAboveTheCursor(): void
+    public function testDropFullyBelowCursorDropsARegionThatEndsAtTheCursor(): void
     {
-        $trimmed = RegionScanBatch::trimEndToCursor($this->region('a', 'z'), 'm');
+        $below = $this->region('a', 'm');
+        $above = $this->region('m', 'z');
 
-        $this->assertSame('a', $trimmed->startKey);
-        $this->assertSame('m', $trimmed->endKey);
-        $this->assertSame(7, $trimmed->regionId);
+        $kept = RegionScanBatch::dropFullyBelowCursor([$below, $above], 'm');
+
+        $this->assertSame([$above], $kept);
     }
 
-    public function testTrimEndToCursorClampsAnUnboundedRegion(): void
+    public function testDropFullyBelowCursorKeepsAMergedRegionWithItsRealBounds(): void
     {
-        $trimmed = RegionScanBatch::trimEndToCursor($this->region('a', ''), 'm');
+        // Issue #673: the region a merge produced starts below the cursor
+        // and ends above it. It is kept as the very same instance — the
+        // call site clips its segment instead of reading a doctored copy.
+        $merged = $this->region('a', 'z');
 
-        $this->assertSame('m', $trimmed->endKey);
+        $kept = RegionScanBatch::dropFullyBelowCursor([$merged], 'm');
+
+        $this->assertSame([$merged], $kept);
+        $this->assertSame('a', $kept[0]->startKey);
     }
 
-    public function testTrimEndToCursorLeavesARegionAtOrBelowTheCursorAlone(): void
+    public function testDropFullyBelowCursorKeepsAnUnboundedRegion(): void
     {
-        $region = $this->region('a', 'm');
+        $region = $this->region('a', '');
 
-        $this->assertSame($region, RegionScanBatch::trimEndToCursor($region, 'm'));
-        $this->assertSame($region, RegionScanBatch::trimEndToCursor($region, 'z'));
-    }
-
-    public function testTrimToCursorStillTrimsTheForwardPath(): void
-    {
-        $trimmed = RegionScanBatch::trimToCursor([$this->region('a', 'z')], 'm');
-
-        $this->assertCount(1, $trimmed);
-        $this->assertSame('m', $trimmed[0]->startKey);
-        $this->assertSame('z', $trimmed[0]->endKey);
+        $this->assertSame([$region], RegionScanBatch::dropFullyBelowCursor([$region], 'm'));
     }
 }

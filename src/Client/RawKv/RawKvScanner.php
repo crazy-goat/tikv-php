@@ -310,10 +310,17 @@ final readonly class RawKvScanner
         $results = [];
         $remaining = $limit;
         $clipper = new RegionRangeClipper();
+        $batchCursor = $startKey;
 
         foreach ($this->regionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
+            // Clip at this batch's cursor (issue #673): a region a merge
+            // produced between batches keeps its real bounds, and only its
+            // segment from the cursor on is read here.
             /** @var list<array{RegionInfo, string, string}> $segments */
-            $segments = iterator_to_array($clipper->clipForward($batch, $startKey, $endKey), false);
+            $segments = iterator_to_array($clipper->clipForward($batch, $batchCursor, $endKey), false);
+            if ($batch !== []) {
+                $batchCursor = $batch[count($batch) - 1]->endKey;
+            }
             if ($segments === []) {
                 continue;
             }
@@ -535,7 +542,7 @@ final readonly class RawKvScanner
 
         foreach ($this->reverseRegionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
             /** @var list<array{RegionInfo, string, string}> $segments */
-            $segments = iterator_to_array($clipper->clipReverse($batch, $startKey, $endKey), false);
+            $segments = $batch;
             if ($segments === []) {
                 continue;
             }
@@ -587,12 +594,13 @@ final readonly class RawKvScanner
      * @param string $startKey exclusive upper bound
      * @param string $endKey lower bound ('' = the start of the keyspace)
      * @param int $batchSize maximum number of regions per batch
-     * @return \Generator<int, list<RegionInfo>>
+     * @return \Generator<int, list<array{RegionInfo, string, string}>>
      */
     private function reverseRegionBatches(string $startKey, string $endKey, int $batchSize): \Generator
     {
         $cursor = $startKey;
         $batch = [];
+        $clipper = new RegionRangeClipper();
 
         while ($cursor !== '') {
             $region = $this->regionResolver->getRegionBelow($cursor);
@@ -601,8 +609,12 @@ final readonly class RawKvScanner
             }
 
             // A merge after the previous batch can produce a region that
-            // extends above the cursor already read; clamp it to the cursor.
-            $batch[] = RegionScanBatch::trimEndToCursor($region, $cursor);
+            // extends above the cursor already read (issue #673): the
+            // region keeps its real bounds and only its clipped segment
+            // (clamped to the cursor the scan already reached) is queued.
+            foreach ($clipper->clipReverse([$region], $cursor, $endKey) as $segment) {
+                $batch[] = $segment;
+            }
 
             $nextCursor = $region->startKey;
             $done = $nextCursor === ''
@@ -660,34 +672,7 @@ final readonly class RawKvScanner
         return $this->scan($prefix, RawKvSplitter::calculatePrefixEndKey($prefix), $limit, $keyOnly, $columnFamily);
     }
 
-    /**
-     * Collect the regions covering the key range [startKey, endKey).
-     *
-     * The region cache is consulted first: when it already holds the complete
-     * chain the range is served locally, so a paginated scan issues no PD RPC
-     * per page (issue #293). Only an incomplete chain — a cold or partially
-     * warm cache, or a gap — falls back to PD, and then only $batchSize
-     * regions at a time (issue #282).
-     *
-     * The list itself is complete: the concurrent batch scan dispatches one
-     * send per region. The reverse scan no longer uses this method — it walks
-     * the range from the top down through {@see self::reverseRegionBatches()}
-     * (issue #198).
-     *
-     * @param int $batchSize number of regions to request per PD call
-     * @return list<RegionInfo>
-     */
-    private function resolveScanRegions(string $startKey, string $endKey, int $batchSize): array
-    {
-        $regions = [];
-        foreach ($this->regionBatches($startKey, $endKey, $batchSize) as $batch) {
-            foreach ($batch as $region) {
-                $regions[] = $region;
-            }
-        }
 
-        return $regions;
-    }
 
     /**
      * Scan the given clipped sub-ranges one after another, subtracting each
@@ -1267,15 +1252,22 @@ final readonly class RawKvScanner
 
         foreach ($ranges as $index => [$startKey, $endKey]) {
             $this->assertBatchDeadlineNotExceeded($startedAtMs, $batchDeadlineMs);
-            $regions = $this->resolveScanRegions($startKey, $endKey, RegionScanBatch::MAX_REGIONS);
-            foreach ($clipper->clipForward($regions, $startKey, $endKey) as [$region, $scanStart, $scanEnd]) {
-                $regionId = $region->regionId;
-                $groups[$regionId] ??= ['region' => $region, 'ranges' => []];
-                $groups[$regionId]['ranges'][] = [
+            // Clip each batch at its own cursor (issue #673): a region a
+            // merge produced between batches keeps its real bounds and is
+            // grouped only for its segment from the cursor on.
+            $batchCursor = $startKey;
+            foreach ($this->regionBatches($startKey, $endKey, RegionScanBatch::MAX_REGIONS) as $batch) {
+                $batchCursorEnd = $batch === [] ? $batchCursor : $batch[count($batch) - 1]->endKey;
+                foreach ($clipper->clipForward($batch, $batchCursor, $endKey) as [$region, $scanStart, $scanEnd]) {
+                    $regionId = $region->regionId;
+                    $groups[$regionId] ??= ['region' => $region, 'ranges' => []];
+                    $groups[$regionId]['ranges'][] = [
                     'index' => $index,
                     'start' => $scanStart,
                     'end' => $scanEnd,
-                ];
+                    ];
+                }
+                $batchCursor = $batchCursorEnd;
             }
         }
 
@@ -2019,27 +2011,35 @@ final readonly class RawKvScanner
         // Enumerate regions up-front (dispatch phase) so the cache is warm
         // for every sub-range send; this mirrors scan()'s outer loop. The
         // regions are loaded in bounded batches (issue #282), so no single
-        // PD response holds every region of the range.
-        $regions = $this->resolveScanRegions($startKey, $endKey, RegionScanBatch::MAX_REGIONS);
-
+        // PD response holds every region of the range. Each batch is
+        // clipped at its own cursor (issue #673), so a region a merge
+        // produced between batches is dispatched only from the cursor on.
         $segments = [];
         $freshEnds = [];
+        $batchCursor = $startKey;
 
-        foreach ($clipper->clipForward($regions, $startKey, $endKey) as [, $scanStart, $scanEnd]) {
+        foreach ($this->regionBatches($startKey, $endKey, RegionScanBatch::MAX_REGIONS) as $batch) {
+            $batchSegments = iterator_to_array($clipper->clipForward($batch, $batchCursor, $endKey), false);
+            if ($batch !== []) {
+                $batchCursor = $batch[count($batch) - 1]->endKey;
+            }
+
+            foreach ($batchSegments as [, $scanStart, $scanEnd]) {
             /** @var string $freshEnd */
-            $freshEnd = '';
-            $future = $this->sendSubRangeScanAsync(
-                $executor,
-                $scanStart,
-                $scanEnd,
-                $limit,
-                $keyOnly,
-                $columnFamily,
-                false,
-                $freshEnd,
-            );
-            $segments[] = ['start' => $scanStart, 'end' => $scanEnd, 'future' => $future];
-            $freshEnds[] = $freshEnd;
+                $freshEnd = '';
+                $future = $this->sendSubRangeScanAsync(
+                    $executor,
+                    $scanStart,
+                    $scanEnd,
+                    $limit,
+                    $keyOnly,
+                    $columnFamily,
+                    false,
+                    $freshEnd,
+                );
+                $segments[] = ['start' => $scanStart, 'end' => $scanEnd, 'future' => $future];
+                $freshEnds[] = $freshEnd;
+            }
         }
 
         if ($segments === []) {
