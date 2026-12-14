@@ -546,8 +546,8 @@ expire" instead of an exception.
 3. Verify:
    ```php
    $client->put('test', 'value', ttl: 60);
-   $ttl = $client->getKeyTTL('test');
-   echo "TTL: $ttl";  // Should show seconds
+   $result = $client->getKeyTTLResult('test');
+   echo "TTL: {$result->ttlSeconds} seconds";  // Should show seconds
    ```
 
 > **Note:** The repo ships both configs: `tikv.toml` (with
@@ -1100,11 +1100,17 @@ permanent failure can leave a partial import). See
 
 2. **TTL expiration:**
    ```php
-   $ttl = $client->getKeyTTL('key');
-   if ($ttl === null) {
-       echo "Key expired or has no TTL\n";
+   $result = $client->getKeyTTLResult('key');
+   if (!$result->exists) {
+       echo "Key missing or expired\n";
+   } elseif ($result->ttlSeconds === null) {
+       echo "Key exists without an expiry\n";
+   } else {
+       echo "Key expires in {$result->ttlSeconds} seconds\n";
    }
    ```
+
+   (`getKeyTTL()` returns plain `?int` and collapses the first two cases into one `null`; use `getKeyTTLResult()` when they need different handling — see [Get Key TTL](operations.md#get-key-ttl).)
 
 3. **Wrong cluster:**
    ```php
@@ -1328,8 +1334,8 @@ echo "\n3. Testing TTL...\n";
 $ttlKey = 'debug:ttl:' . uniqid();
 try {
     $client->put($ttlKey, 'value', ttl: 60);
-    $ttl = $client->getKeyTTL($ttlKey);
-    echo "   ✓ TTL: $ttl seconds\n";
+    $result = $client->getKeyTTLResult($ttlKey);
+    echo "   ✓ TTL: {$result->ttlSeconds} seconds\n";
     $client->delete($ttlKey);
 } catch (Exception $e) {
     echo "   ✗ TTL not supported or error: {$e->getMessage()}\n";
