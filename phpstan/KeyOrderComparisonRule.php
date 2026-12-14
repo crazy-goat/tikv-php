@@ -17,7 +17,7 @@ use PHPStan\Rules\RuleErrorBuilder;
 /**
  * Forbids PHP's relational operators (`<`, `<=`, `>`, `>=`) between two
  * key-like strings, so TiKV keys can never be ordered numerically by
- * accident (issue #186). The same goes for `sort()`/`ksort()` on a
+ * accident (issue #186). The same goes for `sort()`/`ksort()`/`rsort()`/`krsort()` on a
  * key-like array without `SORT_STRING` and for `usort()` with a raw
  * `<=>` comparator (issue #900): default sort flags compare numeric
  * strings numerically, which is the same wrong order for TiKV keys.
@@ -142,7 +142,7 @@ final class KeyOrderComparisonRule implements Rule
     private function checkSortCall(FuncCall $node, Scope $scope): array
     {
         $function = KeyOrderComparisonHeuristic::sortFunctionName($node);
-        if (!in_array($function, ['sort', 'ksort', 'usort'], true)) {
+        if (!in_array($function, ['sort', 'ksort', 'rsort', 'krsort', 'usort'], true)) {
             return [];
         }
 
@@ -162,11 +162,11 @@ final class KeyOrderComparisonRule implements Rule
 
         if ($function === 'usort') {
             $comparator = KeyOrderComparisonHeuristic::argumentAt($args, 1, 'value_compare_func');
-            if (!KeyOrderComparisonHeuristic::usortComparatorUsesSpaceship($comparator)) {
+            if (!KeyOrderComparisonHeuristic::usortComparatorUsesPhpComparison($comparator)) {
                 return [];
             }
 
-            $message = 'usort() on a key array with a raw "<=>" comparator orders numeric '
+            $message = 'usort() on a key array with a raw PHP comparison comparator orders numeric '
                 . 'strings numerically, while TiKV orders keys bytewise — compare with '
                 . 'CrazyGoat\TiKV\Client\Util\KeyOrder::cmp() instead (issue #900).';
         } else {
@@ -176,7 +176,7 @@ final class KeyOrderComparisonRule implements Rule
             }
 
             $message = sprintf(
-                '%s() on a key array without SORT_STRING orders numeric strings numerically, '
+                '%s() on a key array without exactly SORT_STRING orders numeric strings numerically, '
                 . 'while TiKV orders keys bytewise ("20" sorts before "100" numerically) — '
                 . 'pass SORT_STRING or use CrazyGoat\TiKV\Client\Util\KeyOrder instead (issue #900).',
                 $function,

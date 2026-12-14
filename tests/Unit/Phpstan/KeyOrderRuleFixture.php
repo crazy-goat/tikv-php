@@ -104,4 +104,24 @@ final class KeyOrderRuleFixture
     {
         usort($keys, static fn(string $a, string $b): int => $a <=> $b);
     }
+
+    /**
+     * usort() with a relational ternary comparator (issue #900 review).
+     *
+     * @param string[] $keys
+     */
+    public static function usortsKeysWithRelationalComparator(array $keys): void
+    {
+        usort($keys, static fn(string $a, string $b): int => $a < $b ? -1 : 1);
+    }
+
+    /**
+     * rsort() without SORT_STRING (issue #900 review).
+     *
+     * @param string[] $keys
+     */
+    public static function rsortsKeysWithoutFlag(array $keys): void
+    {
+        rsort($keys);
+    }
 }

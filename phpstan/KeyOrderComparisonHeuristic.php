@@ -6,7 +6,6 @@ namespace CrazyGoat\TiKV\Phpstan;
 
 use PhpParser\Node;
 use PhpParser\Node\Expr;
-use PhpParser\Node\Expr\BinaryOp\Spaceship;
 use PhpParser\Node\Expr\ConstFetch;
 use PhpParser\Node\Expr\PropertyFetch;
 use PhpParser\Node\Expr\Variable;
@@ -148,15 +147,17 @@ final class KeyOrderComparisonHeuristic
     }
 
     /**
-     * Whether a `usort()` comparator orders by a raw spaceship comparison
-     * (`$a <=> $b`), which compares numeric strings numerically. A
-     * comparator delegating to `KeyOrder` contains no spaceship and stays
-     * quiet; relational operators inside a comparator are the BinaryOp
-     * check's job when their operands are key-like.
+     * Whether a `usort()` comparator orders by a raw PHP comparison
+     * (`$a <=> $b`, or a relational ternary like `$a < $b ? -1 : 1`),
+     * which compares numeric strings numerically. A comparator delegating
+     * to `KeyOrder` contains no such comparison and stays quiet. Named or
+     * variable comparators carry no visible comparison and stay quiet —
+     * the same blind spot the operand heuristic documents for function
+     * results (issue #900 review).
      */
-    public static function usortComparatorUsesSpaceship(?Node\Arg $arg): bool
+    public static function usortComparatorUsesPhpComparison(?Node\Arg $arg): bool
     {
-        if (!$arg instanceof \PhpParser\Node\Arg) {
+        if (!$arg instanceof Node\Arg) {
             return false;
         }
 
@@ -165,12 +166,18 @@ final class KeyOrderComparisonHeuristic
             return false;
         }
 
-        return self::containsSpaceship($comparator);
+        return self::containsPhpComparison($comparator);
     }
 
-    private static function containsSpaceship(Node $node): bool
+    private static function containsPhpComparison(Node $node): bool
     {
-        if ($node instanceof Expr\BinaryOp\Spaceship) {
+        if (
+            $node instanceof Expr\BinaryOp\Spaceship
+            || $node instanceof Expr\BinaryOp\Greater
+            || $node instanceof Expr\BinaryOp\GreaterOrEqual
+            || $node instanceof Expr\BinaryOp\Smaller
+            || $node instanceof Expr\BinaryOp\SmallerOrEqual
+        ) {
             return true;
         }
 
@@ -178,11 +185,11 @@ final class KeyOrderComparisonHeuristic
             $sub = $node->{$name};
             if (is_array($sub)) {
                 foreach ($sub as $item) {
-                    if ($item instanceof Node && self::containsSpaceship($item)) {
+                    if ($item instanceof Node && self::containsPhpComparison($item)) {
                         return true;
                     }
                 }
-            } elseif ($sub instanceof Node && self::containsSpaceship($sub)) {
+            } elseif ($sub instanceof Node && self::containsPhpComparison($sub)) {
                 return true;
             }
         }
