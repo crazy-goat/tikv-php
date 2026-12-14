@@ -899,6 +899,34 @@ final readonly class TwoPhaseCommitter
 
         $commitPhaseStartNs = hrtime(true);
         try {
+            // Heartbeat the primary lock before allocating the commit
+            // timestamp (issue #852): the timestamp fetch and the primary
+            // commit below run with no heartbeat in between, so a slow TSO
+            // round trip plus a slow KvCommit could pass the lock expiry and
+            // let a reader roll the transaction back. Control is back in
+            // PHP here. The check mirrors $maybeHeartbeat (half of the base
+            // TTL elapsed since the last heartbeat, tracked by
+            // $prewriteStartedAtMs): on the normal path the post-fan-out
+            // check just ran with the same clock and either fired (resetting
+            // the timer) or measured under half, so this normally stands
+            // down — but a declined 1PC fallback suppressed every prewrite
+            // heartbeat via !$onePc, and this is then the only automatic
+            // heartbeat before KvCommit. An accepted 1PC or async commit
+            // already returned above and never reaches this line.
+            if (
+                $primaryLockWritten
+                && $this->nowMs() - $prewriteStartedAtMs >= intdiv($baseLockTtlMs, 2)
+            ) {
+                $this->heartbeat(
+                    $primary,
+                    $state,
+                    $retryExecutor,
+                    $classifier,
+                    $this->ttlWithUptimeMs($state, $baseLockTtlMs),
+                );
+                $prewriteStartedAtMs = $this->nowMs();
+            }
+
             // Reuse an existing commit timestamp on retry: a second commit() after a failed
             // commit phase must never allocate a new ts (issue #217). With TXN-10 the
             // status is Committed at the commit point, so a second commit() is rejected
