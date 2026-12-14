@@ -12,23 +12,27 @@ class TlsConfigBuilderTest extends TestCase
 {
     private string $tempDir;
 
+    private ?string $outsideDir = null;
+
     /** Issue #688: the single message a mixed client certificate/key pair raises. */
     private const MIXED_CLIENT_PAIR_MESSAGE = 'TLS client certificate and key must be given in the same form, '
         . 'both file paths or both inline PEM; got %s for the certificate and %s for the key';
 
     protected function setUp(): void
     {
-        $this->tempDir = sys_get_temp_dir() . '/tikv-test-' . uniqid();
+        $this->tempDir = sys_get_temp_dir() . '/tikv-test-' . bin2hex(random_bytes(8));
         mkdir($this->tempDir, 0o777, true);
     }
 
     protected function tearDown(): void
     {
-        if (!is_dir($this->tempDir)) {
-            return;
+        if (is_dir($this->tempDir)) {
+            $this->removeTree($this->tempDir);
         }
 
-        $this->removeTree($this->tempDir);
+        if ($this->outsideDir !== null && is_dir($this->outsideDir)) {
+            $this->removeTree($this->outsideDir);
+        }
     }
 
     // ========================================================================
@@ -213,7 +217,11 @@ class TlsConfigBuilderTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('outside the allowed base directory');
 
-        $outsidePath = $this->tempDir . '/../outside.crt';
+        // The outside fixture lives in its own sibling sandbox, removed in
+        // tearDown(); it must never land directly in sys_get_temp_dir().
+        $this->outsideDir = $this->tempDir . '-outside';
+        mkdir($this->outsideDir, 0o777, true);
+        $outsidePath = $this->outsideDir . '/outside.crt';
         file_put_contents($outsidePath, 'outside-content');
 
         // The file exists but is outside the allowed base directory
@@ -612,6 +620,10 @@ class TlsConfigBuilderTest extends TestCase
      */
     private function removeTree(string $dir): void
     {
+        if (!is_dir($dir)) {
+            return;
+        }
+
         chmod($dir, 0o755);
 
         $entries = scandir($dir);

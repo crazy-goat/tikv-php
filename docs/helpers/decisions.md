@@ -891,7 +891,19 @@ Closing #288 after #187/#244/#188, three decisions inside
    while the motivating case (a cold cache, or a scattered batch, on a
    10 000-region cluster) answered with every region in the keyspace at
    `limit = 0`. 128 keeps a page in the tens of kilobytes and re-resolves such
-   a cluster in 79 round trips. Every loop exit is unconditional — empty
+   a cluster in 79 round trips.
+
+   The scan paths page the same RPC at 32
+   (`RegionScanBatch::MAX_REGIONS`, issue #675), and the difference is
+   deliberate: batch resolution must enumerate the whole run envelope
+   before it can assign a single key, so a larger page only saves round
+   trips and never wastes regions — every region answered is used. A scan
+   consumes its regions lazily against a row budget and usually stops
+   inside the first region or two; a 128-region first page would move
+   tens of kilobytes from PD for rows the scan never reads, on the hot
+   path of every small query. 32 is the scan trade: small enough that
+   the common scan pays for roughly the regions it reads, large enough
+   that a wide scan still pages in tens of kilobytes. Every loop exit is unconditional — empty
    page, range reached (or an unbounded last region), non-advancing cursor,
    short page, and the ceiling — because a "does it advance?" test alone does
    not stop a PD that advances one byte per page. A run whose keys are not all
