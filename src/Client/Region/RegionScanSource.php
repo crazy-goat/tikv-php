@@ -32,7 +32,7 @@ use CrazyGoat\TiKV\Client\Util\KeyOrder;
  * requested end key, a non-advancing end key, a page shorter than the limit,
  * and a non-advancing cached chain all stop the enumeration.
  *
- * @see RegionScanBatch for the batch-size bound and the cursor trimming.
+ * @see RegionScanBatch for the batch-size bound and the cursor drop rule.
  */
 final readonly class RegionScanSource
 {
@@ -67,7 +67,7 @@ final readonly class RegionScanSource
             $cached = $this->regionCache->getRegionsInRange($cursor, $endKey);
             if ($cached !== []) {
                 $this->metrics->regionCacheHit($this->operation);
-                yield RegionScanBatch::trimToCursor($cached, $cursor);
+                yield RegionScanBatch::dropFullyBelowCursor($cached, $cursor);
 
                 return;
             }
@@ -77,9 +77,9 @@ final readonly class RegionScanSource
                 $this->metrics->regionCacheHit($this->operation);
                 $lastEndKey = $chain[count($chain) - 1]->endKey;
 
-                // Trim only the part below a cursor produced by an earlier
-                // merge, exactly as the PD path does.
-                yield RegionScanBatch::trimToCursor($chain, $cursor);
+                // Regions fully below the cursor (an earlier merge moved
+                // past them) are dropped, exactly as on the PD path.
+                yield RegionScanBatch::dropFullyBelowCursor($chain, $cursor);
 
                 if (KeyOrder::lte($lastEndKey, $cursor)) {
                     // Defensive: a cache that cannot advance would loop.
@@ -103,7 +103,7 @@ final readonly class RegionScanSource
                 $this->regionCache->put($region);
             }
 
-            yield RegionScanBatch::trimToCursor($batch, $cursor);
+            yield RegionScanBatch::dropFullyBelowCursor($batch, $cursor);
 
             $lastEndKey = $batch[count($batch) - 1]->endKey;
             if ($lastEndKey === '') {

@@ -60,73 +60,31 @@ final class RegionScanBatch
     }
 
     /**
-     * Trim the regions of a batch to the cursor the batch was fetched at.
+     * Drop the regions of a batch that lie entirely below the cursor the
+     * batch was fetched at (issue #673).
      *
-     * A region that starts below the cursor overlaps the range the previous
-     * batch already covered: it is the region a **merge** produced after that
-     * batch was enumerated, so the part below the cursor was read already
-     * and must not be read a second time. The trimmed region is a copy — the
-     * original one is what the region cache holds.
-     *
-     * A region that lies entirely below the cursor is dropped: the previous
-     * batch covered it.
+     * A region that ends at or below the cursor overlaps only range the
+     * previous batch already covered, so it contributes nothing. A region
+     * that starts below the cursor but ends above it — the region a
+     * **merge** produced after the previous batch was enumerated — is kept
+     * with its real bounds; the call site clips its segment to the cursor,
+     * so the part below the cursor is not read a second time. No method in
+     * this class doctores a RegionInfo copy any more: every RegionInfo
+     * that leaves a batch describes a range the cluster has.
      *
      * @param list<RegionInfo> $regions
      * @return list<RegionInfo>
      */
-    public static function trimToCursor(array $regions, string $cursor): array
+    public static function dropFullyBelowCursor(array $regions, string $cursor): array
     {
-        $trimmed = [];
+        $kept = [];
         foreach ($regions as $region) {
-            if (KeyOrder::gte($region->startKey, $cursor)) {
-                $trimmed[] = $region;
-                continue;
-            }
-
             if ($region->endKey !== '' && KeyOrder::lte($region->endKey, $cursor)) {
                 continue;
             }
-
-            $trimmed[] = new RegionInfo(
-                regionId: $region->regionId,
-                leaderPeerId: $region->leaderPeerId,
-                leaderStoreId: $region->leaderStoreId,
-                epochConfVer: $region->epochConfVer,
-                epochVersion: $region->epochVersion,
-                startKey: $cursor,
-                endKey: $region->endKey,
-                peers: $region->peers,
-            );
+            $kept[] = $region;
         }
 
-        return $trimmed;
-    }
-
-    /**
-     * Trim a region's end key to the exclusive cursor it was fetched at.
-     *
-     * The descending counterpart of {@see self::trimToCursor()}: a reverse
-     * scan walks a range from its upper bound down, so a region a **merge**
-     * produced after the previous batch may extend above the cursor the scan
-     * already read. Clamping its end to the cursor keeps the walk from
-     * reading those keys a second time. The trimmed region is a copy — the
-     * original one is what the region cache holds.
-     */
-    public static function trimEndToCursor(RegionInfo $region, string $cursor): RegionInfo
-    {
-        if ($region->endKey !== '' && KeyOrder::lte($region->endKey, $cursor)) {
-            return $region;
-        }
-
-        return new RegionInfo(
-            regionId: $region->regionId,
-            leaderPeerId: $region->leaderPeerId,
-            leaderStoreId: $region->leaderStoreId,
-            epochConfVer: $region->epochConfVer,
-            epochVersion: $region->epochVersion,
-            startKey: $region->startKey,
-            endKey: $cursor,
-            peers: $region->peers,
-        );
+        return $kept;
     }
 }

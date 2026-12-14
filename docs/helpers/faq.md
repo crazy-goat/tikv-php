@@ -3023,8 +3023,10 @@ answers *every* batch with the same regions. The loader stops on the first
 short batch (fewer regions than requested) or when the cursor stops
 advancing, so the mock does not loop forever, but it does change what the
 test measures: the repeated regions lie **below** the batch cursor and are
-trimmed away (`RegionScanBatch::trimToCursor()`), so their rows are not read
-twice — but the mock no longer measures what the test thinks it measures.
+dropped or clipped at the batch cursor
+(`RegionScanBatch::dropFullyBelowCursor()` plus per-batch clipping,
+issue #673), so their rows are not read twice — but the mock no longer
+measures what the test thinks it measures.
 Tests that exercise the batching must answer like PD does — the regions
 intersecting the requested range, in ascending order, up to the requested
 limit — which is what `tests/Unit/RawKv/RawKvScannerRegionBatchTest.php`

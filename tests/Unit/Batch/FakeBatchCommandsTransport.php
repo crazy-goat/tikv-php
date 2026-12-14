@@ -20,6 +20,13 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
     /** @var list<array{address: string, ids: list<int>, keysByRequest: list<list<string>>}> */
     public array $exchanges = [];
 
+    public bool $closed = false;
+
+    public function close(): void
+    {
+        $this->closed = true;
+    }
+
     public function __construct(
         /** @var \Closure(string, BatchCommandsRequest, list<int>): list<BatchCommandsResponse>|null */
         private readonly \Closure|null $responder = null,

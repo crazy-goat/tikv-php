@@ -82,13 +82,75 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
      * Production wiring: a pool whose factory opens a real
      * BatchCommandsConnection on the GrpcClient's pooled channel for the
      * address (one stream per store, reused across round trips).
+     *
+     * The channel is pinned for the stream's lifetime (issue #658): the
+     * pool's LRU/idle eviction must not close a channel under its open
+     * multiplexed stream. The pin is released exactly once, when the
+     * stream is closed or discarded (the pool's only two exits).
+     *
+     * Pinning needs the production clients ({@see GrpcClient} or its
+     * ApiV2 decorator over a GrpcClient). A custom GrpcClientInterface
+     * falls back to the unpinned channel: its eviction policy is its own.
      */
     public static function forClient(GrpcClientInterface $grpc): self
     {
+        $pin = $grpc instanceof GrpcClient || $grpc instanceof ApiV2GrpcClient
+            ? static fn(string $address): \Grpc\Channel => $grpc->pinChannel($address)
+            : $grpc->getChannel(...);
+        $release = $grpc instanceof GrpcClient || $grpc instanceof ApiV2GrpcClient
+            ? static fn(\Grpc\Channel $channel) => $grpc->releasePinnedChannel($channel)
+            : null;
+
         return new self(
             new BatchCommandsStreamPool(
-                static fn(string $address): BatchCommandsStreamInterface =>
-                    BatchCommandsConnection::open($grpc->getChannel($address)),
+                static function (string $address) use ($pin, $release): BatchCommandsStreamInterface {
+                    $channel = $pin($address);
+                    try {
+                        $connection = BatchCommandsConnection::open($channel);
+                    } catch (\Throwable $e) {
+                        // The stream never opened: hand the pin back at once
+                        // instead of holding the channel busy forever.
+                        if ($release !== null) {
+                            $release($channel);
+                        }
+                        throw $e;
+                    }
+                    if ($release === null) {
+                        return $connection;
+                    }
+
+                    return new class ($connection, $release, $channel) implements BatchCommandsStreamInterface {
+                        private bool $released = false;
+
+                        public function __construct(
+                            private readonly BatchCommandsConnection $inner,
+                            private readonly \Closure $release,
+                            private readonly \Grpc\Channel $channel,
+                        ) {}
+
+                        public function send(BatchCommandsRequest $request): void
+                        {
+                            $this->inner->send($request);
+                        }
+
+                        public function recv(): ?BatchCommandsResponse
+                        {
+                            return $this->inner->recv();
+                        }
+
+                        public function close(): void
+                        {
+                            try {
+                                $this->inner->close();
+                            } finally {
+                                if (!$this->released) {
+                                    $this->released = true;
+                                    ($this->release)($this->channel);
+                                }
+                            }
+                        }
+                    };
+                },
             ),
             $grpc instanceof ApiV2GrpcClient && $grpc->isApiV2Enabled()
                 ? $grpc->messageTransformer()

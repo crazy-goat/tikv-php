@@ -881,6 +881,33 @@ final class GrpcClient implements GrpcClientInterface
     }
 
     /**
+     * Get the channel for $address and pin it against eviction for the
+     * lifetime of a long-lived stream (issue #658).
+     *
+     * The pin is one held in-flight slot: both evictors (idle TTL and the
+     * `maxChannels` LRU cap) already skip channels with in-flight calls,
+     * so a pinned channel cannot be closed under its stream. Pair every
+     * pin with exactly one {@see self::releasePinnedChannel()} when the
+     * stream closes or is discarded.
+     */
+    public function pinChannel(string $address): Channel
+    {
+        $channel = $this->getChannel($address);
+        $this->markInFlight($address, $channel);
+        return $channel;
+    }
+
+    /**
+     * Release one pin taken by {@see self::pinChannel()}. Identity-based
+     * (like {@see self::releaseInFlight()}), so it also settles a channel
+     * that meanwhile left the cache with a deferred close.
+     */
+    public function releasePinnedChannel(Channel $channel): void
+    {
+        $this->releaseInFlight($channel);
+    }
+
+    /**
      * Get the current number of cached channels.
      */
     public function getChannelCount(): int
