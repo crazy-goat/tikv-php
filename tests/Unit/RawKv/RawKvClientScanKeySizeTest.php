@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Kvrpcpb\RawChecksumResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawDeleteRangeResponse;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
 use CrazyGoat\Proto\Metapb\Store;
+use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
@@ -148,10 +149,10 @@ final class RawKvClientScanKeySizeTest extends TestCase
 
     public function testBatchScanAcceptsRangeAtExactlyMaxSize(): void
     {
-        $this->stubRegionPath();
+        $this->stubRegionPath(async: true);
 
         $result = $this->client->batchScan(
-            [[str_repeat('k', RawKvClient::MAX_KEY_SIZE), str_repeat('k', RawKvClient::MAX_KEY_SIZE)]],
+            [[str_repeat('a', RawKvClient::MAX_KEY_SIZE), str_repeat('b', RawKvClient::MAX_KEY_SIZE)]],
             10,
         );
 
@@ -167,14 +168,23 @@ final class RawKvClientScanKeySizeTest extends TestCase
         $this->client->deleteRange('a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1));
     }
 
+    public function testDeleteRangeRejectsOversizedStartKeyBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in deleteRange/');
+
+        $this->client->deleteRange(str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '');
+    }
+
     public function testDeleteRangeAcceptsKeysAtExactlyMaxSize(): void
     {
-        $this->stubRegionPath();
+        $this->stubRegionPath(async: true);
 
-        // Equal bounds are a no-op after validation; the stubbed PD path
-        // must simply not reject the size.
-        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
-        $this->client->deleteRange($key, $key);
+        $this->client->deleteRange(
+            str_repeat('a', RawKvClient::MAX_KEY_SIZE),
+            str_repeat('b', RawKvClient::MAX_KEY_SIZE),
+        );
 
         self::addToAssertionCount(1);
     }
@@ -188,21 +198,34 @@ final class RawKvClientScanKeySizeTest extends TestCase
         $this->client->checksum(str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1), '');
     }
 
+    public function testChecksumRejectsOversizedEndKeyBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in checksum/');
+
+        $this->client->checksum('a', str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1));
+    }
+
     public function testChecksumAcceptsKeysAtExactlyMaxSize(): void
     {
-        $this->stubRegionPath();
+        $this->stubRegionPath(async: true);
 
-        $key = str_repeat('k', RawKvClient::MAX_KEY_SIZE);
-        $result = $this->client->checksum($key, $key);
+        $result = $this->client->checksum(
+            str_repeat('a', RawKvClient::MAX_KEY_SIZE),
+            str_repeat('b', RawKvClient::MAX_KEY_SIZE),
+        );
 
         self::assertSame(0, $result->checksum);
     }
 
     /**
      * Happy-path wiring for one unbounded region: PD enumeration returns
-     * it and every TiKV RPC answers with an empty response.
+     * it and every TiKV RPC answers with an empty response. The async
+     * fan-out paths (batchScan/deleteRange/checksum) dispatch through
+     * callAsync(); the sequential scan path through call().
      */
-    private function stubRegionPath(): void
+    private function stubRegionPath(bool $async = false): void
     {
         $region = new RegionInfo(
             regionId: 1,
@@ -218,14 +241,23 @@ final class RawKvClientScanKeySizeTest extends TestCase
         $this->pdClient->method('scanRegions')->willReturn([$region]);
         $this->pdClient->method('getRegion')->willReturn($region);
         $this->pdClient->method('getStore')->willReturn($store);
-        $this->grpc->method('call')->willReturnCallback(
-            static fn(string $address, string $service, string $method, Message $request): Message => match ($method) {
-                'RawScan' => new RawScanResponse(),
-                'RawBatchScan' => new RawBatchScanResponse(),
-                'RawDeleteRange' => new RawDeleteRangeResponse(),
-                'RawChecksum' => new RawChecksumResponse(),
-                default => throw new \RuntimeException("Unexpected method: $method"),
-            },
-        );
+        $responder = static fn(string $method): Message => match ($method) {
+            'RawScan' => new RawScanResponse(),
+            'RawBatchScan' => new RawBatchScanResponse(),
+            'RawDeleteRange' => new RawDeleteRangeResponse(),
+            'RawChecksum' => new RawChecksumResponse(),
+            default => throw new \RuntimeException("Unexpected method: $method"),
+        };
+        if ($async) {
+            $this->grpc->expects(self::atLeastOnce())->method('callAsync')->willReturnCallback(
+                static fn(string $address, string $service, string $method, Message $request, string $responseClass): GrpcFuture => GrpcFuture::fromWaiter(
+                    static fn(): Message => $responder($method),
+                ),
+            );
+        } else {
+            $this->grpc->method('call')->willReturnCallback(
+                static fn(string $address, string $service, string $method, Message $request): Message => $responder($method),
+            );
+        }
     }
 }
