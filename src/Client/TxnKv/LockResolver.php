@@ -284,7 +284,7 @@ final readonly class LockResolver
     }
 
     /**
-     * @param array{commitTs: ?int, lockTtl: ?int, final: bool} $status
+     * @param array{commitTs: ?int, action: int, lockTtl: ?int, final: bool} $status
      */
     private function resolveLockWithStatus(
         LockInfo $lock,
