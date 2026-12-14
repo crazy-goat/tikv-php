@@ -2367,7 +2367,7 @@ class RawKvE2ETest extends TestCase
 
         // Increment: read-compare-swap loop
         $current = $this->testClient->get($key);
-        $newVal = (string)((int)$current + 1);
+        $newVal = (string) ((int) $current + 1);
 
         $result = $this->testClient->compareAndSwap($key, $current, $newVal);
         $this->assertTrue($result->swapped);
@@ -2375,7 +2375,7 @@ class RawKvE2ETest extends TestCase
 
         // Increment again
         $current = $this->testClient->get($key);
-        $newVal = (string)((int)$current + 1);
+        $newVal = (string) ((int) $current + 1);
 
         $result = $this->testClient->compareAndSwap($key, $current, $newVal);
         $this->assertTrue($result->swapped);

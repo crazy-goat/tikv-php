@@ -187,9 +187,10 @@ GrpcException: Connection refused
 
 4. **TiKV not ready yet:**
    ```bash
-   # Wait for cluster to be healthy
-   sleep 10
-   
+   # Wait until every store is Up and the region layout has settled
+   # (the shared readiness gate, issue #905)
+   scripts/lib/wait-for-cluster.sh "cluster"
+
    # Check logs
    make logs
    ```

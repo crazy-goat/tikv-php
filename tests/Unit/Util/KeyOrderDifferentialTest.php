@@ -209,7 +209,7 @@ final class KeyOrderDifferentialTest extends TestCase
             foreach (BinaryKeyVectors::probeKeys($layout) as $key) {
                 $successor = KeyOrder::successor($key);
                 ++$checked;
-                $inRange = static fn (string $candidate): bool
+                $inRange = static fn(string $candidate): bool
                     => BinaryKeyVectors::referenceInRange($candidate, $key, $successor);
                 $properties = [
                     'the successor is greater than the key'
@@ -517,7 +517,7 @@ final class KeyOrderDifferentialTest extends TestCase
                 foreach ([1, 2, 7, 1000] as $batchSize) {
                     $expected = array_values(array_filter(
                         $keys,
-                        static fn (string $key): bool => BinaryKeyVectors::referenceInRange($key, $startKey, $endKey),
+                        static fn(string $key): bool => BinaryKeyVectors::referenceInRange($key, $startKey, $endKey),
                     ));
                     $seen = $this->drain($keys, $startKey, $endKey, $batchSize);
                     $calls = $this->scanCalls;

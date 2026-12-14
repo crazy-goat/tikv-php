@@ -61,8 +61,7 @@ final class FanoutFakeGrpc implements GrpcClientInterface
         private readonly float $latencyMs,
         /** @var \Closure(string, Message): Message */
         private readonly \Closure $responder,
-    ) {
-    }
+    ) {}
 
     public function call(
         string $address,
@@ -148,17 +147,11 @@ final class FanoutFakeGrpc implements GrpcClientInterface
         throw new \RuntimeException('callStreaming is not supported by FanoutFakeGrpc');
     }
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 
-    public function reapIdleChannels(): void
-    {
-    }
+    public function reapIdleChannels(): void {}
 
-    public function closeChannel(string $address): void
-    {
-    }
+    public function closeChannel(string $address): void {}
 
     public function getChannel(string $address): Channel
     {

@@ -46,7 +46,7 @@ final class BatchCommandsConnectionE2ETest extends TestCase
         $connection->send($request);
         $responses = BatchCommandsCorrelator::drain(
             [42],
-            static fn (): ?\CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => $connection->recv(),
+            static fn(): ?\CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => $connection->recv(),
             10000,
         );
 
@@ -86,7 +86,7 @@ final class BatchCommandsConnectionE2ETest extends TestCase
             $connection->send($request);
             $responses = BatchCommandsCorrelator::drain(
                 [$id],
-                static fn (): ?\CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => $connection->recv(),
+                static fn(): ?\CrazyGoat\Proto\Tikvpb\BatchCommandsResponse => $connection->recv(),
                 10000,
             );
 

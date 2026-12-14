@@ -66,7 +66,7 @@ class RetryOperationBudgetTest extends TestCase
             maxBackoffMs: self::TWO_RETRY_BUDGET_MS,
             deadlineMs: 0,
         )->beginOperation();
-        $classifier = static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::StaleCmd);
+        $classifier = static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::StaleCmd);
 
         $firstAttempts = 0;
         try {
@@ -105,7 +105,7 @@ class RetryOperationBudgetTest extends TestCase
             maxBackoffMs: self::TWO_RETRY_BUDGET_MS,
             deadlineMs: 0,
         );
-        $classifier = static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::StaleCmd);
+        $classifier = static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::StaleCmd);
 
         // Operation A exhausts its budget and throws.
         $first = $executor->beginOperation();
@@ -173,7 +173,7 @@ class RetryOperationBudgetTest extends TestCase
             deadlineMs: 0,
             serverBusyBudgetMs: 2000,
         )->beginOperation();
-        $classifier = static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
+        $classifier = static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
         // ServerBusy sleeps are 2000 ms base with equal jitter, i.e.
         // [1000, 2000] and [2000, 4000] ms. The first charge always fits the
@@ -241,7 +241,7 @@ class RetryOperationBudgetTest extends TestCase
         $fresh = $executor->beginOperation();
         self::assertSame(
             'fresh',
-            $fresh->execute('third', static fn (): string => 'fresh'),
+            $fresh->execute('third', static fn(): string => 'fresh'),
             'A new beginOperation() must start a fresh wall-clock deadline',
         );
     }
@@ -256,7 +256,7 @@ class RetryOperationBudgetTest extends TestCase
 
         // BackoffType::None is the only zero-sleep class (issue #241), so the
         // loop reaches the cap without spending any wall clock.
-        $classifier = static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        $classifier = static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         foreach (['first', 'second'] as $key) {
             $attempts = 0;

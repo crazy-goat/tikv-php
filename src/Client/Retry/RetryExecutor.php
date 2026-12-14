@@ -720,7 +720,7 @@ final readonly class RetryExecutor
             'key' => KeyRedactor::redact($key),
             'regionId' => $coveringRegion->regionId,
             'regionIds' => array_map(
-                static fn (RegionInfo $region): int => $region->regionId,
+                static fn(RegionInfo $region): int => $region->regionId,
                 $regions,
             ),
         ]);
@@ -1040,19 +1040,65 @@ final readonly class RetryExecutor
             return;
         }
 
+        // A StoreNotFoundException may be about another region (lock
+        // resolution routes the primary key inside this call). Handle it
+        // in two steps (issues #627, #633):
+        //
+        // 1. Targeted: drop the executor key's region when the missing
+        //    store is its leader or one of its peers (the #627 rule).
+        // 2. Sweep: drop every other cached region whose LEADER is on the
+        //    missing store — lock resolution failed to resolve that
+        //    region's leader store address, so its entry is stale. A
+        //    region that merely has a peer on the missing store stays: in
+        //    a replicated topology nearly every region would qualify, and
+        //    sweeping them all would empty the cache on one store removal.
+        //
+        // The sweep checks liveness through getById() first, which drops
+        // expired entries silently, so an expired entry is never counted
+        // as a fatal invalidation (#474 single-emission rule). The
+        // targeted step keeps working for caches whose getCachedRegions()
+        // is incomplete (for example test doubles).
+        if ($e instanceof StoreNotFoundException) {
+            $cached = $this->regionCache->getByKey($key);
+            if ($cached instanceof RegionInfo && $this->regionUsesStore($cached, $e->storeId)) {
+                $this->regionCache->invalidate($cached->regionId, 'fatal_region_error');
+                $this->logger->info('Invalidated region on fatal routing error', [
+                    'key' => KeyRedactor::redact($key),
+                    'regionId' => $cached->regionId,
+                    'errorKind' => null,
+                ]);
+            }
+
+            foreach ($this->regionCache->getCachedRegions() as $region) {
+                if ($region->leaderStoreId !== $e->storeId) {
+                    continue;
+                }
+
+                if ($cached instanceof RegionInfo && $region->regionId === $cached->regionId) {
+                    continue;
+                }
+
+                if (!$this->regionCache->getById($region->regionId) instanceof RegionInfo) {
+                    continue;
+                }
+
+                $this->regionCache->invalidate($region->regionId, 'fatal_region_error');
+                $this->logger->info('Invalidated region on fatal routing error', [
+                    'key' => KeyRedactor::redact($key),
+                    'regionId' => $region->regionId,
+                    'errorKind' => null,
+                ]);
+            }
+
+            return;
+        }
+
         $cached = $this->regionCache->getByKey($key);
         if (!$cached instanceof RegionInfo) {
             // Either nothing was cached under this key, or the source of the
             // region error (RegionErrorHandler::check()) already dropped the
             // entry and emitted for it. Either way there is no state change to
             // count (issue #474's single-emission rule).
-            return;
-        }
-
-        // A StoreNotFoundException may be about another region (lock
-        // resolution routes the primary key inside this call). Only drop the
-        // entry when the missing store belongs to it (issue #627).
-        if ($e instanceof StoreNotFoundException && !$this->regionUsesStore($cached, $e->storeId)) {
             return;
         }
 

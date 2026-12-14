@@ -478,7 +478,7 @@ final class BinaryKeyVectors
     {
         return array_values(array_filter(
             self::candidatePairs(),
-            static fn (array $pair): bool => self::isDiscriminating($pair[0], $pair[1]),
+            static fn(array $pair): bool => self::isDiscriminating($pair[0], $pair[1]),
         ));
     }
 

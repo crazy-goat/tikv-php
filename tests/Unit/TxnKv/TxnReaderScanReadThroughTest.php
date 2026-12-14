@@ -138,7 +138,7 @@ final class TxnReaderScanReadThroughTest extends TestCase
             10,
             new TransactionState(),
             $this->executor(),
-            static fn (): RetryVerdict => RetryVerdict::pass(),
+            static fn(): RetryVerdict => RetryVerdict::pass(),
         );
     }
 
