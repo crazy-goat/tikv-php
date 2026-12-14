@@ -25,7 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
-- Documentation fixes (issue #808): `docs/architecture.md` no longer claims API V2 forces the column family on responses (it rejects non-default column families on requests), `docs/configuration.md` describes `healthCheck()` as the PD-only probe it is, and no doc or changelog text names the non-existent `PdException::getMethod()` / `getErrorType()` / `getPdErrorMessage()` methods — the public properties `$method`, `$errorType` and `$pdErrorMessage` are documented instead.
+- Documentation fixes (issue #808): `docs/architecture.md` no longer claims API V2 forces the column family on responses (it rejects non-default column families on requests), `docs/configuration.md` describes `healthCheck()` as the PD-only probe it is, and the docs use the `PdException` public properties `$method`, `$errorType` and `$pdErrorMessage` instead of getter-style names that do not exist on the class.
 - `bin/pick-issue.sh` now parses GitHub timestamps as UTC on both GNU and BSD `date` (`date -u`), so `age_days` and the ranking no longer shift by the local UTC offset on macOS (issue #659).
 - A `StoreNotFoundException` now invalidates every cached region on the removed store, not only the executor key's region, so a stale primary-lock region found during lock resolution no longer keeps failing reads (issue #633).
 - A per-pair `KeyError` in a parallel-scan response no longer fails the scan: `scanSegmentsInParallel()` now re-runs the whole page through the sequential retrying path, and the `batchScan()` waiter re-runs the affected sub-range through `executeScanForRegion()` (issue #631).
