@@ -179,14 +179,17 @@ $options = [
     // with a warning on every insecure channel). See "Security: Fail-Closed
     // TLS" below.
     'allowInsecure' => false,
-    // Maximum number of gRPC channels kept open at the same time. The least
-    // recently used channel is evicted when the cap is reached. Default: 64
-    // (GrpcClient::DEFAULT_MAX_CHANNELS). Must be >= 1.
-    'maxChannels' => 64,
-    // Idle time in milliseconds after which an unused channel is evicted
-    // (and reopened on the next request). Default: 600000 (10 minutes,
-    // GrpcClient::DEFAULT_IDLE_TTL_MS). Must be >= 1.
-    'idleTtlMs' => 600000,
+    // Channel-pool sizing lives under 'grpc' (issue #910): the maximum
+    // number of gRPC channels kept open at the same time (default 64,
+    // GrpcClient::DEFAULT_MAX_CHANNELS) and the idle time in
+    // milliseconds after which an unused channel is evicted (default
+    // 600000, GrpcClient::DEFAULT_IDLE_TTL_MS). Both must be >= 1. The
+    // top-level 'maxChannels' / 'idleTtlMs' names remain accepted as
+    // aliases for one release; the 'grpc' values win when both are given.
+    'grpc' => [
+        'maxChannels' => 64,
+        'idleTtlMs' => 600000,
+    ],
 ];
 
 $client = RawKvClient::create(
@@ -584,17 +587,19 @@ connection) from a default-configured client for the same store address.
 
 ### Channel Pool (maxChannels, idleTtlMs)
 
-The transport keeps one gRPC channel per address and caches it. Two options
-size that cache:
+The transport keeps one gRPC channel per address and caches it. Two entries
+under `options['grpc']` size that cache (issue #910):
 
 ```php
 $options = [
-    // Maximum number of channels kept open at the same time. The least
-    // recently used channel is evicted when the cap is reached. Default: 64.
-    'maxChannels' => 64,
-    // Idle time in milliseconds after which an unused channel is evicted
-    // (and reopened on the next request). Default: 600000 (10 minutes).
-    'idleTtlMs' => 600000,
+    'grpc' => [
+        // Maximum number of channels kept open at the same time. The least
+        // recently used channel is evicted when the cap is reached. Default: 64.
+        'maxChannels' => 64,
+        // Idle time in milliseconds after which an unused channel is evicted
+        // (and reopened on the next request). Default: 600000 (10 minutes).
+        'idleTtlMs' => 600000,
+    ],
 ];
 
 $client = RawKvClient::create(['127.0.0.1:2379'], options: $options);
@@ -2951,8 +2956,10 @@ That warning is the signal that the workload touches more stores than the cap
 allows. The pool does not shrink back on its own when the calls settle: on a
 later cache miss the least-recently-used idle channels are evicted down to
 the cap, and a channel that stays unused is dropped after the idle TTL
-(10 minutes by default). `maxChannels` and `idleTtlMs` are `create()`
-options; the defaults are 64 and 600000 ms — see
+(10 minutes by default). `maxChannels` and `idleTtlMs` are
+`options['grpc']` entries — the top-level names remain accepted as aliases
+for one release (until the next minor release) and lose when both are
+given; the defaults are 64 and 600000 ms — see
 [Channel Pool](#channel-pool-maxchannels-idlettlms) and
 [Connection lifecycle and process model](operations.md#connection-lifecycle-and-process-model).
 

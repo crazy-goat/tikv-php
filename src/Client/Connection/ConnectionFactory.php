@@ -83,8 +83,12 @@ final class ConnectionFactory
      * @param array<string, mixed> $options  Client options (see OPT_ constants
      *                                       on RawKvClient / TxnKvClient).
      *                                       Transport options: 'tls',
-     *                                       'allowInsecure', 'maxChannels',
-     *                                       'idleTtlMs' and 'grpc'. A
+     *                                       'allowInsecure' and 'grpc'
+     *                                       (channel arguments including
+     *                                       the pool 'maxChannels' /
+     *                                       'idleTtlMs'; the top-level
+     *                                       pool names remain as aliases
+     *                                       for one release, issue #910). A
      *                                       caller-supplied transport is
      *                                       passed as 'grpcClient' and
      *                                       replaces every other transport
@@ -170,8 +174,11 @@ final class ConnectionFactory
 
             $grpcArgs = self::resolveGrpcChannelArgs($options);
             $allowInsecure = self::resolveAllowInsecure($options);
-            $maxChannels = self::resolveMaxChannels($options);
-            $idleTtlMs = self::resolveIdleTtlMs($options);
+            // Issue #910: the channel-pool options live under
+            // options['grpc'] now; the top-level names remain as
+            // aliases for one release and lose when both are given.
+            $maxChannels = $grpcArgs['maxChannels'] ?? self::resolveMaxChannels($options);
+            $idleTtlMs = $grpcArgs['idleTtlMs'] ?? self::resolveIdleTtlMs($options);
 
             $grpc = new GrpcClient(
                 $resolvedLogger,
@@ -340,17 +347,21 @@ final class ConnectionFactory
     }
 
     /**
-     * Resolve gRPC channel options (issues #265, #423): options['grpc']
-     * carries maxReceiveMessageBytes / maxSendMessageBytes /
-     * keepaliveTimeMs / keepaliveTimeoutMs / keepalivePermitWithoutCalls /
-     * compression / initialWindowSizeBytes. Each entry is optional; defaults
-     * come from the GrpcClient constants.
+     * Resolve gRPC channel options (issues #265, #423, #910):
+     * options['grpc'] carries maxReceiveMessageBytes /
+     * maxSendMessageBytes / keepaliveTimeMs / keepaliveTimeoutMs /
+     * keepalivePermitWithoutCalls / compression / initialWindowSizeBytes
+     * and the channel-pool maxChannels / idleTtlMs. Each entry is
+     * optional; defaults come from the GrpcClient constants.
+     * maxChannels / idleTtlMs default to null here ("not set under
+     * 'grpc'") so the caller can fall back to the legacy top-level
+     * aliases (issue #910).
      *
      * @param array<string, mixed> $options
      * @return array{maxReceiveMessageBytes: int, maxSendMessageBytes: int,
      *               keepaliveTimeMs: int, keepaliveTimeoutMs: int,
      *               keepalivePermitWithoutCalls: bool, compression: string,
-     *               initialWindowSizeBytes: int}
+     *               initialWindowSizeBytes: int, maxChannels: ?int, idleTtlMs: ?int}
      */
     private static function resolveGrpcChannelArgs(array $options): array
     {
@@ -362,6 +373,8 @@ final class ConnectionFactory
             'keepalivePermitWithoutCalls' => GrpcClient::DEFAULT_KEEPALIVE_PERMIT_WITHOUT_CALLS,
             'compression' => GrpcClient::DEFAULT_COMPRESSION,
             'initialWindowSizeBytes' => GrpcClient::DEFAULT_INITIAL_WINDOW_SIZE_BYTES,
+            'maxChannels' => null,
+            'idleTtlMs' => null,
         ];
 
         if (!isset($options['grpc']) || !is_array($options['grpc'])) {
@@ -370,7 +383,7 @@ final class ConnectionFactory
 
         $grpcOptions = $options['grpc'];
 
-        foreach (['maxReceiveMessageBytes', 'maxSendMessageBytes', 'keepaliveTimeMs', 'keepaliveTimeoutMs'] as $key) {
+        foreach (['maxReceiveMessageBytes', 'maxSendMessageBytes', 'keepaliveTimeMs', 'keepaliveTimeoutMs', 'maxChannels', 'idleTtlMs'] as $key) {
             if (!array_key_exists($key, $grpcOptions)) {
                 continue;
             }
@@ -632,10 +645,13 @@ final class ConnectionFactory
     }
 
     /**
-     * Resolve options['maxChannels'] (default {@see GrpcClient::DEFAULT_MAX_CHANNELS}):
-     * the maximum number of gRPC channels the transport keeps open at the
-     * same time. The least recently used channel is evicted when the cap is
-     * reached. Must be an int >= 1.
+     * Resolve the legacy alias options['maxChannels'] (default
+     * {@see GrpcClient::DEFAULT_MAX_CHANNELS}): the maximum number of
+     * gRPC channels the transport keeps open at the same time. The least
+     * recently used channel is evicted when the cap is reached. Must be
+     * an int >= 1. The canonical home is now
+     * options['grpc']['maxChannels'] (issue #910); this alias is kept
+     * for one release and loses when both are given.
      *
      * @param array<string, mixed> $options
      */
@@ -645,9 +661,12 @@ final class ConnectionFactory
     }
 
     /**
-     * Resolve options['idleTtlMs'] (default {@see GrpcClient::DEFAULT_IDLE_TTL_MS}):
-     * the idle time in milliseconds after which an unused channel is evicted.
-     * Must be an int >= 1.
+     * Resolve the legacy alias options['idleTtlMs'] (default
+     * {@see GrpcClient::DEFAULT_IDLE_TTL_MS}): the idle time in
+     * milliseconds after which an unused channel is evicted. Must be an
+     * int >= 1. The canonical home is now
+     * options['grpc']['idleTtlMs'] (issue #910); this alias is kept for
+     * one release and loses when both are given.
      *
      * @param array<string, mixed> $options
      */

@@ -379,9 +379,12 @@ final class TxnKvClient
      *                                      The shared transport options are
      *                                      accepted too: 'allowInsecure'
      *                                      (fail-closed TLS, default true),
-     *                                      'maxChannels' and 'idleTtlMs'
-     *                                      (channel pool), 'grpc' (gRPC channel
-     *                                      arguments) and 'grpcClient' (a transport
+     *                                      'grpc' (gRPC channel
+     *                                      arguments, including the channel pool
+     *                                      'maxChannels' / 'idleTtlMs' — the
+     *                                      top-level names remain as aliases for
+     *                                      one release, issue #910) and
+     *                                      'grpcClient' (a transport
      *                                      built by the application — the client
      *                                      uses it and never closes it, so one
      *                                      transport can be shared with other
