@@ -158,7 +158,7 @@ final class TxnKvClientGcSafePointTest extends TestCase
     private function cacheAt(int $safePoint): SafePointCache
     {
         return new SafePointCache(
-            static fn (): int => $safePoint,
+            static fn(): int => $safePoint,
             30000,
         );
     }

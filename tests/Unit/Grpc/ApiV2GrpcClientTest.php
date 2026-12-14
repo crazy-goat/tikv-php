@@ -111,7 +111,7 @@ final class ApiV2GrpcClientTest extends TestCase
     {
         $cancelled = false;
         $innerFuture = GrpcFuture::fromWaiter(
-            static fn (): Message => new RawPutResponse(),
+            static fn(): Message => new RawPutResponse(),
             static function () use (&$cancelled): void {
                 $cancelled = true;
             },

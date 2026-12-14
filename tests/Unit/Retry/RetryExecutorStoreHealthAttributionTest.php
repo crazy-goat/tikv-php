@@ -85,7 +85,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
                     return 'unreachable';
                 },
                 $this->zeroSleepClassifier(),
-                static fn (): int => self::OUTER_STORE,
+                static fn(): int => self::OUTER_STORE,
             );
         } catch (RetryBudgetExhaustedException) {
         }
@@ -97,7 +97,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
     public function testNestedRpcFailureDemotesTheNestedStoreNotTheOuterStore(): void
     {
         $this->pdClient->method('getStore')->willReturnCallback(
-            fn (int $storeId): Store => $this->store($storeId),
+            fn(int $storeId): Store => $this->store($storeId),
         );
 
         $executor = $this->executor(maxAttempts: 3);
@@ -117,7 +117,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
                     );
                 },
                 $this->zeroSleepClassifier(),
-                static fn (): int => self::OUTER_STORE,
+                static fn(): int => self::OUTER_STORE,
             );
         } catch (RetryBudgetExhaustedException) {
         }
@@ -131,7 +131,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
     public function testCasIndeterminateTransportFailureDemotesTheStore(): void
     {
         $this->pdClient->method('getStore')->willReturnCallback(
-            fn (int $storeId): Store => $this->store($storeId),
+            fn(int $storeId): Store => $this->store($storeId),
         );
 
         $executor = $this->executor(maxAttempts: 1);
@@ -151,7 +151,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
                         );
                     },
                     null,
-                    static fn (): int => self::OUTER_STORE,
+                    static fn(): int => self::OUTER_STORE,
                 );
             } catch (CasIndeterminateException) {
                 $thrown++;
@@ -182,7 +182,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
                         );
                     },
                     $this->zeroSleepClassifier(),
-                    static fn (): int => self::OUTER_STORE,
+                    static fn(): int => self::OUTER_STORE,
                 );
             } catch (RetryBudgetExhaustedException) {
                 $thrown++;
@@ -213,7 +213,7 @@ class RetryExecutorStoreHealthAttributionTest extends TestCase
      */
     private function zeroSleepClassifier(): \Closure
     {
-        return static fn (TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
+        return static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
     }
 
     private function region(int $leaderStoreId): RegionInfo

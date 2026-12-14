@@ -246,7 +246,7 @@ final readonly class LockResolver
                 if ($commitTs > 0 || $status['final']) {
                     $commitTsByTxn[$lockTs] = $commitTs;
                     $keysByTxn[$lockTs] = array_map(
-                        static fn (LockInfo $txnLock): string => (string) $txnLock->getKey(),
+                        static fn(LockInfo $txnLock): string => (string) $txnLock->getKey(),
                         $txnLocks,
                     );
                     continue;
@@ -603,7 +603,7 @@ final readonly class LockResolver
     ): ?array {
         /** @var list<string> $secondaries */
         $secondaries = array_map(
-            static fn (string $key): string => $key,
+            static fn(string $key): string => $key,
             iterator_to_array($lock->getSecondaries()),
         );
         if ($secondaries === []) {

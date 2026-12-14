@@ -68,7 +68,7 @@ final class PdClientGcSafePointTest extends TestCase
             ) use (
                 &$callCount,
                 $second
-): Message {
+            ): Message {
                 $callCount++;
                 if ($callCount === 1) {
                     throw new GrpcException('mismatch cluster id, need 999 but got 0', 0);

@@ -257,7 +257,7 @@ final class GrpcClientForceReconnectTest extends TestCase
 
         return new GrpcClient(
             idleTtlMs: self::IDLE_TTL_MS,
-            clock: fn (): float => $this->now,
+            clock: fn(): float => $this->now,
             channelFactory: function (string $address, array $options): Channel {
                 $this->seenOptions[] = $options;
 
