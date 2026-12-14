@@ -453,6 +453,7 @@ class ExceptionMessageRedactionGuardTest extends TestCase
         $missing = 0;
         // Stack of [opener, segments, hasConcat]; index 0 is the
         // top-level statement stream. A segment is [tokens, counted].
+        /** @var list<array{string, list<array{list<array<int, int|string>|string>, bool}>, bool}> $stack */
         $stack = [['', [], false]];
 
         $evaluateTop = static function (bool $clear) use (&$stack, &$missing): void {
@@ -469,34 +470,44 @@ class ExceptionMessageRedactionGuardTest extends TestCase
             }
         };
 
+        $append = static function (int $index, array|string $tokenToAppend) use (&$stack): void {
+            $last = count($stack[$index][1]) - 1;
+            if ($last < 0 || $stack[$index][1][$last][1]) {
+                $stack[$index][1][] = [[$tokenToAppend], false];
+
+                return;
+            }
+            $stack[$index][1][$last][0][] = $tokenToAppend;
+        };
+
         foreach ($tokens as $token) {
             $top = count($stack) - 1;
 
             if ($token === '(' || $token === '[') {
-                self::appendToBuffer($stack[$top], $token);
+                $append($top, $token);
                 $stack[] = [$token, [], false];
                 continue;
             }
 
             if (($token === ')' || $token === ']') && $top > 0) {
-                self::appendToBuffer($stack[$top], $token);
+                $append($top, $token);
                 $evaluateTop(false);
                 $child = array_pop($stack);
                 // Merge the child segments (with their counted flags)
                 // and the closer into the parent, preserving order.
                 $parent = count($stack) - 1;
-                foreach ($child[1] as $segment) {
+                foreach (($child[1] ?? []) as $segment) {
                     $stack[$parent][1][] = $segment;
                 }
-                self::appendToBuffer($stack[$parent], $token);
-                if ($child[2]) {
+                $append($parent, $token);
+                if ($child[2] ?? false) {
                     $stack[$parent][2] = true;
                 }
                 continue;
             }
 
             if (
-                $token === ';' || $token === ',' || $token === '='
+                in_array($token, [';', ',', '='], true)
                 || (is_array($token) && in_array($token[0], [T_RETURN, T_THROW, T_ECHO, T_PRINT, T_DOUBLE_ARROW], true))
             ) {
                 $evaluateTop(true);
@@ -505,7 +516,7 @@ class ExceptionMessageRedactionGuardTest extends TestCase
 
             if ($token === '?' || $token === ':') {
                 $evaluateTop(false);
-                self::appendToBuffer($stack[$top], $token);
+                $append($top, $token);
                 continue;
             }
 
@@ -515,11 +526,11 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                 $stack[$top][2] = true;
             }
 
-            self::appendToBuffer($stack[$top], $token);
+            $append($top, $token);
         }
 
         foreach ($stack as $buffer) {
-            if ($buffer[2] && self::bufferHasRawKeyMessage($buffer[1])) {
+            if (($buffer[2] ?? false) && self::bufferHasRawKeyMessage($buffer[1] ?? [])) {
                 $missing++;
             }
         }
@@ -528,27 +539,11 @@ class ExceptionMessageRedactionGuardTest extends TestCase
     }
 
     /**
-     * Append a token to a buffer's last (uncounted) segment.
-     *
-     * @param array{string, list<array{list<array{int, string, int}|string>, bool}>, bool} $buffer
-     * @param array{int, string, int}|string $token
-     */
-    private static function appendToBuffer(array &$buffer, array|string $token): void
-    {
-        $last = count($buffer[1]) - 1;
-        if ($last < 0 || $buffer[1][$last][1]) {
-            $buffer[1][] = [[$token], false];
-            return;
-        }
-        $buffer[1][$last][0][] = $token;
-    }
-
-    /**
      * Whether one concatenation buffer carries a key-message marker and
      * a raw key variable outside any redaction call. Counted segments
      * (already reported at a lower nesting level) are excluded.
      *
-     * @param list<array{list<array{int, string, int}|string>, bool}> $segments
+     * @param list<array{list<array<int, int|string>|string>, bool}> $segments
      */
     private static function bufferHasRawKeyMessage(array $segments): bool
     {
@@ -578,6 +573,10 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                 if (!is_array($current)) {
                     continue;
                 }
+                $text = $current[1] ?? '';
+                if (!is_string($text)) {
+                    continue;
+                }
                 if ($current[0] === T_STRING && ($current[1] === 'redactKey' || $current[1] === 'redact')) {
                     $pendingRedactCall = true;
                     continue;
@@ -587,13 +586,13 @@ class ExceptionMessageRedactionGuardTest extends TestCase
                 }
                 if ($current[0] === T_CONSTANT_ENCAPSED_STRING || $current[0] === T_ENCAPSED_AND_WHITESPACE) {
                     foreach (self::KEY_MESSAGE_MARKERS as $marker) {
-                        if (str_contains($current[1], $marker)) {
+                        if (str_contains($text, $marker)) {
                             $hasKeyMessage = true;
                             break;
                         }
                     }
                 }
-                if ($current[0] === T_VARIABLE && self::isRawKeyVariableName($current[1])) {
+                if ($current[0] === T_VARIABLE && self::isRawKeyVariableName($text)) {
                     $hasRawKey = true;
                 }
             }
