@@ -126,8 +126,7 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
                             private readonly BatchCommandsConnection $inner,
                             private readonly \Closure $release,
                             private readonly \Grpc\Channel $channel,
-                        ) {
-                        }
+                        ) {}
 
                         public function send(BatchCommandsRequest $request): void
                         {
@@ -152,7 +151,6 @@ final readonly class GrpcBatchCommandsTransport implements BatchCommandsTranspor
                         }
                     };
                 },
-
             ),
             $grpc instanceof ApiV2GrpcClient && $grpc->isApiV2Enabled()
                 ? $grpc->messageTransformer()
