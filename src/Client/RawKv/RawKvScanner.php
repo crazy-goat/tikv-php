@@ -71,7 +71,7 @@ final readonly class RawKvScanner
      */
     public const DEFAULT_MAX_SCAN_ROWS = 100000;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private PdClientInterface $pdClient,

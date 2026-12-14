@@ -59,7 +59,7 @@ final readonly class RetryExecutor
      */
     private ?\Closure $classifier;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     /**
      * @param (callable(TiKvException): RetryVerdict)|null $classifier

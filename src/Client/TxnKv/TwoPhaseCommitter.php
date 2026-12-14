@@ -253,7 +253,7 @@ final readonly class TwoPhaseCommitter
      */
     private bool $debugEnabled;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private int $startTs,

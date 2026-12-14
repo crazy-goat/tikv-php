@@ -73,7 +73,7 @@ final readonly class SstIngestor
      */
     private bool $debugEnabled;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private GrpcClientInterface $grpc,

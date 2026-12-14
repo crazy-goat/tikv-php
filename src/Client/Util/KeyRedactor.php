@@ -69,7 +69,7 @@ final class KeyRedactor implements KeyRedactorInterface
     /** @var (callable(string): string)|null */
     private $customRedactor;
 
-    private ?string $salt = null;
+    private ?string $salt;
 
     private bool $used = false;
 

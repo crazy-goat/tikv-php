@@ -47,7 +47,7 @@ final readonly class RawKvBatch
     private const MAX_BATCH_GET_SIZE = 16384;
     private const MAX_BATCH_DELETE_SIZE = 16384;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private GrpcClientInterface $grpc,

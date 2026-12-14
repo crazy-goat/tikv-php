@@ -42,7 +42,7 @@ use Psr\Log\LoggerInterface;
 
 final readonly class RawKvRangeOps
 {
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private PdClientInterface $pdClient,

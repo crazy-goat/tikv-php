@@ -56,7 +56,7 @@ final readonly class LockResolver
      */
     private bool $debugEnabled;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     /**
      * @param TimeoutConfig $timeoutConfig deadlines for the lock-resolution

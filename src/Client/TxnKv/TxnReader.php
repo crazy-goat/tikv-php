@@ -86,7 +86,7 @@ final readonly class TxnReader
      */
     private bool $debugEnabled;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     /**
      * @param int $startTs Transaction start timestamp (constant for the lifetime of the reader)

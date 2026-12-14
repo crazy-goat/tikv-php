@@ -109,7 +109,7 @@ final readonly class RegionResolver
      */
     private const LOG_REGION_SAMPLE_SIZE = 5;
 
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     /**
      * @param string[] $allowedStoreHosts Exact hostnames, DNS suffixes

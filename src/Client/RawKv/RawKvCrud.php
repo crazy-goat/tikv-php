@@ -33,7 +33,7 @@ use Psr\Log\NullLogger;
 
 final readonly class RawKvCrud
 {
-    private readonly KeyRedactorInterface $keyRedactor;
+    private KeyRedactorInterface $keyRedactor;
 
     public function __construct(
         private GrpcClientInterface $grpc,
