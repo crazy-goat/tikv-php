@@ -26,8 +26,7 @@ final readonly class BatchCommandsDispatchResult
     public function __construct(
         public array $responses = [],
         public array $fallbackKeys = [],
-    ) {
-    }
+    ) {}
 
     /**
      * @param array<array-key, Message> $responses

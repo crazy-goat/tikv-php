@@ -41,8 +41,7 @@ final readonly class RegionScanSource
         private RegionCacheInterface $regionCache,
         private MetricsInterface $metrics = new NoOpMetrics(),
         private string $operation = 'scan',
-    ) {
-    }
+    ) {}
 
     /**
      * Yield bounded batches of regions covering [startKey, endKey), in

@@ -24,6 +24,5 @@ final readonly class ChecksumResult
         public int $checksum,
         public int $totalKvs,
         public int $totalBytes,
-    ) {
-    }
+    ) {}
 }

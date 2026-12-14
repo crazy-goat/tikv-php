@@ -28,7 +28,6 @@ use CrazyGoat\TiKV\Client\Cache\StoreCache;
 use CrazyGoat\TiKV\Client\Cache\StoreCacheInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
-use CrazyGoat\TiKV\Client\Connection\TimestampOracle;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
 use CrazyGoat\TiKV\Client\Exception\InvalidStateException;
 use CrazyGoat\TiKV\Client\Exception\PdException;
@@ -160,7 +159,7 @@ final class PdClient implements PdClientInterface
         if (!$this->tso instanceof TimestampOracle) {
             $this->tso = new TimestampOracle(
                 $this->grpc,
-                fn (): string => $this->currentAddress,
+                fn(): string => $this->currentAddress,
                 $this->getClusterId(...),
                 $this->setClusterId(...),
                 $this->logger,

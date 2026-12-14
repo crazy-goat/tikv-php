@@ -24,8 +24,7 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
         /** @var \Closure(string, BatchCommandsRequest, list<int>): list<BatchCommandsResponse>|null */
         private readonly \Closure|null $responder = null,
         public \Throwable|null $throwOnCall = null,
-    ) {
-    }
+    ) {}
 
     /**
      * @param list<int> $requestIds
@@ -44,7 +43,7 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
         $keysByRequest = [];
         $shapeByRequest = [];
         foreach ($request->getRequests() as $oneof) {
-            $keys = static fn (): array => [];
+            $keys = static fn(): array => [];
             $rawGet = $oneof->getRawGet();
             if ($rawGet !== null) {
                 $keysByRequest[] = [$rawGet->getKey()];

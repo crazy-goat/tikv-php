@@ -88,8 +88,7 @@ final class TransactionState
         private readonly int $maxReadSetEntries = 0,
         private readonly int $maxReadSetTotalSize = 0,
         private readonly bool $trackReadSet = false,
-    ) {
-    }
+    ) {}
 
     public function isActive(): bool
     {
@@ -308,7 +307,7 @@ final class TransactionState
 
         // A duplicated key must be counted once: dedupe before projecting.
         $uniqueKeys = array_values(array_unique(array_map(
-            static fn (string|int $key): string => (string) $key,
+            static fn(string|int $key): string => (string) $key,
             $keys,
         )));
 
