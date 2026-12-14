@@ -105,13 +105,12 @@ final readonly class RawKvRangeOps
         // One range operation is one logical operation: every region shares
         // one retry budget (issue #223).
         $executor = $this->createRetryExecutor()->beginOperation();
-        $regions = $this->scanAllRegionsBounded($startKey, $endKey);
-        $clipper = new RegionRangeClipper();
+        $segments = $this->scanAllSegmentsBounded($startKey, $endKey);
 
         $calls = [];
         /** @var array<int, BatchCallId> $labels */
         $labels = [];
-        foreach ($clipper->clipForward($regions, $startKey, $endKey) as [$region, $rangeStart, $rangeEnd]) {
+        foreach ($segments as [$region, $rangeStart, $rangeEnd]) {
             $slot = count($calls);
             $calls[] = fn(): CheckedGrpcFuture => $this->deleteRangeWithRetry(
                 $executor,
@@ -177,13 +176,12 @@ final readonly class RawKvRangeOps
         // One range operation is one logical operation: every region shares
         // one retry budget (issue #223).
         $executor = $this->createRetryExecutor()->beginOperation();
-        $regions = $this->scanAllRegionsBounded($startKey, $endKey);
-        $clipper = new RegionRangeClipper();
+        $segments = $this->scanAllSegmentsBounded($startKey, $endKey);
 
         $calls = [];
         /** @var array<int, BatchCallId> $labels */
         $labels = [];
-        foreach ($clipper->clipForward($regions, $startKey, $endKey) as [$region, $rangeStart, $rangeEnd]) {
+        foreach ($segments as [$region, $rangeStart, $rangeEnd]) {
             $slot = count($calls);
             $calls[] = fn(): CheckedGrpcFuture => $this->checksumWithRetry(
                 $executor,
@@ -427,17 +425,21 @@ final readonly class RawKvRangeOps
     }
 
     /**
-     * Every region intersecting [startKey, endKey), fetched from PD in
-     * bounded batches (RegionScanBatch::MAX_REGIONS per call) instead of
-     * one unbounded scanRegions(..., 0) (issue #671). Regions are
-     * pre-populated into the cache so the per-attempt re-resolution
-     * (issue #190) is a cache hit on the first try.
+     * Every clipped segment intersecting [startKey, endKey), fetched from
+     * PD in bounded batches (RegionScanBatch::MAX_REGIONS per call)
+     * instead of one unbounded scanRegions(..., 0) (issue #671). Each
+     * batch is clipped at its own cursor, so a region a merge produced
+     * between two batches (starting below the cursor) is read only from
+     * the cursor on — never twice, and never through a doctored
+     * RegionInfo copy. Regions are pre-populated into the cache so the
+     * per-attempt re-resolution (issue #190) is a cache hit first try.
      *
-     * @return list<RegionInfo>
+     * @return list<array{RegionInfo, string, string}>
      */
-    private function scanAllRegionsBounded(string $startKey, string $endKey): array
+    private function scanAllSegmentsBounded(string $startKey, string $endKey): array
     {
-        $regions = [];
+        $clipper = new RegionRangeClipper();
+        $segments = [];
         $cursor = $startKey;
 
         while (true) {
@@ -448,11 +450,26 @@ final readonly class RawKvRangeOps
 
             foreach ($batch as $region) {
                 $this->regionCache->put($region);
-                $regions[] = $region;
+            }
+            foreach ($clipper->clipForward($batch, $cursor, $endKey) as $segment) {
+                $segments[] = $segment;
             }
 
             $lastEndKey = $batch[count($batch) - 1]->endKey;
-            if ($lastEndKey === '' || count($batch) < RegionScanBatch::MAX_REGIONS) {
+            if ($lastEndKey === '') {
+                break;
+            }
+            if (KeyOrder::lte($lastEndKey, $cursor)) {
+                // No forward progress: continuing would re-ask PD for the
+                // same page forever, and stopping would silently report
+                // incomplete coverage as complete, so fail loudly.
+                throw new TiKvException(sprintf(
+                    'PD ScanRegions made no progress at cursor %s (last region ends at %s)',
+                    KeyRedactor::redact($cursor),
+                    KeyRedactor::redact($lastEndKey),
+                ));
+            }
+            if (count($batch) < RegionScanBatch::MAX_REGIONS) {
                 break;
             }
             if ($endKey !== '' && KeyOrder::gte($lastEndKey, $endKey)) {
@@ -461,7 +478,7 @@ final readonly class RawKvRangeOps
             $cursor = $lastEndKey;
         }
 
-        return $regions;
+        return $segments;
     }
     private function createRetryExecutor(): RetryExecutor
     {
