@@ -5,7 +5,6 @@
 /.phpunit.cache/
 *.log
 .DS_Store
-/phpcs-report.json
 .worktrees/
 .opencode
 repomix-output.xml
@@ -19,6 +18,7 @@ repomix-output.xml
 /coverage.xml
 /coverage-clover.xml
 /.infection-tmp/
+/.php-cs-fixer.cache
 /findings.md
 /review.md
 /.env.worktree

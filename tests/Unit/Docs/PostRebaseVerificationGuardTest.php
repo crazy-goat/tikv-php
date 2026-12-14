@@ -11,7 +11,7 @@ use PHPUnit\Framework\TestCase;
  *
  * A rebase onto a moving `master` damaged a branch twice: a sentence vanished
  * from the commit message, and a conflict resolution dropped the final newline
- * of `docs/helpers/faq.md`. Neither PHPCS nor PHPStan looks at Markdown, and
+ * of `docs/helpers/faq.md`. Neither PHP-CS-Fixer nor PHPStan looks at Markdown, and
  * the workflow said nothing about re-reading the message or the file endings,
  * so the damage was caught only when the reviewer diffed both by hand.
  *

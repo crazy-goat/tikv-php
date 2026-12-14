@@ -129,7 +129,7 @@ final class LockTtlScalingTest extends TestCase
             maxBackoffMs: 20000,
             retryDeadlineMs: 3000,
             // Fixed clock: no uptime is added to the TTL (issue #429).
-            clock: fn (): int => $this->nowMs,
+            clock: fn(): int => $this->nowMs,
         );
 
         for ($i = 0; $i < 500; ++$i) {
@@ -180,13 +180,13 @@ final class LockTtlScalingTest extends TestCase
         $this->pdClient->method('getRegion')->willReturn($region1);
         $this->stubCommitRpc(prewriteClockJumpMs: 5000);
 
-        $committer = $this->createCommitter(fn (): int => $this->nowMs);
+        $committer = $this->createCommitter(fn(): int => $this->nowMs);
 
         $state = new TransactionState();
         $state->setWrite('a1', 'v'); // primary — region 1, processed first
         $state->setWrite('b1', 'v'); // secondary — region 2
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
+        $committer->commit($state, $this->createRetryExecutor(), static fn(): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(1, $this->heartbeatRequests);
         self::assertGreaterThan(3000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
@@ -207,13 +207,13 @@ final class LockTtlScalingTest extends TestCase
         $this->pdClient->method('getRegion')->willReturn($region1);
         $this->stubCommitRpc(prewriteClockJumpMs: 0);
 
-        $committer = $this->createCommitter(fn (): int => $this->nowMs);
+        $committer = $this->createCommitter(fn(): int => $this->nowMs);
 
         $state = new TransactionState();
         $state->setWrite('a1', 'v');
         $state->setWrite('b1', 'v');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
+        $committer->commit($state, $this->createRetryExecutor(), static fn(): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(0, $this->heartbeatRequests);
         self::assertCount(2, $this->prewriteRequests);
@@ -250,12 +250,12 @@ final class LockTtlScalingTest extends TestCase
             return $prewrite;
         });
 
-        $committer = $this->createCommitter(fn (): int => $this->nowMs, enable1Pc: true);
+        $committer = $this->createCommitter(fn(): int => $this->nowMs, enable1Pc: true);
 
         $state = new TransactionState();
         $state->setWrite('a1', 'v');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
+        $committer->commit($state, $this->createRetryExecutor(), static fn(): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(0, $this->heartbeatRequests);
         self::assertSame(12345, $state->getCommitTs());
@@ -275,13 +275,13 @@ final class LockTtlScalingTest extends TestCase
         $this->pdClient->method('getRegion')->willReturn($region);
         $this->stubCommitRpc(prewriteClockJumpMs: 20000);
 
-        $committer = $this->createCommitter(fn (): int => $this->nowMs, pessimistic: true);
+        $committer = $this->createCommitter(fn(): int => $this->nowMs, pessimistic: true);
 
         $state = new TransactionState();
         $state->setWrite('a1', 'v');
         $state->addPendingLockKey('a1');
 
-        $committer->commit($state, $this->createRetryExecutor(), static fn (): RetryVerdict => RetryVerdict::pass());
+        $committer->commit($state, $this->createRetryExecutor(), static fn(): RetryVerdict => RetryVerdict::pass());
 
         self::assertCount(1, $this->prewriteRequests);
         self::assertSame(30000, (int) $this->prewriteRequests[0]->getLockTtl());

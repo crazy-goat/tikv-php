@@ -503,7 +503,7 @@ final readonly class TwoPhaseCommitter
         $windowCount = max(1, intdiv($totalBatches + $this->maxConcurrency - 1, $this->maxConcurrency));
         $lockTtlMs = $this->ttlWithUptimeMs($state, $baseLockTtlMs * max(1, 2 * $windowCount - 1));
         $allKeys = array_map(
-            static fn (Mutation $mutation): string => $mutation->getKey(),
+            static fn(Mutation $mutation): string => $mutation->getKey(),
             $mutations,
         );
 
@@ -661,7 +661,7 @@ final readonly class TwoPhaseCommitter
          * window is dispatched and the aggregate names every failing
          * secondary group in the transaction.
          */
-// Keep the primary lock alive when a long prewrite phase would let
+        // Keep the primary lock alive when a long prewrite phase would let
         // its TTL expire before commit (issue #218, TXN-13). Only after the
         // primary region has been prewritten (heartbeating a not-yet-written
         // primary would surface TxnLockNotFound), and never for a one-phase
@@ -702,78 +702,78 @@ final readonly class TwoPhaseCommitter
             }
         };
 
-                $prewriteSecondaries = function () use (
-                    $secondaryGroups,
+        $prewriteSecondaries = function () use (
+            $secondaryGroups,
+            $lockTtlMs,
+            $primary,
+            $state,
+            $retryExecutor,
+            $classifier,
+            &$maxMinCommitTs,
+            $maybeHeartbeat,
+            &$heartbeatPrimary,
+        ): void {
+            if ($secondaryGroups === []) {
+                return;
+            }
+
+            $regionCalls = [];
+            /** @var array<int, BatchCallId> $labels */
+            $labels = [];
+            /** @var array<int, int> $subBatchIndexes */
+            $subBatchIndexes = [];
+            foreach ($secondaryGroups as $group) {
+                $regionId = $group['region']->regionId;
+                $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
+                $subBatchIndexes[$regionId] = $subBatchIndex + 1;
+                $slot = count($regionCalls);
+                $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
+                    $group,
                     $lockTtlMs,
                     $primary,
                     $state,
+                    false,
+                    false,
+                    [],
                     $retryExecutor,
                     $classifier,
-                    &$maxMinCommitTs,
-                    $maybeHeartbeat,
-                    &$heartbeatPrimary,
-                ): void {
-                    if ($secondaryGroups === []) {
-                        return;
-                    }
+                );
+                $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
+            }
 
-                    $regionCalls = [];
-            /** @var array<int, BatchCallId> $labels */
-                    $labels = [];
-            /** @var array<int, int> $subBatchIndexes */
-                    $subBatchIndexes = [];
-                    foreach ($secondaryGroups as $group) {
-                        $regionId = $group['region']->regionId;
-                        $subBatchIndex = $subBatchIndexes[$regionId] ?? 0;
-                        $subBatchIndexes[$regionId] = $subBatchIndex + 1;
-                        $slot = count($regionCalls);
-                        $regionCalls[] = fn(): CheckedGrpcFuture => $this->prewriteWithRetry(
-                            $group,
-                            $lockTtlMs,
-                            $primary,
-                            $state,
-                            false,
-                            false,
-                            [],
-                            $retryExecutor,
-                            $classifier,
-                        );
-                        $labels[$slot] = new BatchCallId($regionId, $subBatchIndex);
-                    }
+            $batchExecutor = new BatchAsyncExecutor($this->logger);
+            try {
+                $results = $batchExecutor->executeParallelCapped(
+                    $regionCalls,
+                    $this->maxConcurrency,
+                    $this->timeoutConfig->batchDeadlineMs,
+                    $labels,
+                    // Heartbeat the primary between windows: a capped fan-out
+                    // stretches the phase to one latency per window, and the
+                    // primary lock must not expire mid-prewrite (issue #789).
+                    function () use ($maybeHeartbeat, &$heartbeatPrimary): void {
+                        $maybeHeartbeat($heartbeatPrimary);
+                    },
+                    // Whole-fan-out aggregation (issue #431): a failing window
+                    // must not hide later regions' failures from the log.
+                    continueOnFailure: true,
+                );
+            } catch (BatchPartialFailureException $e) {
+                $this->logFanOutPartialFailure($e, 'Prewrite');
 
-                    $batchExecutor = new BatchAsyncExecutor($this->logger);
-                    try {
-                        $results = $batchExecutor->executeParallelCapped(
-                            $regionCalls,
-                            $this->maxConcurrency,
-                            $this->timeoutConfig->batchDeadlineMs,
-                            $labels,
-                            // Heartbeat the primary between windows: a capped fan-out
-                            // stretches the phase to one latency per window, and the
-                            // primary lock must not expire mid-prewrite (issue #789).
-                            function () use ($maybeHeartbeat, &$heartbeatPrimary): void {
-                                $maybeHeartbeat($heartbeatPrimary);
-                            },
-                            // Whole-fan-out aggregation (issue #431): a failing window
-                            // must not hide later regions' failures from the log.
-                            continueOnFailure: true,
-                        );
-                    } catch (BatchPartialFailureException $e) {
-                        $this->logFanOutPartialFailure($e, 'Prewrite');
+                throw $e->getFirstRegionError();
+            }
 
-                        throw $e->getFirstRegionError();
-                    }
-
-                    foreach ($results as $result) {
-                        if (
-                            is_array($result)
-                            && isset($result['minCommitTs'])
-                            && is_int($result['minCommitTs'])
-                        ) {
-                            $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
-                        }
-                    }
-                };
+            foreach ($results as $result) {
+                if (
+                    is_array($result)
+                    && isset($result['minCommitTs'])
+                    && is_int($result['minCommitTs'])
+                ) {
+                    $maxMinCommitTs = max($maxMinCommitTs, $result['minCommitTs']);
+                }
+            }
+        };
 
         $prewritePhaseStartNs = hrtime(true);
         $this->trace(TraceCategory::TXN_2PC, 'prewrite_started', [
@@ -973,7 +973,7 @@ final readonly class TwoPhaseCommitter
             // prewritten Op::Lock lock is not a pessimistic lock, so the
             // pessimistic rollback above does not remove it (issue #436).
             $rollbackKeys = array_map(
-                static fn (Mutation $mutation): string => $mutation->getKey(),
+                static fn(Mutation $mutation): string => $mutation->getKey(),
                 $this->buildMutations($state),
             );
             $this->batchRollback($rollbackKeys, $retryExecutor, $classifier);
@@ -1363,7 +1363,7 @@ final readonly class TwoPhaseCommitter
                 $region = $this->regionResolver->getRegionInfo($firstKey);
                 $targetStoreId = $region->leaderStoreId;
                 $keys = array_map(
-                    static fn (Mutation $mutation): string => $mutation->getKey(),
+                    static fn(Mutation $mutation): string => $mutation->getKey(),
                     $group['mutations'],
                 );
 
@@ -2655,7 +2655,7 @@ final readonly class TwoPhaseCommitter
         $state->clearPendingLockKeys();
         $keys = array_values(array_filter(
             $keys,
-            static fn (string $key): bool => !$state->hasPessimisticLock($key),
+            static fn(string $key): bool => !$state->hasPessimisticLock($key),
         ));
 
         if ($keys === []) {

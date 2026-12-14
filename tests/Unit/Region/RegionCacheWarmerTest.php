@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace CrazyGoat\TiKV\Tests\Unit\Region;
 
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
+use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
-use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionCacheWarmer;
 use CrazyGoat\TiKV\Tests\Unit\Support\StubRegionCache;
@@ -45,7 +45,7 @@ class RegionCacheWarmerTest extends TestCase
             $this->cache,
             new NullLogger(),
             $refreshIntervalMs,
-            fn (): int => $this->nowMs,
+            fn(): int => $this->nowMs,
         );
     }
 
@@ -299,7 +299,7 @@ class RegionCacheWarmerTest extends TestCase
 
         $this->pdClient->expects($this->exactly(3))
             ->method('getRegion')
-            ->willReturnCallback(fn (string $key): RegionInfo => match ($key) {
+            ->willReturnCallback(fn(string $key): RegionInfo => match ($key) {
                 '100' => $this->region(1, '100', '200', epochVersion: 2),
                 '200' => $this->region(2, '200', '300', epochVersion: 2),
                 '300' => $this->region(3, '300', '400', epochVersion: 2),
@@ -310,7 +310,7 @@ class RegionCacheWarmerTest extends TestCase
             $this->pdClient,
             $this->cache,
             new NullLogger(),
-            clockMs: fn (): int => $this->nowMs,
+            clockMs: fn(): int => $this->nowMs,
             maxRegionsPerRefresh: 2,
         );
 
@@ -392,7 +392,7 @@ class RegionCacheWarmerTest extends TestCase
         // [100,300), which supersedes it. Counting as answers arrive would
         // report 2 while the cache holds 1.
         $this->pdClient->method('scanRegions')->willReturnCallback(
-            fn (string $startKey): array => $startKey === '100'
+            fn(string $startKey): array => $startKey === '100'
                 ? [$this->region(1, '100', '200')]
                 : [$this->region(9, '100', '300')],
         );
@@ -408,7 +408,7 @@ class RegionCacheWarmerTest extends TestCase
         // The first range stores [100,300); the second answer splits it into
         // [100,200) and [200,300), so the original entry is superseded.
         $this->pdClient->method('scanRegions')->willReturnCallback(
-            fn (string $startKey): array => $startKey === '100'
+            fn(string $startKey): array => $startKey === '100'
                 ? [$this->region(1, '100', '300')]
                 : [$this->region(2, '100', '200'), $this->region(3, '200', '300')],
         );
@@ -429,7 +429,7 @@ class RegionCacheWarmerTest extends TestCase
         $this->cache->put($this->region(2, '200', '300'));
 
         $this->pdClient->method('getRegion')->willReturnCallback(
-            fn (string $key): RegionInfo => $key === '100'
+            fn(string $key): RegionInfo => $key === '100'
                 ? $this->region(1, '100', '200')
                 : $this->region(9, '100', '300'),
         );

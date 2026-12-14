@@ -454,7 +454,7 @@ class GrpcClientTest extends TestCase
         $this->assertFalse($this->isChannelClosed($channelB));
 
         $warnings = array_map(
-            static fn (array $record): string => $record['message'],
+            static fn(array $record): string => $record['message'],
             $logger->records(LogLevel::WARNING),
         );
         $this->assertContains(

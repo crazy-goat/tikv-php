@@ -15,7 +15,7 @@ of the file.
 - [Generated protobuf classes are never part of the stability promise (issue #734)](#generated-protobuf-classes-are-never-part-of-the-stability-promise-issue-734)
 - [The mutation score is enforced nightly, and it is a ratchet too (issue #363)](#the-mutation-score-is-enforced-nightly-and-it-is-a-ratchet-too-issue-363)
 - [`closeChannel()` forces a new connection; eviction does not (issue #717)](#closechannel-forces-a-new-connection-eviction-does-not-issue-717)
-- [Branch naming: `fix/<N>-<kebab-case>` (no `issue-` prefix)](#branch-naming-fixn-kebab-case-no-issue--prefix)
+- [Branch naming: `<type>/issue-<N>-<slug>`](#branch-naming-typeissue-n-slug)
 - [Commit style: `type: subject (#N)`](#commit-style-type-subject-n)
 - [Issues are tracked in version milestones; work proceeds bottom-up](#issues-are-tracked-in-version-milestones-work-proceeds-bottom-up)
 - [Default branch is `master`, direct commits forbidden](#default-branch-is-master-direct-commits-forbidden)
@@ -208,12 +208,15 @@ that rejection was about isolating two clients, a hazard that does not exist.
 Using it to replace a *known-broken* connection is a different question with
 the opposite answer.
 
-## Branch naming: `fix/<N>-<kebab-case>` (no `issue-` prefix)
+## Branch naming: `<type>/issue-<N>-<slug>`
 
-Feature branches use `fix/<NUMBER>-<short-description>` (preferred), or
-`feature/`, `docs/`, `refactor/` with the same shape. Unlike some projects,
-there is **no** `issue-` prefix. Examples: `fix/96-n-plus-one-pd-region-lookups`,
-`fix/104-pdclient-region-leader-fail-closed`.
+Feature branches are named `<type>/issue-<N>-<slug>`, where `<type>` is one
+of `fix`, `feat`, `docs`, `refactor`, `test`, `perf` or `chore`, `<N>` is the
+GitHub issue number and `<slug>` is a short kebab-case summary of the issue
+title. `bin/worktree.sh` creates the branch (and its worktree at
+`.worktrees/<repo>/issue-<N>`) in exactly this shape; see `docs/workflow.md`
+for the full process. Examples: `fix/issue-716-debuglogging-probelevel-emits-a-php-warn`,
+`docs/issue-622-fix-decisions-md-conventions-and-changelog-headers`.
 
 ## Commit style: `type: subject (#N)`
 
@@ -228,12 +231,13 @@ fix: deletePrefix() now rejects prefixes consisting entirely of 0xFF bytes (#105
 
 ## Issues are tracked in version milestones; work proceeds bottom-up
 
-Every issue belongs to a version milestone (`v0.4.0` … `v0.14.0` currently
-open; closed ones are released). The next issue to work on is always taken
-from the **lowest-version milestone that still has open issues** — higher
-versions are only started when every lower milestone is empty. Within a
-milestone, `severity:*` labels (critical > high > medium > low) decide the
-order, then bug over enhancement/documentation.
+Every issue belongs to a version milestone (closed milestones are released).
+The next issue to work on is always taken from the **lowest-version
+milestone that still has open issues** — higher versions are only started
+when every lower milestone is empty. Within a milestone,
+`priority:*` labels (critical > high > medium > low) decide the order
+(`bin/pick-issue.sh` scores them), then bug over enhancement/documentation.
+See `docs/workflow.md` for the full picking process.
 
 ## Default branch is `master`, direct commits forbidden
 
@@ -242,7 +246,7 @@ All work happens on feature branches; merges go through squash-merged PRs.
 ## PHPStan level 9, `declare(strict_types=1)` everywhere
 
 Static analysis runs at level 9 and every source file must declare strict
-types. PSR-12 + Slevomat coding standard (enforced by PHPCS).
+types. PSR-12 style (enforced by PHP-CS-Fixer, `@PER-CS2x0` plus strict-types, ordered-imports and trailing-comma rules; issue #624).
 
 ## The coverage floor is enforced, and it is a ratchet (issue #362)
 

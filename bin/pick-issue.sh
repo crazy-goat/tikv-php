@@ -130,22 +130,38 @@ else
 fi
 
 # ISO-8601 timestamp (GitHub: 2025-03-04T10:11:43Z) -> unix epoch seconds.
+# `-u` on both branches: the BSD format string takes the trailing Z as a
+# literal, so without -u the timestamp would be read in the LOCAL timezone
+# and the epoch would shift by the UTC offset (issue #659).
 iso_to_epoch() {
     if [ "$DATE_GNU" -eq 1 ]; then
-        date -d "$1" +%s 2>/dev/null
+        date -u -d "$1" +%s 2>/dev/null
     else
-        date -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
+        date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
     fi
 }
 
-# JSON-escape a string (backslash, double quote, newline, stray control
-# chars). Portable across GNU and BSD sed: newlines are parked on a
-# control char first, then rewritten to the literal two-char sequence \n.
+# JSON-escape a string: backslash, double quote, newline, tab and every
+# remaining C0 control character (as \u00XX; codes 30/31 are already
+# blanked to spaces by the tr below because they are field delimiters).
+# Portable across GNU and BSD
+# sed: newlines are parked on \001 first (so the control-char pass cannot
+# reach them), then rewritten to the literal two-char sequence \n. A
+# genuine \001 in the input is indistinguishable from a parked newline
+# and also becomes \n — the gh projection strips control bytes from text
+# fields upstream, so this is unreachable in practice (issue #660).
 json_escape() {
-    local soh
+    local soh tab code byte hex
     soh="$(printf '\001')"
+    tab="$(printf '\t')"
+    local -a ctrl=()
+    for code in 2 3 4 5 6 7 8 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+        byte="$(printf '%b' "\\$(printf '%03o' "$code")")"
+        hex="$(printf '\\\\u%04x' "$code")"
+        ctrl+=(-e "s/${byte}/${hex}/g")
+    done
     printf '%s' "$1" | tr '\n' '\001' | tr "$(printf '\037\036')" '  ' | \
-        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/${soh}/\\\\n/g"
+        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/${tab}/\\\\t/g" "${ctrl[@]}" -e "s/${soh}/\\\\n/g"
 }
 
 # Label membership test. $1 is the \x1f-joined label list of one issue,
@@ -511,8 +527,8 @@ main() {
     now_epoch="$(date +%s)"
     local scored="$TMP_DIR/scored.tsv"
     : >"$scored"
-    local number created_at comments labels_field
-    while IFS="$SEP" read -r number title created_at comments labels_field; do
+    local number title created_at comments labels_field
+    while IFS="$SEP" read -r number title created_at comments labels_field || [ -n "${number:-}" ]; do
         score_line "$number" "$title" "$labels_field" "$created_at" "$comments" "$now_epoch" >>"$scored"
     done <"$issues_file"
 

@@ -62,8 +62,7 @@ final class BatchCommandsMultiplexer
 
     public function __construct(
         private readonly BatchCommandsTransportInterface $transport,
-    ) {
-    }
+    ) {}
 
     /**
      * Multiplex the entries over the per-store streams.

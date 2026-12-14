@@ -706,7 +706,7 @@ final class ConnectionFactory
         }
 
         $names = array_map(
-            static fn (string $key): string => "'{$key}'",
+            static fn(string $key): string => "'{$key}'",
             $conflicts,
         );
 

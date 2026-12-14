@@ -197,7 +197,7 @@ class StoreHealthTrackerTest extends TestCase
             $threshold,
             $cooldownMs,
             $this->metrics,
-            static fn (): int => $clock->nowMs,
+            static fn(): int => $clock->nowMs,
             $failureWindowMs,
         );
     }

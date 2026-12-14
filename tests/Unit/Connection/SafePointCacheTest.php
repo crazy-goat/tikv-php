@@ -7,7 +7,6 @@ namespace CrazyGoat\TiKV\Tests\Unit\Connection;
 use CrazyGoat\TiKV\Client\Connection\SafePointCache;
 use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use PHPUnit\Framework\TestCase;
-use Psr\Log\NullLogger;
 
 final class SafePointCacheTest extends TestCase
 {
@@ -97,7 +96,7 @@ final class SafePointCacheTest extends TestCase
 
     public function testRejectsNegativeSafePoint(): void
     {
-        $cache = new SafePointCache(static fn (): int => -1, 30000);
+        $cache = new SafePointCache(static fn(): int => -1, 30000);
 
         $this->expectException(TiKvException::class);
         $this->expectExceptionMessage('invalid GC safe point');
@@ -108,7 +107,7 @@ final class SafePointCacheTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('refreshIntervalMs must be >= 1');
-        new SafePointCache(static fn (): int => 0, 0);
+        new SafePointCache(static fn(): int => 0, 0);
     }
 
     public function testDefaultRefreshIntervalIsThirtySeconds(): void
