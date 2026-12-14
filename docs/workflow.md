@@ -46,6 +46,10 @@ issues (`status:blocked`, `status:needs-info`) are ranked last.
   exits with code **3** and prints `RELEASE NEEDED`. Stop. Cut the release first
   (see [release-workflow.md](release-workflow.md)), then run the script again.
   Do not take issues from a higher milestone.
+- **Empty milestone:** when the lowest milestone has no issues at all (0 open,
+  0 closed), the script exits with code **4** and prints `MILESTONE EMPTY` —
+  there is nothing to release. Assign issues to it or close it, then run the
+  script again. In `--json` mode it emits `milestone_empty: true`.
 - **Detached runs:** launch the script through a 60-second watchdog, so a hang
   cannot outlive the session (issue #461):
   - Linux / GNU coreutils: `timeout 60 bin/pick-issue.sh …`

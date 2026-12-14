@@ -540,8 +540,11 @@ main() {
             message="$(printf 'Milestone %s (#%s) has no issues at all (0 open, 0 closed) — there is nothing to release and nothing to pick. Either assign issues to it, or close it:\n\n  1. Assign issues:  gh issue edit <N> --milestone %s\n  2. Or close it:     gh api --method PATCH repos/%s/milestones/%s -f state=closed\n  3. Re-run this script afterwards.\n\n%s' \
                 "$target_title" "$number" "$quoted_title" "$REPO" "$number" "$after")"
             if [ "$JSON_OUT" -eq 1 ]; then
+                local escaped_message escaped_title
+                escaped_message="$(json_escape "$message")"
+                escaped_title="$(json_escape "$target_title")"
                 printf '{\n  "milestone_empty": true,\n  "release_needed": false,\n  "message": "%s",\n  "milestone": {\n    "title": "%s",\n    "open_issues": 0,\n    "closed_issues": 0\n  }\n}\n' \
-                    "$(json_escape "$message")" "$(json_escape "$target_title")"
+                    "$escaped_message" "$escaped_title"
             else
                 echo "MILESTONE EMPTY — workflow stopped."
                 echo
@@ -553,8 +556,11 @@ main() {
         message="$(printf 'Milestone %s is complete (0 open issues left). STOP the workflow — cut the release:\n  1. Follow docs/release-workflow.md (CHANGELOG PR, annotated tag %s)\n  2. Close milestone %s\n  3. Re-run this script to pick the next milestone\n' \
             "$target_title" "$target_title" "$target_title")"
         if [ "$JSON_OUT" -eq 1 ]; then
+            local escaped_message escaped_title
+            escaped_message="$(json_escape "$message")"
+            escaped_title="$(json_escape "$target_title")"
             printf '{\n  "release_needed": true,\n  "message": "%s",\n  "milestone": {\n    "title": "%s",\n    "open_issues": 0,\n    "closed_issues": %s\n  }\n}\n' \
-                "$(json_escape "$message")" "$(json_escape "$target_title")" "$target_closed"
+                "$escaped_message" "$escaped_title" "$target_closed"
         else
             echo "RELEASE NEEDED — workflow stopped."
             echo
