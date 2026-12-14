@@ -464,7 +464,7 @@ final readonly class RetryExecutor
      */
     public function requireCurrentBudget(): RetryBudget
     {
-        if ($this->budget === null) {
+        if (!$this->budget instanceof \CrazyGoat\TiKV\Client\Retry\RetryBudget) {
             throw new \LogicException(
                 'RetryExecutor has no operation budget: call beginOperation() before dispatching fan-out work that reads the remaining deadline',
             );
