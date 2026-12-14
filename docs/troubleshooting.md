@@ -458,7 +458,7 @@ PdException: PD <Method> failed: unknown PD error (header error with empty messa
 `INVALID_VALUE`, `REGION_NOT_FOUND`, … — with an **empty payload**. Since
 issue #234 every PD response header is checked at one choke point, so the
 error is raised instead of read as a successful empty result. The exception
-carries `getErrorType()` (the raw `pdpb.ErrorType`),
+carries the `$errorType` property (the raw `pdpb.ErrorType`),
 `getErrorTypeName()` and `isNotLeader()`. The second message form is a typed
 error whose text is empty: still an error, and deliberately says so rather
 than reporting a blank reason.
@@ -468,7 +468,7 @@ bootstrapped, the endpoint answered is not the PD leader, or the request was
 malformed. Notably `scanRegions()` used to answer `[]` here, which made
 `deleteRange()` return successfully having deleted nothing.
 
-**Solution:** Inspect `getErrorType()` first. `isNotLeader()` means the
+**Solution:** Inspect `$errorType` first. `isNotLeader()` means the
 client already rotated to another configured endpoint and retried once per
 endpoint before this reached you — check that *all* configured PD endpoints
 are reachable and that the member list is consistent
@@ -920,6 +920,13 @@ work, fail the request. See
 ### Slow Operations
 
 **Symptom:** Operations taking >1 second
+
+RawKV has a built-in slow-operation log: set `options['slowLog']` in
+`RawKvClient::create()` (see [Slow Operation Logging](configuration.md#slow-operation-logging))
+and every operation slower than the configured threshold is logged with
+its duration — no manual timing needed. An invalid `slowLog` or `timeout`
+value fails `create()` with `InvalidArgumentException` instead of being
+silently ignored (issue #698).
 
 **Diagnosis:**
 

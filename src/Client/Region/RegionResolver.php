@@ -81,6 +81,12 @@ final readonly class RegionResolver
      * — answered with every region in the keyspace (1–2 MB of protobuf) when
      * the limit was left at 0. 128 keeps a page in the tens of kilobytes and
      * still re-resolves such a cluster in 79 round trips.
+     *
+     * The scan paths page the same RPC at 32
+     * ({@see RegionScanBatch::MAX_REGIONS}): batch resolution consumes
+     * every region of the envelope it asks for, while a scan stops at its
+     * row budget and would never read most of a 128-region page. See
+     * docs/helpers/decisions.md (issue #675).
      */
     private const SCAN_PAGE_SIZE = 128;
 
