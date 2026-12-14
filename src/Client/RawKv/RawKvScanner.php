@@ -176,9 +176,9 @@ final readonly class RawKvScanner
 
     /**
      * Page a `limit: 0` forward scan to completion, advancing the cursor past
-     * the last key of each full page (mirroring {@see ScanIterator}'s
-     * {@see KeyOrder::successor()} continuation) and stopping on the first
-     * short or empty page. Rows are buffered and guarded by
+     * the last key of each page (mirroring {@see ScanIterator}'s
+     * {@see KeyOrder::successor()} continuation) and stopping only on an
+     * empty page or a cursor at the end key (issue #911). Rows are buffered and guarded by
      * {@see RawKvScanner::$maxScanRows}.
      *
      * @return array<array{key: string, value: ?string}>
@@ -213,11 +213,18 @@ final readonly class RawKvScanner
                 $results[] = $row;
             }
 
-            if (count($page) < $this->scanPageSize) {
-                break;
-            }
-
+            // Issue #911: a short page is not proof of exhaustion — the
+            // server may return fewer rows than requested while data
+            // remains (the ScanIterator rule from #195). Only an empty
+            // page or a cursor at endKey ends the loop; the price is at
+            // most one extra round trip when the short page was last.
             $lastKey = $page[count($page) - 1]['key'];
+            if (KeyOrder::lt($lastKey, $cursor)) {
+                // Same non-advance guard as ScanIterator: without it a
+                // server re-answering the same page loops forever here
+                // (the successor cursor never moves past lastKey).
+                throw new TiKvException('Scan cursor did not advance; server returned non-monotonic keys');
+            }
             $cursor = KeyOrder::successor($lastKey);
 
             if ($endKey !== '' && KeyOrder::gte($cursor, $endKey)) {
@@ -378,7 +385,8 @@ final readonly class RawKvScanner
      *
      * `limit = 0` means "the whole range": the scan pages internally at
      * {@see RawKvScanner::$scanPageSize} rows per RPC, moving the descending upper
-     * bound down to the lowest key of each full page, and buffers every row
+     * bound down to the lowest key of each page until an empty page ends the
+     * loop (issue #911), and buffers every row
      * (issue #191). The buffer is capped by {@see RawKvScanner::$maxScanRows}; once
      * the buffered rows exceed it a {@see ScanLimitExceededException} is
      * thrown instead of silently truncating. Like the forward path, the cap
@@ -445,9 +453,10 @@ final readonly class RawKvScanner
     }
 
     /**
-     * Page a `limit: 0` reverse scan to completion. After a full page the
+     * Page a `limit: 0` reverse scan to completion. After each page the
      * exclusive upper bound becomes the page's lowest key, so the next page
-     * reads strictly below it (equal keys cannot repeat — keys are unique).
+     * reads strictly below it (equal keys cannot repeat — keys are unique);
+     * only an empty page or the no-progress guard ends the loop (issue #911).
      *
      * @return array<array{key: string, value: ?string}>
      */
@@ -489,10 +498,9 @@ final readonly class RawKvScanner
                 $results[] = $row;
             }
 
-            if (count($page) < $this->scanPageSize) {
-                break;
-            }
-
+            // Issue #911: a short page is not proof of exhaustion (the
+            // ScanIterator rule from #195); only an empty page or the
+            // no-progress guard below ends the loop.
             $lastKey = $page[count($page) - 1]['key'];
             if ($lastKey === '' || KeyOrder::gte($lastKey, $upper)) {
                 // Defensive: no forward progress would loop forever.

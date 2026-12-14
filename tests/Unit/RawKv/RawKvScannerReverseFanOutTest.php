@@ -223,7 +223,17 @@ final class RawKvScannerReverseFanOutTest extends TestCase
                 );
             },
         );
-        $this->grpc->expects($this->never())->method('call');
+        // Issue #911: after the fanned-out page the unbounded loop
+        // fetches one follow-up page (single segment, sequential path);
+        // its empty response ends the scan.
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                fn(string $address, string $service, string $method): object => match ($method) {
+                    'RawScan' => new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $result = $this->scanner()->reverseScan('z', 'a', 0, false);
 
@@ -355,8 +365,10 @@ final class RawKvScannerReverseFanOutTest extends TestCase
         );
 
         // The fan-out never uses the synchronous call path; the sequential
-        // fallback does, so assert it was exercised (not vacuous).
-        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+        // fallback does, so assert it was exercised (not vacuous). The
+        // third call is the follow-up page of issue #911 (empty response
+        // for start 'b'), which ends the unbounded loop.
+        $this->grpc->expects($this->exactly(3))->method('call')->willReturnCallback(
             function (
                 string $address,
                 string $service,
@@ -440,7 +452,9 @@ final class RawKvScannerReverseFanOutTest extends TestCase
 
         /** @var list<string> $syncStarts */
         $syncStarts = [];
-        $this->grpc->expects($this->exactly(3))->method('call')->willReturnCallback(
+        // Three fallback segments plus the follow-up page of issue
+        // #911 (start 'k', empty response) that ends the loop.
+        $this->grpc->expects($this->exactly(4))->method('call')->willReturnCallback(
             function (
                 string $address,
                 string $service,
@@ -465,7 +479,7 @@ final class RawKvScannerReverseFanOutTest extends TestCase
         // split continuation; the stale fan-out for [z, m) stopped at q.
         $this->assertSame(['x', 'p', 'k'], array_column($result, 'key'));
         $this->assertSame(['q', 'm'], $asyncStarts);
-        $this->assertSame(['q', 'z', 'm'], $syncStarts);
+        $this->assertSame(['q', 'z', 'm', 'k'], $syncStarts);
     }
 
     public function testReverseScanEmptyRangeSendsNoStoreRpc(): void

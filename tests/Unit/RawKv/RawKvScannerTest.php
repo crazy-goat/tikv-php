@@ -16,6 +16,7 @@ use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Exception\ScanLimitExceededException;
+use CrazyGoat\TiKV\Client\Exception\TiKvException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
@@ -549,9 +550,12 @@ class RawKvScannerTest extends TestCase
         $this->pdClient->method('scanRegions')->willReturn([$region]);
         $this->pdClient->method('getStore')->willReturn($this->defaultStore());
 
+        // Issue #911: the short second page no longer ends the scan;
+        // the empty third page does.
         $this->grpc->method('call')->willReturnOnConsecutiveCalls(
             $this->scanResponseWithKeys(['k0', 'k1', 'k2']),
             $this->scanResponseWithKeys(['k3', 'k4']),
+            new RawScanResponse(),
         );
 
         $result = $this->makeScanner(scanPageSize: 3)->scan('a', 'z', 0, false);
@@ -630,6 +634,7 @@ class RawKvScannerTest extends TestCase
         $this->grpc->method('call')->willReturnOnConsecutiveCalls(
             $this->scanResponseWithKeys(['p0', 'p1']),
             $this->scanResponseWithKeys(['p2']),
+            new RawScanResponse(),
         );
 
         $result = $this->makeScanner(scanPageSize: 2)->scanPrefix('p', 0, false);
@@ -648,6 +653,7 @@ class RawKvScannerTest extends TestCase
         $this->grpc->method('call')->willReturnOnConsecutiveCalls(
             $this->scanResponseWithKeys(['k0', 'k1', 'k2']),
             $this->scanResponseWithKeys(['k3', 'k4']),
+            new RawScanResponse(),
         );
 
         $result = $this->makeScanner(maxScanRows: 5, scanPageSize: 3)->scan('a', 'z', 0, false);
@@ -719,6 +725,76 @@ class RawKvScannerTest extends TestCase
         }
     }
 
+
+    /**
+     * Issue #911: a short page is not proof of exhaustion. The scan
+     * must continue past a short-then-full sequence and stop only on
+     * the empty page.
+     */
+    public function testScanLimitZeroContinuesPastShortPages(): void
+    {
+        $region = $this->defaultRegion('a', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->method('call')->willReturnOnConsecutiveCalls(
+            $this->scanResponseWithKeys(['k0']),
+            $this->scanResponseWithKeys(['k1', 'k2', 'k3']),
+            $this->scanResponseWithKeys(['k4']),
+            new RawScanResponse(),
+        );
+
+        $result = $this->makeScanner(scanPageSize: 3)->scan('a', 'z', 0, false);
+
+        $this->assertSame(['k0', 'k1', 'k2', 'k3', 'k4'], array_column($result, 'key'));
+    }
+
+    public function testReverseScanLimitZeroContinuesPastShortPages(): void
+    {
+        $region = $this->defaultRegion('a', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->method('call')->willReturnOnConsecutiveCalls(
+            $this->scanResponseWithKeys(['k4']),
+            $this->scanResponseWithKeys(['k3', 'k2', 'k1']),
+            $this->scanResponseWithKeys(['k0']),
+            new RawScanResponse(),
+        );
+
+        $result = $this->makeScanner(scanPageSize: 3)->reverseScan('z', 'a', 0, false);
+
+        $this->assertSame(['k4', 'k3', 'k2', 'k1', 'k0'], array_column($result, 'key'));
+    }
+
+    /**
+     * Issue #911: with the short-page exit gone, a server re-answering
+     * the same page must fail the cursor guard instead of looping.
+     */
+    public function testScanLimitZeroThrowsWhenCursorDoesNotAdvance(): void
+    {
+        $region = $this->defaultRegion('a', 'z');
+        $this->stubRegionLookup([$region]);
+        $this->regionCache->method('put');
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getStore')->willReturn($this->defaultStore());
+
+        $this->grpc->method('call')->willReturnOnConsecutiveCalls(
+            $this->scanResponseWithKeys(['k0', 'k1', 'k2']),
+            $this->scanResponseWithKeys(['k0', 'k1', 'k2']),
+        );
+
+        try {
+            $this->makeScanner(scanPageSize: 3)->scan('a', 'z', 0, false);
+            $this->fail('Expected the cursor guard to throw');
+        } catch (TiKvException $e) {
+            $this->assertStringContainsString('Scan cursor did not advance', $e->getMessage());
+        }
+    }
     public function testScanLimitExceedingMaxThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);

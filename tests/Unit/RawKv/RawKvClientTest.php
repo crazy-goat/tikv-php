@@ -1740,10 +1740,15 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
+        // Issue #911: only the empty page ends an unbounded scan, so
+        // the stub answers the follow-up page with an empty response.
+        $scanCalls = 0;
         $this->grpc->method('call')->willReturnCallback(
-            fn(string $addr, string $service, string $method): object => match ($method) {
-                'RawScan' => $response,
-                default => throw new \RuntimeException("Unexpected method: $method"),
+            function (string $addr, string $service, string $method) use ($response, &$scanCalls): object {
+                return match ($method) {
+                    'RawScan' => ++$scanCalls === 1 ? $response : new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -1777,7 +1782,9 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
-        $this->grpc->expects($this->once())
+        // Issue #911: the follow-up page (empty response) ends the scan.
+        $scanCalls = 0;
+        $this->grpc->expects($this->exactly(2))
             ->method('call')
             ->willReturnCallback(
                 function (
@@ -1785,12 +1792,16 @@ class RawKvClientTest extends TestCase
                     string $service,
                     string $method,
                     Message $request,
-                ) use ($response): RawScanResponse {
+                ) use ($response, &$scanCalls): RawScanResponse {
                     $this->assertInstanceOf(RawScanRequest::class, $request);
-                    $this->assertSame('a', $request->getStartKey());
-                    $this->assertSame('', $request->getEndKey());
+                    if (++$scanCalls === 1) {
+                        $this->assertSame('a', $request->getStartKey());
+                        $this->assertSame('', $request->getEndKey());
 
-                    return $response;
+                        return $response;
+                    }
+
+                    return new RawScanResponse();
                 },
             );
 
@@ -1840,10 +1851,13 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
+        $scanCalls = 0;
         $this->grpc->method('call')->willReturnCallback(
-            fn(string $addr, string $service, string $method): object => match ($method) {
-                'RawScan' => $response,
-                default => throw new \RuntimeException("Unexpected method: $method"),
+            function (string $addr, string $service, string $method) use ($response, &$scanCalls): object {
+                return match ($method) {
+                    'RawScan' => ++$scanCalls === 1 ? $response : new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -1868,10 +1882,13 @@ class RawKvClientTest extends TestCase
         $response = new RawScanResponse();
         $response->setKvs([$pair]);
 
+        $scanCalls = 0;
         $this->grpc->method('call')->willReturnCallback(
-            fn(string $addr, string $service, string $method): object => match ($method) {
-                'RawScan' => $response,
-                default => throw new \RuntimeException("Unexpected method: $method"),
+            function (string $addr, string $service, string $method) use ($response, &$scanCalls): object {
+                return match ($method) {
+                    'RawScan' => ++$scanCalls === 1 ? $response : new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                };
             },
         );
 
@@ -2100,7 +2117,16 @@ class RawKvClientTest extends TestCase
                 },
             );
 
-        $this->grpc->expects($this->never())->method('call');
+        // Issue #911: the follow-up page runs the sequential path and
+        // its empty response ends the scan.
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawScan' => new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $result = $this->client->reverseScan('z', '');
 
@@ -2553,7 +2579,10 @@ class RawKvClientTest extends TestCase
         /** @var list<string> $events */
         $events = [];
         $responses = [$response1, $response2];
-        $this->grpc->expects($this->exactly(2))->method('callAsync')->willReturnCallback(
+        // Issue #911: the follow-up page (empty responses once the
+        // queue is drained) ends the unbounded loop — the stubbed
+        // region chain still yields both regions, so two more sends.
+        $this->grpc->expects($this->exactly(4))->method('callAsync')->willReturnCallback(
             function () use (&$responses, &$events): GrpcFuture {
                 $events[] = 'dispatch';
 
@@ -2565,8 +2594,9 @@ class RawKvClientTest extends TestCase
 
         $this->assertSame(['k1', 'k2'], array_column($result, 'key'));
         // Both RawScan sends are issued (dispatch) before either response is
-        // awaited, and the results are concatenated in region order.
-        $this->assertSame(['dispatch', 'dispatch', 'wait', 'wait'], $events);
+        // awaited, and the results are concatenated in region order. The
+        // follow-up page of issue #911 fans out the same way and waits.
+        $this->assertSame(['dispatch', 'dispatch', 'wait', 'wait', 'dispatch', 'dispatch', 'wait', 'wait'], $events);
     }
 
     public function testUnboundedScanFallsBackToSequentialOnRegionError(): void
@@ -2930,7 +2960,8 @@ class RawKvClientTest extends TestCase
         // The cursor then advances past region 2's last key, so page 2 again
         // spans two segments (the remainder of region 2, then region 3):
         // region 2 yields nothing and region 3 yields the final row, a short
-        // page that stops the scan. Both pages exercise the parallel branch.
+        // page. Both pages exercise the parallel branch; the empty
+        // follow-up page (issue #911) then ends the scan.
         /** @var list<RawScanRequest> $requests */
         $requests = [];
         $this->grpc->method('callAsync')->willReturnCallback(
@@ -2953,6 +2984,17 @@ class RawKvClientTest extends TestCase
                 return $this->okFuture($response);
             },
         );
+
+        // Issue #911 follow-up page: only region 3's remainder is left,
+        // so the scan takes the sequential path; answer it empty.
+        $this->grpc->expects($this->once())
+            ->method('call')
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawScan' => new RawScanResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $result = $client->scan('a', 'z', 0, false);
 
@@ -3321,8 +3363,9 @@ class RawKvClientTest extends TestCase
             ['a1', 'm1', 'q1', 's1', 't1'],
             array_column($result, 'key'),
         );
-        // The fallback re-scans the page sequentially from the first segment.
-        $this->assertSame(['a', 'm', 'q', 't'], $syncStarts);
+        // The fallback re-scans the page sequentially from the first segment;
+        // issue #911 adds one follow-up page past the last row.
+        $this->assertSame(['a', 'm', 'q', 't', 't1' . "\x00"], $syncStarts);
     }
 
     public function testParallelScanFallsBackSequentiallyOnPerPairKeyError(): void
@@ -3381,7 +3424,8 @@ class RawKvClientTest extends TestCase
 
         /** @var list<string> $syncStarts */
         $syncStarts = [];
-        $this->grpc->expects($this->exactly(2))->method('call')->willReturnCallback(
+        // Two fallback segments plus the issue #911 follow-up page.
+        $this->grpc->expects($this->exactly(3))->method('call')->willReturnCallback(
             function (string $address, string $service, string $method, Message $request) use (&$syncStarts): Message {
                 /** @var RawScanRequest $request */
                 $syncStarts[] = $request->getStartKey();
@@ -3397,7 +3441,7 @@ class RawKvClientTest extends TestCase
         $result = $this->client->scan('a', 'z', 0, false);
 
         $this->assertSame(['a1', 'm1'], array_column($result, 'key'));
-        $this->assertSame(['a', 'm'], $syncStarts);
+        $this->assertSame(['a', 'm', 'm1' . "\x00"], $syncStarts);
     }
     // ========================================================================
     // compareAndSwap()
