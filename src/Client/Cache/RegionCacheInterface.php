@@ -129,6 +129,24 @@ interface RegionCacheInterface
     public function invalidate(int $regionId, string $reason = 'region_error'): void;
 
     /**
+     * Invalidate every cached region whose leader is on $storeId and
+     * return the invalidated region IDs (issue #913).
+     *
+     * The leader test is leader-aware, exactly like {@see self::getById()}:
+     * a `switchLeader()` applied since the entry was stored counts.
+     * Implementations must not materialise every cached region to answer
+     * this — the caller (store-health demotion) runs it while a store is
+     * already down; the production cache scans its entry map with plain
+     * integer compares instead of building a RegionInfo per entry.
+     *
+     * $reason names the caller for the regionInvalidated() metric, as
+     * in {@see self::invalidate()}; it fires once per removed region.
+     *
+     * @return list<int>
+     */
+    public function invalidateLeaderRegions(int $storeId, string $reason = 'store_unhealthy'): array;
+
+    /**
      * Switch the leader of a cached region to the peer with the given store ID.
      *
      * Returns true if the peer was found and the leader was switched.

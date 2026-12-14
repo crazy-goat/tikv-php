@@ -205,6 +205,40 @@ class RegionCacheTest extends TestCase
         $this->assertSame(30, $byId->leaderPeerId);
         $this->assertEquals($byKey, $byId, 'both lookups must answer the same region');
     }
+    /**
+     * Issue #913: demotion drops only the target store's leader regions
+     * through the cache seam, leader-aware (a switchLeader() counts),
+     * without touching other stores' regions.
+     */
+    public function testInvalidateLeaderRegionsDropsOnlyTheTargetStoreRegions(): void
+    {
+        $cache = new RegionCache();
+        $cache->put($this->makeRegionWithPeers(1, 'a', 'b'));
+        $cache->put($this->makeRegionWithPeers(2, 'b', 'c'));
+        $cache->put(new RegionInfo(
+            regionId: 3,
+            leaderPeerId: 30,
+            leaderStoreId: 2,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'c',
+            endKey: 'd',
+        ));
+
+        // Region 2 moves from store 1 to store 3 after being stored.
+        $this->assertTrue($cache->switchLeader(2, 3));
+
+        $this->assertSame([], $cache->invalidateLeaderRegions(99));
+
+        $this->assertSame([1], $cache->invalidateLeaderRegions(1));
+        $this->assertNull($cache->getById(1));
+        $this->assertSame(3, $cache->getById(2)?->leaderStoreId);
+        $this->assertNotNull($cache->getById(3));
+
+        $this->assertSame([2], $cache->invalidateLeaderRegions(3));
+        $this->assertNull($cache->getById(2));
+        $this->assertNotNull($cache->getById(3));
+    }
 
     /**
      * "The cache holds this region" has to mean the same thing to a probe and

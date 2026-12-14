@@ -709,19 +709,11 @@ final readonly class RegionResolver
             return;
         }
 
-        $invalidatedRegionCount = 0;
-        $invalidatedRegionIdSample = [];
-        foreach ($this->regionCache->getCachedRegions() as $region) {
-            if ($region->leaderStoreId !== $storeId) {
-                continue;
-            }
-
-            $this->regionCache->invalidate($region->regionId, 'store_unhealthy');
-            $invalidatedRegionCount++;
-            if (count($invalidatedRegionIdSample) < self::LOG_REGION_SAMPLE_SIZE) {
-                $invalidatedRegionIdSample[] = $region->regionId;
-            }
-        }
+        // Issue #913: the cache drops its own leader regions behind a
+        // narrow seam instead of materialising every cached region here.
+        $invalidatedRegionIds = $this->regionCache->invalidateLeaderRegions($storeId, 'store_unhealthy');
+        $invalidatedRegionCount = count($invalidatedRegionIds);
+        $invalidatedRegionIdSample = array_slice($invalidatedRegionIds, 0, self::LOG_REGION_SAMPLE_SIZE);
 
         $this->logger->warning('Store marked unhealthy, invalidated its leader regions', [
             'storeId' => $storeId,

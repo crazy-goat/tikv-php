@@ -440,6 +440,32 @@ class RegionCache implements RegionCacheInterface
         }
     }
 
+    /**
+     * Issue #913: store-health demotion used to walk getCachedRegions()
+     * and materialise a RegionInfo for every entry (up to the 10000-entry
+     * cap) to find one store's regions. This scans the entry map with
+     * plain leader compares — no DTO materialisation — over a snapshot
+     * of the keys, because invalidate() mutates the map while we walk.
+     *
+     * @return list<int>
+     */
+    public function invalidateLeaderRegions(int $storeId, string $reason = 'store_unhealthy'): array
+    {
+        $invalidated = [];
+        foreach (array_keys($this->entriesById) as $regionId) {
+            // The snapshot key always resolves: the only removal during
+            // this walk is invalidate() of the very entry just checked.
+            $entry = $this->entriesById[$regionId];
+            if ($entry->getLeaderStoreId() !== $storeId) {
+                continue;
+            }
+            $this->invalidate($regionId, $reason);
+            $invalidated[] = $regionId;
+        }
+
+        return $invalidated;
+    }
+
     public function switchLeader(int $regionId, int $leaderStoreId): bool
     {
         $entry = $this->entriesById[$regionId] ?? null;
