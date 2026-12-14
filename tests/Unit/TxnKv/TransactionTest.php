@@ -1627,6 +1627,45 @@ class TransactionTest extends TestCase
         $this->assertSame(['KvScan', 'KvCheckTxnStatus'], $methods);
     }
 
+    /**
+     * Issue #850: a reversed transactional scan range is rejected before
+     * any PD or store RPC, like the RawKV scanners.
+     */
+    public function testScanRejectsReversedRangeWithoutAnyRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+
+        try {
+            $txn->scan('z', 'a');
+            $this->fail('Expected InvalidArgumentException for a reversed scan range');
+        } catch (\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException $e) {
+            $this->assertStringContainsString('start key must not sort after end key', $e->getMessage());
+        }
+    }
+    /**
+     * Issue #850 (review): the order guard runs before the pessimistic
+     * timestamp RPC too, not only before the scan RPCs.
+     */
+    public function testPessimisticScanRejectsReversedRangeBeforeTimestampRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('getTimestamp');
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->grpc->expects($this->never())->method('call');
+
+        $txn = $this->createTransaction(['pessimistic' => true]);
+
+        try {
+            $txn->scan('z', 'a');
+            $this->fail('Expected InvalidArgumentException for a reversed scan range');
+        } catch (\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException $e) {
+            $this->assertStringContainsString('start key must not sort after end key', $e->getMessage());
+        }
+    }
+
     public function testScanWithLimitZeroUsesMaxScanLimit(): void
     {
         $region = $this->makeRegion(1, '', '');
@@ -5611,6 +5650,48 @@ class TransactionTest extends TestCase
         $this->assertNotNull($batchContext);
         $this->assertSame(1, $pessimisticContext->getPriority());
         $this->assertSame(1, $batchContext->getPriority());
+    }
+
+    public function testPriorityIsCarriedOnHeartbeatContext(): void
+    {
+        // The last unpinned transactional path (issue #669): the heartbeat
+        // builds its Context through TwoPhaseCommitter::buildContext(), so
+        // it must carry the transaction priority like every other RPC.
+        $this->stubRegionAndStore();
+
+        $heartbeatResponse = new \CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatResponse();
+        $heartbeatResponse->setLockTtl(15000);
+
+        $capturedRequest = null;
+        $this->grpc->method('call')
+            ->willReturnCallback(
+                function (
+                    string $addr,
+                    string $svc,
+                    string $method,
+                    mixed $request,
+                ) use (
+                    &$capturedRequest,
+                    $heartbeatResponse
+                ): object {
+                    if ($method === 'KvTxnHeartBeat') {
+                        $capturedRequest = $request;
+                    }
+                    return match ($method) {
+                        'KvTxnHeartBeat' => $heartbeatResponse,
+                        default => throw new \RuntimeException("Unexpected method: $method"),
+                    };
+                },
+            );
+
+        $txn = $this->createTransaction(['pessimistic' => false, 'priority' => CommandPri::High]);
+        $txn->set('key1', 'value1');
+        $txn->heartbeat(10000);
+
+        $this->assertInstanceOf(\CrazyGoat\Proto\Kvrpcpb\TxnHeartBeatRequest::class, $capturedRequest);
+        $context = $capturedRequest->getContext();
+        $this->assertNotNull($context);
+        $this->assertSame(CommandPri::High, $context->getPriority(), 'priority missing on TxnHeartBeat');
     }
 
     public function testRollbackWithNumericPrimaryKeySendsStringKeys(): void

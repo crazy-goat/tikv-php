@@ -1281,21 +1281,28 @@ should not be "simplified" away:
    regions it can consume. Do not "simplify" this by asking PD for the region
    *above* the upper bound: that region does not exist when the upper bound
    sits exactly on a region boundary, which is the common case. A merge
-   between two descending batches is handled by
-   `RegionScanBatch::trimEndToCursor()`.
+   between two descending batches is handled by queueing segments clipped
+   to the reverse cursor (issue #673).
 
 Two smaller rules the same fix settled:
 
 - **The batch cursor is the last region's end key, and a region that starts
-  below it is trimmed to it.** A *split* between two `ScanRegions` calls is
-  harmless (the regions tile the keyspace and the half-open bounds mean the
-  next batch starts at the next region's start), but a *merge* produces a
-  region that spans the cursor — the part below it was read already and must
-  not be read twice, so the region is trimmed to the cursor
-  (`RegionScanBatch::trimToCursor()`). The trimmed region is a copy; the
-  original is what the region cache holds. The descending walk has the mirror
-  rule: a merged region that extends above the reverse cursor is clamped to
-  it (`RegionScanBatch::trimEndToCursor()`, issue #198).
+  below it is clipped to it at the call site.** A *split* between two
+  `ScanRegions` calls is harmless (the regions tile the keyspace and the
+  half-open bounds mean the next batch starts at the next region's start),
+  but a *merge* produces a region that spans the cursor — the part below it
+  was read already and must not be read twice, so each batch is clipped
+  forward from its own cursor and regions lying entirely below the cursor
+  are dropped (`RegionScanBatch::dropFullyBelowCursor()`). Every
+  `RegionInfo` keeps its real bounds (issue #673 replaced the earlier
+  doctored-copy trimming). The descending walk has the mirror rule: the
+  segments it queues are clamped to the reverse cursor the scan already
+  reached.
+
+  **Erratum (#673):** this entry originally described the trimmed *copies*
+  (`RegionScanBatch::trimToCursor()` / `trimEndToCursor()`, issue #198).
+  Those helpers are gone; the read ranges they produced are now produced
+  by clipping at the call sites.
 - **The unbounded `array_push($results, ...$rows)` spreads are gone.** They
   pushed up to 10 240 elements onto the VM stack per region; a foreach append
   costs nothing and reads the same.

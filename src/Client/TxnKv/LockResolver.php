@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Kvrpcpb\CheckSecondaryLocksRequest;
 use CrazyGoat\Proto\Kvrpcpb\CheckSecondaryLocksResponse;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusRequest;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
+use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\Context;
 use CrazyGoat\Proto\Kvrpcpb\LockInfo;
 use CrazyGoat\Proto\Kvrpcpb\ResolveLockRequest;
@@ -92,6 +93,12 @@ final readonly class LockResolver
          * Context.
          */
         private ResolvedLockTracker $resolvedLocks = new ResolvedLockTracker(),
+        /**
+         * CommandPri carried on every lock-resolution Context (issue #668).
+         * Defaults to Normal so lock resolution triggered outside a
+         * transaction keeps the historical behaviour.
+         */
+        private int $priority = CommandPri::Normal,
     ) {
         $this->debugEnabled = DebugLogging::handlesDebug($logger);
     }
@@ -501,6 +508,7 @@ final readonly class LockResolver
         $request = new CheckTxnStatusRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
         ));
@@ -647,6 +655,7 @@ final readonly class LockResolver
             $request = new CheckSecondaryLocksRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
             ));
@@ -762,6 +771,7 @@ final readonly class LockResolver
             $request = new ResolveLockRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
             ));
@@ -826,6 +836,7 @@ final readonly class LockResolver
             $request = new ResolveLockRequest();
             $request->setContext(RegionContextFactory::fromRegionInfo(
                 $region,
+                priority: $this->priority,
                 requestContext: $this->requestContext,
                 resourceControl: $this->resourceControl,
             ));
@@ -893,6 +904,7 @@ final readonly class LockResolver
         $request = new ResolveLockRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
         ));
@@ -945,6 +957,7 @@ final readonly class LockResolver
         $request = new ResolveLockRequest();
         $request->setContext(RegionContextFactory::fromRegionInfo(
             $region,
+            priority: $this->priority,
             requestContext: $this->requestContext,
             resourceControl: $this->resourceControl,
         ));

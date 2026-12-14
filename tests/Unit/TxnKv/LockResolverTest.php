@@ -10,6 +10,7 @@ use CrazyGoat\Proto\Errorpb\RegionNotFound;
 use CrazyGoat\Proto\Kvrpcpb\Action;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusRequest;
 use CrazyGoat\Proto\Kvrpcpb\CheckTxnStatusResponse;
+use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\Proto\Kvrpcpb\KeyError;
 use CrazyGoat\Proto\Kvrpcpb\LockInfo;
 use CrazyGoat\Proto\Kvrpcpb\ResolveLockRequest;
@@ -113,6 +114,7 @@ class LockResolverTest extends TestCase
         ?InMemoryMetrics $metrics = null,
         ?TraceEventInterface $tracer = null,
         ?LoggerInterface $logger = null,
+        int $priority = CommandPri::Normal,
     ): LockResolver {
         $regionResolver = new RegionResolver($this->pdClient, $this->regionCache);
 
@@ -132,6 +134,7 @@ class LockResolverTest extends TestCase
             logger: $logger ?? $this->logger,
             metrics: $metrics ?? new InMemoryMetrics(),
             tracer: $tracer ?? new InMemoryTracer(),
+            priority: $priority,
         );
     }
 
@@ -340,6 +343,30 @@ class LockResolverTest extends TestCase
         $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
     }
 
+    public function testLockResolutionCarriesTheTransactionPriority(): void
+    {
+        // Issue #668: the lock-resolution RPCs must carry the transaction
+        // priority instead of always Normal.
+        $this->regionCache->method('getByKey')->willReturn($this->region);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->mockGrpcCallsAndCaptureResolve($this->makeCheckTxnStatusResponse(commitVersion: 1));
+
+        $resolver = $this->createResolver(priority: CommandPri::High);
+        $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
+
+        $this->assertNotEmpty($this->checkTxnStatusRequests);
+        foreach ($this->checkTxnStatusRequests as $request) {
+            $context = $request->getContext();
+            $this->assertNotNull($context);
+            $this->assertSame(CommandPri::High, $context->getPriority(), 'priority missing on KvCheckTxnStatus');
+        }
+        $this->assertNotEmpty($this->resolveLockRequests);
+        foreach ($this->resolveLockRequests as $request) {
+            $context = $request->getContext();
+            $this->assertNotNull($context);
+            $this->assertSame(CommandPri::High, $context->getPriority(), 'priority missing on KvResolveLock');
+        }
+    }
     public function testGetRegionInfoFetchesFromPdOnCacheMiss(): void
     {
         $putCalled = false;
