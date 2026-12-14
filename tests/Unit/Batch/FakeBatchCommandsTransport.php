@@ -22,6 +22,9 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
 
     public bool $closed = false;
 
+    /** Artificial round-trip latency in milliseconds (issue #855 deadline tests). */
+    public int $delayMs = 0;
+
     public function close(): void
     {
         $this->closed = true;
@@ -45,6 +48,10 @@ final class FakeBatchCommandsTransport implements BatchCommandsTransportInterfac
     ): array {
         if ($this->throwOnCall instanceof \Throwable) {
             throw $this->throwOnCall;
+        }
+
+        if ($this->delayMs > 0) {
+            usleep($this->delayMs * 1000);
         }
 
         $keysByRequest = [];
