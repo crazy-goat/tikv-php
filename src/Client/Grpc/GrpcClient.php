@@ -174,12 +174,21 @@ final class GrpcClient implements GrpcClientInterface
 
     /**
      * Whether keepalive pings may be sent while no call is in flight
-     * (grpc.keepalive_permit_without_calls). True by default: without it the
-     * ping only runs during an RPC, which is exactly when the connection is
-     * demonstrably alive, so idle NAT/firewall-dropped flows go undetected.
+     * (grpc.keepalive_permit_without_calls). False by default (issue
+     * #909): the servers enforce ping-abuse policies against idle
+     * pingers — PD's Go server allows one idle ping per two hours and
+     * answers `too_many_pings` GOAWAY after two strikes, TiKV's C-core
+     * server likewise refuses frequent pings without data — so the old
+     * default (ping every 10 s while idle) got long-idle connections
+     * disconnected by the server. Pings during a call are unaffected
+     * and still detect a dead flow mid-call; a flow that died while
+     * idle is detected by the next call, which fails and reconnects.
+     * Set this to true only together with matching server-side
+     * overrides (`grpc` enforcement policy on PD; the C-core
+     * minimum-ping-interval channel/server arguments on TiKV).
+     * See docs/configuration.md.
      */
-    public const DEFAULT_KEEPALIVE_PERMIT_WITHOUT_CALLS = true;
-
+    public const DEFAULT_KEEPALIVE_PERMIT_WITHOUT_CALLS = false;
     /**
      * Outgoing message compression (grpc.default_compression_algorithm).
      * Off by default, matching the gRPC core's own default.
@@ -259,12 +268,14 @@ final class GrpcClient implements GrpcClientInterface
      * @param int $maxSendMessageBytes grpc.max_send_message_length channel argument in bytes
      *                                 (default 64 MB).
      * @param int $keepaliveTimeMs grpc.keepalive_time_ms channel argument (default 10 s) —
-     *                             how often to ping an idle connection so NAT/firewall-dropped
-     *                             flows are detected instead of silently dead.
+     *                             how often to ping while a call is in flight, so a flow
+     *                             that dies mid-call is detected instead of silently dead.
      * @param int $keepaliveTimeoutMs grpc.keepalive_timeout_ms channel argument (default 3 s).
      * @param bool $keepalivePermitWithoutCalls grpc.keepalive_permit_without_calls channel
-     *                             argument (default true) — whether pings may be sent while no
-     *                             call is in flight.
+     *                             argument (default false, issue #909) — whether pings may be
+     *                             sent while no call is in flight. False by default because
+     *                             the servers disconnect frequent idle pingers (ping-abuse
+     *                             policies); see {@see self::DEFAULT_KEEPALIVE_PERMIT_WITHOUT_CALLS}.
      * @param string $compression grpc.default_compression_algorithm channel argument: one of
      *                            {@see self::COMPRESSION_NONE} (default, no arg is emitted),
      *                            {@see self::COMPRESSION_GZIP} or {@see self::COMPRESSION_DEFLATE}.

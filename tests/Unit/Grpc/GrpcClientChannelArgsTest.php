@@ -31,7 +31,9 @@ class GrpcClientChannelArgsTest extends TestCase
 
         $this->assertSame(10000, $args['grpc.keepalive_time_ms']);
         $this->assertSame(3000, $args['grpc.keepalive_timeout_ms']);
-        $this->assertSame(1, $args['grpc.keepalive_permit_without_calls']);
+        // Issue #909: idle pings are off by default — the servers'
+        // ping-abuse policies disconnect connections pinged while idle.
+        $this->assertSame(0, $args['grpc.keepalive_permit_without_calls']);
         $this->assertSame(0, $args['grpc.http2.max_pings_without_data']);
     }
 
@@ -42,6 +44,7 @@ class GrpcClientChannelArgsTest extends TestCase
             maxSendMessageBytes: 16 * 1024 * 1024,
             keepaliveTimeMs: 5000,
             keepaliveTimeoutMs: 1000,
+            keepalivePermitWithoutCalls: true,
         );
 
         $args = $this->channelArgsOf($client);
@@ -50,6 +53,7 @@ class GrpcClientChannelArgsTest extends TestCase
         $this->assertSame(16 * 1024 * 1024, $args['grpc.max_send_message_length']);
         $this->assertSame(5000, $args['grpc.keepalive_time_ms']);
         $this->assertSame(1000, $args['grpc.keepalive_timeout_ms']);
+        $this->assertSame(1, $args['grpc.keepalive_permit_without_calls']);
     }
 
     public function testCompressionIsOffByDefault(): void

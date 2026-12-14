@@ -252,24 +252,28 @@ class ConnectionFactoryTest extends TestCase
         );
     }
 
-    public function testGrpcKeepaliveWithoutCallsDefaultsToTrue(): void
+    /**
+     * Issue #909: idle keepalive pings are off by default because the
+     * servers enforce ping-abuse policies against idle pingers.
+     */
+    public function testGrpcKeepaliveWithoutCallsDefaultsToFalse(): void
     {
         $grpc = $this->grpcFromFactory(['127.0.0.1:2379']);
 
-        $this->assertTrue($this->grpcBoolProperty($grpc, 'keepalivePermitWithoutCalls'));
+        $this->assertFalse($this->grpcBoolProperty($grpc, 'keepalivePermitWithoutCalls'));
     }
 
     public function testGrpcCompressionAndWindowOptionsThreadedThroughToGrpcClient(): void
     {
         $grpc = $this->grpcFromFactory(['127.0.0.1:2379'], [
             'grpc' => [
-                'keepalivePermitWithoutCalls' => false,
+                'keepalivePermitWithoutCalls' => true,
                 'compression' => GrpcClient::COMPRESSION_GZIP,
                 'initialWindowSizeBytes' => 1 << 27,
             ],
         ]);
 
-        $this->assertFalse($this->grpcBoolProperty($grpc, 'keepalivePermitWithoutCalls'));
+        $this->assertTrue($this->grpcBoolProperty($grpc, 'keepalivePermitWithoutCalls'));
         $this->assertSame(GrpcClient::COMPRESSION_GZIP, $this->grpcStringProperty($grpc, 'compression'));
         $this->assertSame(1 << 27, $this->grpcProperty($grpc, 'initialWindowSizeBytes'));
     }
