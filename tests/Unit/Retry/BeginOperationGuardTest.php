@@ -53,8 +53,16 @@ final class BeginOperationGuardTest extends TestCase
 
     /**
      * Reviewed helpers that dispatch through an executor the caller already
-     * bounded with beginOperation(). Adding a method here is the explicit
-     * decision that it must never start (or reset) a budget itself.
+     * bounded with beginOperation() — directly as a parameter, or, for
+     * RawKvBatch::executeFallbackCapped(), through the begun executor the
+     * entry method captured in its dispatch closures. Adding a method here
+     * is the explicit decision that it must never start (or reset) a budget
+     * itself.
+     *
+     * One named exception: RawKvScanner::batchScanByRegion() dispatches
+     * through a send no RetryExecutor owns (its comment says so); its
+     * caller batchScan() falls back to batchScanPerRange(), which begins
+     * the budget. Deliberate disjoint-path exception, not a begun helper.
      *
      * @var array<string, list<string>>
      */
@@ -77,11 +85,12 @@ final class BeginOperationGuardTest extends TestCase
             'batchPutWithRetry',
             'batchDeleteWithRetry',
         ],
-        'RawKv/RawKvRangeOps.php' => [],
+        'RawKv/RawKvRangeOps.php' => ['deleteRangeWithRetry', 'checksumWithRetry'],
         'TxnKv/TxnReader.php' => [
             'executeScanForRegion',
             'executeReverseScanForRegion',
             'batchGetFromTiKV',
+            'batchGetForRegionWithRetry',
         ],
         'TxnKv/TwoPhaseCommitter.php' => [
             'commitKeys',
@@ -89,12 +98,13 @@ final class BeginOperationGuardTest extends TestCase
             'pessimisticRollbackAll',
             'prewriteWithRetry',
             'commitWithRetry',
-            'rollbackWithRetry',
+            'batchRollbackWithRetry',
+            'pessimisticRollbackWithRetry',
         ],
     ];
 
     /** Dispatch shapes that spend retry budget. */
-    private const DISPATCH_TOKENS = ['->execute(', 'executeParallel(', 'executeParallelCapped('];
+    private const DISPATCH_TOKENS = ['->execute(', 'executeParallel(', 'executeParallelCapped(', 'fromRetryableDispatch('];
 
     public function testEveryRegisteredEntryPointBeginsTheOperationBudget(): void
     {
@@ -127,16 +137,19 @@ final class BeginOperationGuardTest extends TestCase
         $violations = [];
         foreach (self::FANOUT_FILES as $file) {
             foreach ($this->methodsOf($file) as $method => $body) {
-                if ($this->firstDispatchPos($body) === null) {
-                    continue;
-                }
-                if (str_contains($body, 'beginOperation()')) {
+                $firstDispatch = $this->firstDispatchPos($body);
+                if ($firstDispatch === null) {
                     continue;
                 }
                 if (in_array($method, self::HELPERS[$file], true)) {
                     continue;
                 }
-                $violations[] = "$file::$method dispatches through execute()/executeParallel* without beginOperation() and is not on the reviewed helper allowlist";
+                $beginPos = strpos($body, 'beginOperation()');
+                if ($beginPos === false) {
+                    $violations[] = "$file::$method dispatches through execute()/executeParallel* without beginOperation() and is not on the reviewed helper allowlist";
+                } elseif ($beginPos > $firstDispatch) {
+                    $violations[] = "$file::$method dispatches before its beginOperation() call";
+                }
             }
         }
 
@@ -151,7 +164,11 @@ final class BeginOperationGuardTest extends TestCase
         return [
             'begun executor dispatch is fine' => ['$e = $e->beginOperation(); $e->execute($k, $op);', true],
             'fan-out dispatch after begin is fine' => ['$e = $e->beginOperation(); executeParallelCapped($calls, 2, 1000);', true],
+            'retryable dispatch after begin is fine' => ['$e = $e->beginOperation(); CheckedGrpcFuture::fromRetryableDispatch($op, $e);', true],
             'bare execute is a violation' => ['$e->execute($k, $op);', false],
+            'bare parallel fan-out is a violation' => ['executeParallel($calls, 1000);', false],
+            'bare retryable dispatch is a violation' => ['CheckedGrpcFuture::fromRetryableDispatch($op, $e);', false],
+            'dispatch before begin is a violation' => ['$e->execute($k, $op); $e = $e->beginOperation();', false],
             'no dispatch is fine' => ['return $key;', true],
         ];
     }
@@ -159,8 +176,10 @@ final class BeginOperationGuardTest extends TestCase
     #[DataProvider('dispatchBodyProvider')]
     public function testDispatchDetection(string $body, bool $expectedClean): void
     {
-        $isEntry = str_contains($body, 'beginOperation()');
-        $clean = $isEntry || $this->firstDispatchPos($body) === null;
+        $dispatchPos = $this->firstDispatchPos($body);
+        $beginPos = strpos($body, 'beginOperation()');
+        $clean = $dispatchPos === null
+            || ($beginPos !== false && $beginPos < $dispatchPos);
         self::assertSame($expectedClean, $clean);
     }
 
