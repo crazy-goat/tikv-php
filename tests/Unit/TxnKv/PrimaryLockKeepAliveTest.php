@@ -186,7 +186,8 @@ final class PrimaryLockKeepAliveTest extends TestCase
         $optimistic = $this->transaction(false);
         $optimistic->set('a1', 'v');
         $optimistic->commit();
-        self::assertSame(3010, (int) $this->prewriteRequests[0]->getLockTtl());
+        // Optimistic baseline 10000 ms (issue #851) + 10 ms for one mutation.
+        self::assertSame(10010, (int) $this->prewriteRequests[0]->getLockTtl());
 
         $pessimistic = $this->transaction(true);
         $pessimistic->set('b1', 'v');
@@ -413,8 +414,8 @@ final class PrimaryLockKeepAliveTest extends TestCase
         $this->nowMs = 10000;
         $txn->commit();
 
-        // uptime (10000) + scaled TTL (3000 + 10 * 1 mutation).
-        self::assertSame(13010, (int) $this->prewriteRequests[0]->getLockTtl());
+        // uptime (10000) + scaled TTL (10000 + 10 * 1 mutation, issue #851).
+        self::assertSame(20010, (int) $this->prewriteRequests[0]->getLockTtl());
     }
 
     public function testPrewriteTtlIsCappedAtTheMaximumTransactionTtl(): void

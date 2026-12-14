@@ -2841,7 +2841,7 @@ already committed, so `commit()` throws even though the data is durable. Guard
 the prewrite heartbeat with `!$useOnePc` (1PC is single-region, so no later
 region needs the lock kept alive). Same source confirms `TxnHeartBeat` only
 ever **raises** a lock's TTL (`if lock.ttl < advise_ttl`), so an advise below
-the current TTL — e.g. the optimistic ~3020 ms advise sent for a 30000 ms
+the current TTL — e.g. the optimistic ~10020 ms advise sent for a 30000 ms
 pessimistic lock — can never shrink it.
 
 ## A feature-gap fix obligates a docs sweep of its own "currently only the first…" claims

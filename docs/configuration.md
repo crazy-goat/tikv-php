@@ -1653,18 +1653,25 @@ TTLs are set per transaction, on `begin()` (issue #429, GAP-15):
 
 ```php
 $txn = $client->begin([
-    'optimisticLockTtlMs'  => 3000,  // default
+    'optimisticLockTtlMs'  => 10000, // default
     'pessimisticLockTtlMs' => 30000, // default
 ]);
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `optimisticLockTtlMs` | `3000` | Baseline TTL of the optimistic prewrite locks, in milliseconds. The prewrite adds 10 ms for each mutation and caps the result at 120000 ms. |
+| `optimisticLockTtlMs` | `10000` | Baseline TTL of the optimistic prewrite locks, in milliseconds. The prewrite adds 10 ms for each mutation and caps the result at 120000 ms. |
 | `pessimisticLockTtlMs` | `30000` | TTL of the pessimistic locks and of the prewrite locks of a pessimistic transaction, in milliseconds. |
 
 Each value must be an `int` from `1` to `120000`. Any other value throws
 `InvalidArgumentException`.
+
+The optimistic baseline default is `10000` ms (issue #851; it was `3000` ms
+before). It sits above the default `writeTimeoutMs` of `5000` ms, so one
+write RPC cannot outlive the lock at the defaults. `begin()` logs a warning
+when the configured `writeTimeoutMs` is not below the lock TTL of the
+transaction mode being begun (at equality a single attempt can already
+consume the whole lock lifetime).
 
 ### Heartbeat interval and TTL
 
@@ -1737,7 +1744,7 @@ Four settings determine whether that can happen:
 | Setting | Effect |
 |---|---|
 | `optimisticLockTtlMs` / `pessimisticLockTtlMs` | The base lock lifetime. Optimistic locks use `min(optimisticLockTtlMs + 10 ms × mutations, 120000)`, where the mutation count is the **whole write set**, not one batch; pessimistic locks use `pessimisticLockTtlMs`. The value sent with the request is `min(uptime + base, 3600000)`, so a lock created at the start of prewrite expires roughly `base` milliseconds later (less only when the transaction has already run for more than `3600000 − base`). |
-| `writeTimeoutMs` (default `5000`) | The upper bound of the gRPC deadline of **each** `KvPrewrite` and `KvCommit` attempt. The deadline actually sent is `min(writeTimeoutMs, remaining retry deadline)`, so one attempt can occupy the wire for at most this long and never past the operation's deadline. With the defaults, an optimistic transaction with fewer than ~200 mutations has a base TTL below `writeTimeoutMs` (`3000 + 10 × mutations`), so a single slow prewrite can outlive it. |
+| `writeTimeoutMs` (default `5000`) | The upper bound of the gRPC deadline of **each** `KvPrewrite` and `KvCommit` attempt. The deadline actually sent is `min(writeTimeoutMs, remaining retry deadline)`, so one attempt can occupy the wire for at most this long and never past the operation's deadline. At the defaults the optimistic base TTL (`10000 + 10 × mutations`) stays above `writeTimeoutMs` (`5000`), so one slow prewrite cannot outlive it; `begin()` warns when a configured `writeTimeoutMs` reaches the resolved TTL (issue #851). |
 | Retry budget (`retryDeadlineMs`, default `30000`; `maxBackoffMs`, default `20000` sleep budget) | A region's prewrite may be attempted more than once. Each attempt gets up to `writeTimeoutMs`, capped by the remaining retry deadline, so one region can consume several timeout windows only until `retryDeadlineMs` is reached. |
 | `batchDeadlineMs` (default `60000`) | The wall-clock deadline of the parallel secondary-prewrite fan-out (and of the secondary commit fan-out). It can exceed the lock TTL and does not itself extend any lock. |
 
@@ -1745,11 +1752,11 @@ Guidance:
 
 - **Keep the per-RPC timeout below the lock TTL.** Set `writeTimeoutMs`
   comfortably below the effective base TTL, ideally below half of it (the
-  point at which a heartbeat becomes due). For an optimistic transaction the
-  default TTL is small, so either raise `optimisticLockTtlMs` (for example to
-  `10000`, comfortably above the default `writeTimeoutMs` of `5000`) or lower
-  `writeTimeoutMs`. `pessimisticLockTtlMs` defaults to `30000`, which already
-  covers the default write timeout.
+  point at which a heartbeat becomes due). The defaults satisfy this
+  (`writeTimeoutMs` 5000 below the optimistic baseline 10000 and the
+  pessimistic TTL 30000). If you raise `writeTimeoutMs` to or past the TTL
+  of a mode, `begin()` logs a warning (issue #851): raise that mode's TTL
+  or lower `writeTimeoutMs`.
 - **Make each request small.** `maxTxnBatchSize` and `maxTxnBatchCount` split
   a region's prewrite, pessimistic-lock, commit and rollback requests (see
   [Transaction Size Limits and Request Batching](#transaction-size-limits-and-request-batching-txnkv)).

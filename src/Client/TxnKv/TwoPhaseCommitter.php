@@ -80,7 +80,7 @@ use Psr\Log\NullLogger;
  * ## Lock TTL policy (issue #218, TXN-13)
  *
  * The optimistic prewrite lock TTL scales with the transaction's write-set
- * size: `3000 ms + 10 ms per mutation`, capped at `120000 ms`. The baseline
+ * size: `10000 ms + 10 ms per mutation`, capped at `120000 ms`. The baseline
  * alone was too short for a multi-region prewrite loop, so a concurrent
  * reader could roll the still-being-prewritten locks back and the commit
  * failed with `TxnLockNotFound` (a torn transaction). The cap mirrors
@@ -127,8 +127,14 @@ final readonly class TwoPhaseCommitter
      * Default optimistic lock TTL baseline (before the per-mutation scaling).
      * Configurable per transaction (issue #429); see
      * {@see \CrazyGoat\TiKV\Client\TxnKv\TxnKvClient::OPT_OPTIMISTIC_LOCK_TTL_MS}.
+     *
+     * Raised from 3000 ms to 10000 ms (issue #851): the baseline must stay
+     * above the default write timeout (5000 ms), otherwise a single slow
+     * prewrite/commit RPC can outlive the lock it just wrote. `TxnKvClient`
+     * logs a warning at begin() when a configured write timeout reaches the
+     * resolved TTL.
      */
-    public const DEFAULT_OPTIMISTIC_LOCK_TTL_MS = 3000;
+    public const DEFAULT_OPTIMISTIC_LOCK_TTL_MS = 10000;
 
     /**
      * Additional optimistic lock TTL granted per write-set mutation (issue
@@ -413,7 +419,7 @@ final readonly class TwoPhaseCommitter
 
     /**
      * Lock TTL for the optimistic prewrite, scaled with the write-set size.
-     * Baseline 3000 ms + LOCK_TTL_PER_MUTATION_MS per mutation, capped at
+     * Baseline 10000 ms + LOCK_TTL_PER_MUTATION_MS per mutation, capped at
      * MAX_LOCK_TTL_MS. (client-go scales by byte size; mutation count is the
      * equivalent, deterministic signal here.)
      *

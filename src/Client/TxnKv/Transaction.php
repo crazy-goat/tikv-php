@@ -1110,7 +1110,7 @@ final class Transaction
      * Send a heartbeat for this transaction's primary lock to extend its TTL.
      *
      * A transaction left open between operations keeps its locks only for the
-     * granted TTL (the optimistic prewrite baseline is 3000 ms plus 10 ms per
+     * granted TTL (the optimistic prewrite baseline is 10000 ms plus 10 ms per
      * write-set mutation, capped at 120000 ms; the pessimistic TTL is 30000
      * ms), so a caller that waits (for example on an external call) without
      * touching TiKV for longer than half the TTL must call this method,

@@ -572,7 +572,7 @@ pessimistic lock, so it never waits for one.
 |---|---|---|
 | Lock timing | physical lock during each `set()` / `delete()` | lock acquired during prewrite at `commit()` |
 | Where a conflict surfaces | the write call, or `commit()` for the deferred mode | `commit()` |
-| Lock TTL | default 30 s (`pessimisticLockTtlMs`), extended automatically | default `3000 ms + 10 ms` per write-set mutation, capped at `120000 ms` (`optimisticLockTtlMs`) |
+| Lock TTL | default 30 s (`pessimisticLockTtlMs`), extended automatically | default `10000 ms + 10 ms` per write-set mutation, capped at `120000 ms` (`optimisticLockTtlMs`) |
 | Fits | contended writes (transfers, counters) | low contention (config, caching) |
 
 The value stays buffered until `commit()` in both modes. In default eager
@@ -1159,7 +1159,7 @@ client does not build, so they are rejected instead of being ignored.
 locking at write time — the default — or at commit time), `lockWaitTimeMs`
 (how long TiKV may wait for a contended lock; overrides the client-wide
 `create()` value), `optimisticLockTtlMs`
-(optimistic lock TTL baseline, default 3000 ms), `pessimisticLockTtlMs`
+(optimistic lock TTL baseline, default 10000 ms), `pessimisticLockTtlMs`
 (pessimistic lock TTL, default 30000 ms), `maxTxnEntryCount` /
 `maxTxnEntrySize` / `maxTxnTotalSize` (write-set bounds, each 0 = unlimited),
 `trackReadSet` (read-set tracking, default false), `maxReadSetEntries` /
