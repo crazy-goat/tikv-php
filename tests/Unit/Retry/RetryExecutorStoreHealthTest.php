@@ -6,7 +6,6 @@ namespace CrazyGoat\TiKV\Tests\Unit\Retry;
 
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
-use CrazyGoat\TiKV\Client\Cache\StoreCache;
 use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\GrpcException;
@@ -74,7 +73,6 @@ class RetryExecutorStoreHealthTest extends TestCase
             $this->regionCache,
             $this->metrics,
             logger: new NullLogger(),
-            storeCache: new StoreCache(),
             storeHealth: $this->tracker,
         );
 

@@ -133,6 +133,19 @@ class RetryExecutorStoreInvalidationTest extends TestCase
 
                 return $fresh;
             });
+
+        // Issue #854: invalidation delegates to the PD client, which owns
+        // the cache. The mock drops from the same cache instance.
+        $this->pdClient->method('invalidateStore')
+            ->willReturnCallback(static function (int $storeId) use ($storeCache): bool {
+                if (!$storeCache->get($storeId) instanceof Store) {
+                    return false;
+                }
+
+                $storeCache->invalidate($storeId);
+
+                return true;
+            });
     }
 
     /**
@@ -153,7 +166,6 @@ class RetryExecutorStoreInvalidationTest extends TestCase
                 $this->pdClient,
                 $regionCache,
                 logger: new NullLogger(),
-                storeCache: $storeCache,
             ),
         ];
     }
@@ -226,7 +238,6 @@ class RetryExecutorStoreInvalidationTest extends TestCase
             $this->pdClient,
             $regionCache,
             logger: new NullLogger(),
-            storeCache: $storeCache,
         );
         $error = $this->storeNotMatch();
 
@@ -385,7 +396,6 @@ class RetryExecutorStoreInvalidationTest extends TestCase
             $this->pdClient,
             $regionCache,
             logger: new NullLogger(),
-            storeCache: $storeCache,
         );
 
         $rpcCalls = 0;
@@ -467,7 +477,6 @@ class RetryExecutorStoreInvalidationTest extends TestCase
             $this->pdClient,
             $regionCache,
             logger: new NullLogger(),
-            storeCache: $storeCache,
         );
 
         $rpcCalls = 0;

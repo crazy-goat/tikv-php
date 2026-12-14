@@ -961,17 +961,16 @@ $grpc = new GrpcClient($logger, $tlsConfig);
 // you omit it, PdClient creates a default StoreCache. Pass your own to set
 // the TTL, the size or the logger. A StoreNotMatch region error or a
 // transport failure against a store drops that store's entry, so the next
-// request re-resolves the address through PD (issue #247).
+// request re-resolves the address through PD (issue #247). The PD client
+// owns the cache: invalidation goes through
+// PdClientInterface::invalidateStore(), so a hand-built client needs no
+// second cache instance anywhere (issue #854).
 $storeCache = new StoreCache(logger: $logger);
 $pdClient = new PdClient($grpc, 'tikv.example.com:2379', $logger, $storeCache);
 // The client does not own the transport or the PD client it is given:
 // close() and the destructor leave both open. Pass ownsGrpcClient: true
 // and/or ownsPdClient: true to transfer ownership.
-// Pass the same storeCache, or a StoreNotMatch / transport failure cannot
-// drop the stale address: the client's resolver has no cache to invalidate
-// while PdClient keeps serving that entry. Omitting storeCache disables
-// early invalidation.
-$client = new RawKvClient($pdClient, $grpc, storeCache: $storeCache);
+$client = new RawKvClient($pdClient, $grpc);
 ```
 
 Both file methods take an optional trailing `$baseDir` argument:

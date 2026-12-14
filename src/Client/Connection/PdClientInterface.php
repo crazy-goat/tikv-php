@@ -67,6 +67,17 @@ interface PdClientInterface
     public function getStore(int $storeId): ?Store;
 
     /**
+     * Drop one store address from the PD client's store cache, so the
+     * next {@see self::getStore()} asks PD again (issue #854). The PD
+     * client owns the authoritative cache; routing code invalidates
+     * through this method instead of holding a second cache instance.
+     * Idempotent.
+     *
+     * @return bool true when a cached entry was actually dropped
+     */
+    public function invalidateStore(int $storeId): bool;
+
+    /**
      * Scan all regions covering the key range [startKey, endKey).
      *
      * @param int|null $timeoutMs Deadline in milliseconds for the

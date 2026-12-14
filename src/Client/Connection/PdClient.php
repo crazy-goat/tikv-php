@@ -271,6 +271,17 @@ final class PdClient implements PdClientInterface
         return $store;
     }
 
+    public function invalidateStore(int $storeId): bool
+    {
+        if (!$this->storeCache->get($storeId) instanceof Store) {
+            return false;
+        }
+
+        $this->storeCache->invalidate($storeId);
+
+        return true;
+    }
+
     /**
      * @return Store[]
      */
