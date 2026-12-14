@@ -761,7 +761,11 @@ final readonly class LockResolver
         bool $notLeaderOwnedByRetryExecutor,
         int $deadlineAtMs = 0,
     ): void {
-        $keys = [...$secondaries, (string) $lock->getKey()];
+        // The primary, not the encountered lock's key: when the reader hit
+        // a secondary lock, $lock->getKey() is that secondary and the
+        // primary lives in another region — grouping by the lock key would
+        // never contact the primary's region (issue #845).
+        $keys = [...$secondaries, $this->primaryOf($lock)];
 
         // A routing failure must reach the caller's retry executor. Swallowing
         // it here reported the lock as resolved although no ResolveLock RPC

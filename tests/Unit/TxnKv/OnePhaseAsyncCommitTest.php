@@ -761,12 +761,14 @@ class OnePhaseAsyncCommitTest extends TestCase
     public function testRegionErrorWhileGroupingAsyncCommitKeysPropagates(): void
     {
         $region = $this->makeRegion(1, '', '');
-        // 'p' (status check) and 's2' (secondary check) are cached, so the
-        // first two RPCs run. The finalization groups ['s1', 's2'] and 's1'
-        // is a cache miss: the PD scan fails, and that failure must reach
-        // the caller instead of being reported as a resolved lock.
+        // Only 's2' (secondary check) is cached; 'p' resolves through the
+        // stubbed PD getRegion for the status check. The finalization
+        // groups ['s2', 'p'] (issue #845: primary, not the encountered
+        // lock key) and 'p' is a cache miss there: the PD scan fails, and
+        // that failure must reach the caller instead of being reported as
+        // a resolved lock.
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn(string $key): ?RegionInfo => in_array($key, ['p', 's2'], true) ? $region : null,
+            static fn(string $key): ?RegionInfo => $key === 's2' ? $region : null,
         );
         $this->pdClient->method('getStore')->willReturn($this->makeStore());
         $this->pdClient->method('getRegion')->willReturn($region);
@@ -823,6 +825,77 @@ class OnePhaseAsyncCommitTest extends TestCase
         $this->assertTrue(
             $resolver->getResolvedLockTracker()->isEmpty(),
             'a grouping failure must not be recorded as resolved',
+        );
+    }
+
+    /**
+     * Issue #845: when the encountered lock is a secondary in region 2
+     * and the primary lives in region 1, finalizing the async-commit
+     * transaction must send KvResolveLock to BOTH regions. Grouping by
+     * the encountered lock key ('x1', region 2) instead of the primary
+     * ('a1', region 1) would leave the primary lock behind.
+     */
+    public function testResolveAsyncCommitLocksContactsThePrimaryRegion(): void
+    {
+        $region1 = $this->makeRegion(1, '', 'm'); // holds the primary 'a1'
+        $region2 = $this->makeRegion(2, 'm', ''); // holds the encountered secondary 'x1' and 'x2'
+        $this->stubRegionLookup([$region1, $region2]);
+        $this->pdClient->method('getTimestamp')->willReturn(999999);
+
+        $lock = new LockInfo();
+        $lock->setKey('x1');
+        $lock->setLockVersion(self::START_TS);
+        $lock->setPrimaryLock('a1');
+        $lock->setUseAsyncCommit(true);
+        $lock->setMinCommitTs(4500);
+        $lock->setSecondaries(['x2']);
+
+        $secondaryLock = new LockInfo();
+        $secondaryLock->setKey('x2');
+        $secondaryLock->setLockVersion(self::START_TS);
+        $secondaryResponse = new CheckSecondaryLocksResponse();
+        $secondaryResponse->setLocks([$secondaryLock]);
+        $resolved = new ResolveLockResponse();
+
+        /** @var list<int> $resolveRegionIds */
+        $resolveRegionIds = [];
+        $queue = [
+            ['method' => 'KvCheckTxnStatus', 'response' => $this->makeUndecidedStatusResponse()],
+            ['method' => 'KvCheckSecondaryLocks', 'response' => $secondaryResponse],
+        ];
+        $index = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+            ?object $request = null,
+        ) use (&$resolveRegionIds, &$queue, &$index, $resolved): object {
+            if ($request instanceof ResolveLockRequest) {
+                $context = $request->getContext();
+                $resolveRegionIds[] = $context === null ? -1 : (int) $context->getRegionId();
+                return $resolved;
+            }
+            $call = $queue[$index++] ?? null;
+            if ($call === null || $call['method'] !== $method) {
+                throw new \RuntimeException("Unexpected method at $index: $method");
+            }
+            return $call['response'];
+        });
+
+        $resolver = new LockResolver(
+            $this->grpc,
+            $this->regionResolver,
+            $this->regionCache,
+            $this->pdClient,
+            self::START_TS,
+        );
+        $resolver->resolveLock('a1', $lock);
+
+        sort($resolveRegionIds);
+        $this->assertSame(
+            [1, 2],
+            $resolveRegionIds,
+            'both the primary region (1) and the secondary region (2) must receive KvResolveLock',
         );
     }
 
