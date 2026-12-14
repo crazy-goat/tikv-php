@@ -835,7 +835,15 @@ final readonly class TxnReader
                     return $merged;
                 };
 
-                return CheckedGrpcFuture::fromCallable($waiter);
+                // Carry every sub-send's in-flight future (issue #655) so a
+                // failed batch cancels the sends still running.
+                return CheckedGrpcFuture::fromCallable(
+                    $waiter,
+                    array_merge(...array_map(
+                        static fn(CheckedGrpcFuture $future): array => $future->inners(),
+                        $innerFutures,
+                    )),
+                );
             },
             $retryExecutor,
             $firstKey,
