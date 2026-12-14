@@ -292,7 +292,7 @@ final class TxnReaderRegionBatchTest extends TestCase
      */
     public function testEmptyPdPageStopsTheScanAfterOneCall(): void
     {
-        $this->pdScanRegionsOverride = static fn (): array => [];
+        $this->pdScanRegionsOverride = static fn(): array => [];
 
         $result = $this->transaction()->scan('k000', '', 10);
 
@@ -310,7 +310,7 @@ final class TxnReaderRegionBatchTest extends TestCase
     {
         // The region ends exactly at the cursor, so the next PD call would
         // use the same start key again.
-        $this->pdScanRegionsOverride = fn (): array => [
+        $this->pdScanRegionsOverride = fn(): array => [
             new RegionInfo(
                 regionId: 9001,
                 leaderPeerId: 1,
@@ -338,7 +338,7 @@ final class TxnReaderRegionBatchTest extends TestCase
      */
     public function testShortRegionBatchStopsTheScanAfterThatBatch(): void
     {
-        $this->pdScanRegionsOverride = fn (): array => [
+        $this->pdScanRegionsOverride = fn(): array => [
             new RegionInfo(
                 regionId: 1,
                 leaderPeerId: 1,

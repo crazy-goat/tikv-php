@@ -70,8 +70,7 @@ final readonly class CheckedGrpcFuture
         private mixed $innersProvider,
         private mixed $waiter,
         private mixed $doneState = null,
-    ) {
-    }
+    ) {}
 
     /**
      * Wrap a real, un-waited gRPC future. The wrapper waits on it and runs

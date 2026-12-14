@@ -39,8 +39,7 @@ final readonly class RawKvAtomic
         private ?RequestContextOptions $requestContext = null,
         /** Resource-control metadata carried on every request (issue #427). */
         private ResourceControl $resourceControl = new ResourceControl(),
-    ) {
-    }
+    ) {}
 
     public function compareAndSwap(
         string $key,

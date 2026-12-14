@@ -84,7 +84,7 @@ final class HeartbeatRegionErrorAndTtlTest extends TestCase
         $store7->setAddress('127.0.0.1:20167');
 
         $this->pdClient->method('getStore')->willReturnCallback(
-            static fn (int $storeId): Store => 7 === $storeId ? $store7 : $store1,
+            static fn(int $storeId): Store => 7 === $storeId ? $store7 : $store1,
         );
         $this->pdClient->method('getRegion')->willReturnCallback(
             fn(string $key): RegionInfo => $this->pdRegion,
@@ -229,7 +229,7 @@ final class HeartbeatRegionErrorAndTtlTest extends TestCase
                 ['address' => '127.0.0.1:20167', 'method' => 'KvTxnHeartBeat'],
             ],
             array_map(
-                static fn (array $call): array => [
+                static fn(array $call): array => [
                     'address' => $call['address'],
                     'method' => $call['method'],
                 ],

@@ -10,6 +10,4 @@ namespace CrazyGoat\TiKV\Client\Exception;
  * allowed set). Distinct from StoreNotFoundException so callers can
  * tell "store missing" apart from "store address rejected".
  */
-final class InvalidStoreAddressException extends TiKvException
-{
-}
+final class InvalidStoreAddressException extends TiKvException {}

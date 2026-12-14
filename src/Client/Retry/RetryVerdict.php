@@ -24,8 +24,7 @@ final readonly class RetryVerdict
     private function __construct(
         private ?BackoffType $backoffType,
         private bool $fatal,
-    ) {
-    }
+    ) {}
 
     public static function retry(BackoffType $backoffType): self
     {

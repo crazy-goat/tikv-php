@@ -16,9 +16,7 @@ final class KeyspaceResolver
     /** @var array<string, int> */
     private array $cache = [];
 
-    public function __construct(private readonly PdClientInterface $pdClient)
-    {
-    }
+    public function __construct(private readonly PdClientInterface $pdClient) {}
 
     public function resolve(string $name): int
     {
