@@ -2,12 +2,14 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\RegionCache;
+
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use Psr\Log\AbstractLogger;
 use Psr\Log\NullLogger;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 /**
  * Small standalone benchmark for the RegionCache write and read paths.
@@ -44,9 +46,7 @@ final class DiscardingLogger extends AbstractLogger
      * @param mixed $level
      * @param mixed[] $context
      */
-    public function log($level, string|\Stringable $message, array $context = []): void
-    {
-    }
+    public function log($level, string|\Stringable $message, array $context = []): void {}
 }
 
 /**

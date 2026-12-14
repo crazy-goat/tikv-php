@@ -2,23 +2,27 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\ReverseScanRegionTraffic;
+
 use CrazyGoat\Proto\Kvrpcpb\KvPair;
 use CrazyGoat\Proto\Kvrpcpb\RawScanRequest;
 use CrazyGoat\Proto\Kvrpcpb\RawScanResponse;
 use CrazyGoat\Proto\Metapb\Store;
+use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
-use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
 use Google\Protobuf\Internal\Message;
+use LogicException;
 use Psr\Log\NullLogger;
+use RuntimeException;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 /**
  * Benchmark for issue #198 (RAW-13): the PD traffic of a narrow reverse scan
@@ -44,7 +48,7 @@ const REGION_COUNT = 5000;
 const ROW_LIMIT = 10;
 
 /** A fixed-width boundary so byte order and numeric order agree. */
-$boundary = static fn (int $index): string => $index >= REGION_COUNT ? '' : sprintf('k%05d', $index);
+$boundary = static fn(int $index): string => $index >= REGION_COUNT ? '' : sprintf('k%05d', $index);
 
 /**
  * A PD double that answers region lookups from the layout and counts the
@@ -63,9 +67,7 @@ final class BenchPd implements PdClientInterface
     /**
      * @param list<RegionInfo> $regions
      */
-    public function __construct(private readonly array $regions)
-    {
-    }
+    public function __construct(private readonly array $regions) {}
 
     public function reset(): void
     {
@@ -75,7 +77,7 @@ final class BenchPd implements PdClientInterface
         $this->descriptors = 0;
     }
 
-    public function getRegion(string $key): RegionInfo
+    public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo
     {
         $this->getRegionCalls++;
 
@@ -93,7 +95,7 @@ final class BenchPd implements PdClientInterface
         throw new RuntimeException('no region for key ' . bin2hex($key));
     }
 
-    public function getPrevRegion(string $key): ?RegionInfo
+    public function getPrevRegion(string $key, ?int $timeoutMs = null): ?RegionInfo
     {
         $this->getPrevRegionCalls++;
 
@@ -106,7 +108,7 @@ final class BenchPd implements PdClientInterface
         return null;
     }
 
-    public function scanRegions(string $startKey, string $endKey, int $limit = 0): array
+    public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
     {
         $this->scanRegionsCalls++;
 
@@ -134,7 +136,7 @@ final class BenchPd implements PdClientInterface
         throw new LogicException('not used by the benchmark');
     }
 
-    public function getStore(int $storeId): ?Store
+    public function getStore(int $storeId): Store
     {
         $store = new Store();
         $store->setId($storeId);
@@ -183,13 +185,9 @@ final class BenchPd implements PdClientInterface
         return null;
     }
 
-    public function setClusterId(int|string $clusterId): void
-    {
-    }
+    public function setClusterId(int|string $clusterId): void {}
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 }
 
 /**
@@ -203,9 +201,7 @@ final class BenchStore implements GrpcClientInterface
     /**
      * @param list<RegionInfo> $regions
      */
-    public function __construct(private readonly array $regions)
-    {
-    }
+    public function __construct(private readonly array $regions) {}
 
     public function call(
         string $address,
@@ -214,7 +210,7 @@ final class BenchStore implements GrpcClientInterface
         Message $request,
         string $responseClass,
         ?int $timeoutMs = null,
-    ): Message {
+    ): \CrazyGoat\Proto\Kvrpcpb\RawScanResponse {
         $this->scanCalls++;
 
         $response = new RawScanResponse();
@@ -264,17 +260,11 @@ final class BenchStore implements GrpcClientInterface
         throw new LogicException('not used by the benchmark');
     }
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 
-    public function closeChannel(string $address): void
-    {
-    }
+    public function closeChannel(string $address): void {}
 
-    public function reapIdleChannels(): void
-    {
-    }
+    public function reapIdleChannels(): void {}
 
     public function getChannel(string $address): \Grpc\Channel
     {

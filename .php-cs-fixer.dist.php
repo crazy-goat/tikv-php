@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-// Finder scope matches the former phpcs.xml.dist scope. benchmarks/ and
-// the root rector.php stay out of the style check, as they were under
-// PHPCS (issue #624).
+// Finder scope matches the former phpcs.xml.dist scope, plus benchmarks/
+// (issue #693). The root rector.php stays out of the style check, as it
+// was under PHPCS (issue #624).
 $finder = PhpCsFixer\Finder::create()
     ->in([
         __DIR__ . '/src/Client',
@@ -12,6 +12,7 @@ $finder = PhpCsFixer\Finder::create()
         __DIR__ . '/tests',
         __DIR__ . '/bin',
         __DIR__ . '/examples',
+        __DIR__ . '/benchmarks',
     ])
     ->name('*.php');
 

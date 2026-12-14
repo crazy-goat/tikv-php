@@ -36,6 +36,8 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\TxnCommitLatency;
+
 use CrazyGoat\Proto\Kvrpcpb\CommitResponse;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteResponse;
 use CrazyGoat\Proto\Metapb\Store;
@@ -49,8 +51,9 @@ use CrazyGoat\TiKV\Client\TxnKv\LockResolver;
 use CrazyGoat\TiKV\Client\TxnKv\Transaction;
 use Google\Protobuf\Internal\Message;
 use Grpc\Channel;
+use RuntimeException;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 /** Server-side latency of one store RPC, in milliseconds. */
 const RPC_LATENCY_MS = 5.0;
@@ -79,9 +82,7 @@ final class BenchStore implements GrpcClientInterface
     /** @var array<string, int> */
     public array $callsByMethod = [];
 
-    public function __construct(private readonly bool $sequential)
-    {
-    }
+    public function __construct(private readonly bool $sequential) {}
 
     public function call(
         string $address,
@@ -94,6 +95,7 @@ final class BenchStore implements GrpcClientInterface
         $this->callCount++;
         usleep((int) (RPC_LATENCY_MS * 1000));
 
+        // @phpstan-ignore return.type (the benchmark stub returns the fixed response by design)
         return $this->respond($method);
     }
 
@@ -114,7 +116,7 @@ final class BenchStore implements GrpcClientInterface
             // request: one round trip at a time.
             usleep((int) (RPC_LATENCY_MS * 1000));
 
-            return GrpcFuture::fromWaiter(fn (): Message => $this->respond($method));
+            return GrpcFuture::fromWaiter(fn(): Message => $this->respond($method));
         }
 
         return GrpcFuture::fromWaiter(function () use ($method, $dispatchAt): Message {
@@ -138,17 +140,11 @@ final class BenchStore implements GrpcClientInterface
         throw new RuntimeException('callStreaming is not used by the benchmark');
     }
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 
-    public function closeChannel(string $address): void
-    {
-    }
+    public function closeChannel(string $address): void {}
 
-    public function reapIdleChannels(): void
-    {
-    }
+    public function reapIdleChannels(): void {}
 
     public function getChannel(string $address): Channel
     {
@@ -169,16 +165,14 @@ final class BenchStore implements GrpcClientInterface
  * A PD that answers from a pre-built region layout, so the benchmark
  * measures the commit path and not the metadata round trips.
  */
-final class BenchPd implements PdClientInterface
+final readonly class BenchPd implements PdClientInterface
 {
     /**
      * @param list<RegionInfo> $regions
      */
-    public function __construct(private readonly array $regions)
-    {
-    }
+    public function __construct(private array $regions) {}
 
-    public function getRegion(string $key): RegionInfo
+    public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo
     {
         foreach ($this->regions as $region) {
             if ($region->startKey === $key) {
@@ -189,7 +183,7 @@ final class BenchPd implements PdClientInterface
         throw new RuntimeException("no region for key {$key}");
     }
 
-    public function getPrevRegion(string $key): ?RegionInfo
+    public function getPrevRegion(string $key, ?int $timeoutMs = null): ?RegionInfo
     {
         throw new RuntimeException('not used by the benchmark');
     }
@@ -199,7 +193,7 @@ final class BenchPd implements PdClientInterface
         throw new RuntimeException('not used by the benchmark');
     }
 
-    public function getStore(int $storeId): ?Store
+    public function getStore(int $storeId): Store
     {
         $store = new Store();
         $store->setId($storeId);
@@ -208,7 +202,7 @@ final class BenchPd implements PdClientInterface
         return $store;
     }
 
-    public function scanRegions(string $startKey, string $endKey, int $limit = 0): array
+    public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
     {
         return $this->regions;
     }
@@ -253,13 +247,9 @@ final class BenchPd implements PdClientInterface
         return null;
     }
 
-    public function setClusterId(int|string $clusterId): void
-    {
-    }
+    public function setClusterId(int|string $clusterId): void {}
 
-    public function close(): void
-    {
-    }
+    public function close(): void {}
 }
 
 /**
@@ -408,7 +398,7 @@ printf(
     "\n  RPC breakdown of the widest run (%d regions): %s\n",
     max(REGION_COUNTS),
     implode(', ', array_map(
-        static fn (string $method, int $count): string => "{$method}={$count}",
+        static fn(string $method, int $count): string => "{$method}={$count}",
         array_keys($breakdown),
         $breakdown,
     )),

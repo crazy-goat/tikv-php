@@ -46,15 +46,18 @@
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\BatchResolveRegions;
+
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Util\KeyOrder;
+use LogicException;
 use Psr\Log\NullLogger;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 
 const CACHE_ENTRIES = 10000;
 const BATCH_REGIONS = 100;
@@ -65,14 +68,16 @@ const REPEATS = 20;
  * regions, so numeric and byte order agree by construction and no key needs
  * escaping.
  */
-$regionKey = static fn (int $index): string => 'k' . str_pad((string) $index, 12, '0', STR_PAD_LEFT);
+$regionKey = static fn(int $index): string => 'k' . str_pad((string) $index, 12, '0', STR_PAD_LEFT);
 
 /**
  * A PD client whose `scanRegions()` answers from a pre-built list, so the
  * benchmark measures the client's CPU work rather than a round trip.
+ *
+ * @param list<RegionInfo> $regions
  */
-$pdClient = static function (array $regions): PdClientInterface {
-    return new class ($regions) implements PdClientInterface {
+$pdClient = /** @param list<RegionInfo> $regions */ static function (array $regions): PdClientInterface {
+    return new class (array_values($regions)) implements PdClientInterface {
         public int $scanCalls = 0;
 
         public int $lastLimit = -1;
@@ -80,16 +85,14 @@ $pdClient = static function (array $regions): PdClientInterface {
         /**
          * @param list<RegionInfo> $regions
          */
-        public function __construct(private readonly array $regions)
-        {
-        }
+        public function __construct(private readonly array $regions) {}
 
-        public function getRegion(string $key): RegionInfo
+        public function getRegion(string $key, ?int $timeoutMs = null): RegionInfo
         {
             throw new LogicException('not used by the benchmark');
         }
 
-        public function getPrevRegion(string $key): ?RegionInfo
+        public function getPrevRegion(string $key, ?int $timeoutMs = null): ?RegionInfo
         {
             throw new LogicException('not used by the benchmark');
         }
@@ -104,7 +107,7 @@ $pdClient = static function (array $regions): PdClientInterface {
             throw new LogicException('not used by the benchmark');
         }
 
-        public function scanRegions(string $startKey, string $endKey, int $limit = 0): array
+        public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
         {
             $this->scanCalls++;
             $this->lastLimit = $limit;
@@ -152,13 +155,9 @@ $pdClient = static function (array $regions): PdClientInterface {
             return null;
         }
 
-        public function setClusterId(int|string $clusterId): void
-        {
-        }
+        public function setClusterId(int|string $clusterId): void {}
 
-        public function close(): void
-        {
-        }
+        public function close(): void {}
     };
 };
 
@@ -244,7 +243,7 @@ $unconditionalPuts = static function () use ($cache, $unchanged): void {
         $cache->put($region);
     }
 };
-$sameIdentity = static fn (RegionInfo $cached, RegionInfo $region): bool => $cached->epochVersion === $region->epochVersion
+$sameIdentity = static fn(RegionInfo $cached, RegionInfo $region): bool => $cached->epochVersion === $region->epochVersion
     && $cached->epochConfVer === $region->epochConfVer
     && $cached->startKey === $region->startKey
     && $cached->endKey === $region->endKey
