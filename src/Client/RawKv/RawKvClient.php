@@ -1322,7 +1322,9 @@ final class RawKvClient
      * GrpcException as `getPrevious()`; re-read the key to determine the
      * actual outcome (issue #239). Region errors (NotLeader, EpochNotMatch,
      * …) are rejected before the write is proposed and are still retried
-     * automatically. A transport failure while resolving the region or store
+     * automatically, except an `UndeterminedResult` answer, which is
+     * indeterminate by definition and also surfaces as
+     * CasIndeterminateException without a retry (issue #853). A transport failure while resolving the region or store
      * (PD unreachable), or an application-level rejection of the request
      * itself, happens before the swap is applied, so it stays a plain
      * GrpcException and means the swap definitively did not happen.
@@ -1332,8 +1334,9 @@ final class RawKvClient
      * @throws InvalidStateException
      * @throws RegionException
      * @throws CasIndeterminateException NOT retried — the transport failure
-     *         leaves the swap outcome indeterminate (the write may have been
-     *         applied); the original GrpcException is preserved as `previous`
+     *         or an `UndeterminedResult` answer leaves the swap outcome
+     *         indeterminate (the write may have been applied); the original
+     *         GrpcException/RegionException is preserved as `previous`
      * @throws GrpcException Only when the failure happened before the CAS
      *         request was applied (e.g. PD unreachable during region lookup,
      *         or an application-level rejection such as UNAUTHENTICATED);

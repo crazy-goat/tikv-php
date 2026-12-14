@@ -2009,9 +2009,11 @@ Four consequences to keep:
    region error still returns a `CasResult`, and an exhausted retry budget
    surfaces as `RetryBudgetExhaustedException` with the original error in
    `getPrevious()`, never as an
-   indeterminate CAS. The `UndeterminedResult` kind is the documented exception:
-   it says the result is unknown but is still retried today — a known limitation
-   of the current classifier, not changed by this issue.
+   indeterminate CAS. The `UndeterminedResult` kind was the documented exception:
+   it said the result is unknown but was still retried. Fixed by issue #853: a
+   CAS answered with `UndeterminedResult` now surfaces
+   `CasIndeterminateException` with the `RegionException` as `previous` and is
+   never retried; other operations keep the bounded `RegionMiss` retry.
 4. **Application-level gRPC rejections stay definitive.** `UNAUTHENTICATED`,
    `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, … mean the
    server refused the request before applying it, so they keep the plain

@@ -2226,7 +2226,7 @@ envelope before jitter, in milliseconds.
 | `EpochNotMatch` | 2 → 500 | equal | `EpochNotMatch` — stale region epoch |
 | `ServerBusy` | 2000 → 10000 | equal | `ServerIsBusy`; gRPC `RESOURCE_EXHAUSTED`. Charged to the separate 60 s ServerBusy budget |
 | `StaleCmd` | 2 → 1000 | equal | `StaleCommand` |
-| `RegionMiss` | 2 → 500 | equal | `RegionNotFound`, `StoreNotMatch`, `MismatchPeerId`, `BucketVersionNotMatch`, `UndeterminedResult`, an `errorpb.Error` variant the client does not know yet (bounded retry) |
+| `RegionMiss` | 2 → 500 | equal | `RegionNotFound`, `StoreNotMatch`, `MismatchPeerId`, `BucketVersionNotMatch`, `UndeterminedResult` (except CAS, which surfaces `CasIndeterminateException` instead — issue #853), an `errorpb.Error` variant the client does not know yet (bounded retry) |
 | `TiKvRpc` | 100 → 2000 | equal | gRPC `UNAVAILABLE`, `ABORTED`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED`; a store in health cooldown (`StoreUnavailableException`) |
 | `NotLeader` | 2 → 500 | equal | `NotLeader` — leader transfer |
 | `DiskFull` | 500 → 5000 | equal | `DiskFull` |
