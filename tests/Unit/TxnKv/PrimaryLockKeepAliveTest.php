@@ -533,10 +533,11 @@ final class PrimaryLockKeepAliveTest extends TestCase
     }
 
     /**
-     * Issue #852: the pre-commit heartbeat also covers the pessimistic
-     * primary lock (expiry tracked on the transaction state). The clock
-     * jumps inside the prewrite RPC, past the half-TTL point of the
-     * 30000 ms pessimistic TTL, after the commit-start check has run.
+     * Issue #852 (behaviour pin): a pessimistic commit whose prewrite
+     * crosses half the 30000 ms TTL sends exactly one heartbeat before
+     * KvCommit — the jump lands inside the prewrite RPC, so the primary-ack
+     * prewrite check fires and resets the timer; the pre-commit check must
+     * then stand down instead of double-firing.
      */
     public function testPessimisticCommitHeartbeatsPrimaryBeforeCommitTsWhenHalfTtlElapsed(): void
     {

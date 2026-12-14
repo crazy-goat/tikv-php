@@ -94,7 +94,9 @@ use Psr\Log\NullLogger;
  * leaves no lock, so a heartbeat would fail an already-committed transaction.
  * A lock can only be heartbeated at the points where control returns to PHP:
  * after the primary region's prewrite and after the parallel secondary
- * fan-out completes (plus the pessimistic pre-commit heartbeat); in a
+ * fan-out completes, before the commit timestamp is allocated (issue #852;
+ * same half-TTL criterion, so it mainly covers the declined-1PC fallback),
+ * plus the pessimistic pre-commit heartbeat; in a
  * multi-region async commit the primary is prewritten last, so those two
  * prewrite checks coincide. A single
  * prewrite or commit RPC that by itself outlives the TTL cannot be kept alive
