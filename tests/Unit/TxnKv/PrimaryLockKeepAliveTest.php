@@ -55,6 +55,15 @@ final class PrimaryLockKeepAliveTest extends TestCase
 
     private int $nowMs = 0;
 
+    /** @var list<string> RPC/PD call order, for heartbeat-placement assertions (issue #852). */
+    private array $callSequence = [];
+
+    /** One-shot clock jump applied inside the next prewrite RPC (issue #852). */
+    private int $prewriteClockJumpMs = 0;
+
+    /** When > 0, prewrite responses advertise this 1PC commit ts (issue #852). */
+    private int $onePcCommitTs = 0;
+
     /** Fake server-side lock TTL (ms from the transaction start), raised by heartbeats. */
     private int $serverTtlMs = 0;
 
@@ -70,6 +79,9 @@ final class PrimaryLockKeepAliveTest extends TestCase
         $this->prewriteRequests = [];
         $this->heartbeatRequests = [];
         $this->nowMs = 0;
+        $this->callSequence = [];
+        $this->prewriteClockJumpMs = 0;
+        $this->onePcCommitTs = 0;
         $this->serverTtlMs = 0;
         $this->heartbeatError = null;
 
@@ -86,7 +98,11 @@ final class PrimaryLockKeepAliveTest extends TestCase
         $store->setId(1);
         $store->setAddress('127.0.0.1:20160');
         $this->pdClient->method('getStore')->willReturn($store);
-        $this->pdClient->method('getTimestamp')->willReturn(2000);
+        $this->pdClient->method('getTimestamp')->willReturnCallback(function (): int {
+            $this->callSequence[] = 'getTimestamp';
+
+            return 2000;
+        });
         $this->pdClient->method('scanRegions')->willReturn([$region]);
         $this->pdClient->method('getRegion')->willReturn($region);
 
@@ -102,10 +118,19 @@ final class PrimaryLockKeepAliveTest extends TestCase
 
                 return new PessimisticLockResponse();
             }
+            $this->callSequence[] = $method;
             if ($request instanceof PrewriteRequest) {
                 $this->prewriteRequests[] = $request;
+                if ($this->prewriteClockJumpMs > 0) {
+                    $this->nowMs += $this->prewriteClockJumpMs;
+                    $this->prewriteClockJumpMs = 0;
+                }
+                $response = new PrewriteResponse();
+                if ($this->onePcCommitTs > 0) {
+                    $response->setOnePcCommitTs($this->onePcCommitTs);
+                }
 
-                return new PrewriteResponse();
+                return $response;
             }
             if ($request instanceof TxnHeartBeatRequest) {
                 $this->heartbeatRequests[] = $request;
@@ -137,6 +162,7 @@ final class PrimaryLockKeepAliveTest extends TestCase
         int $optimisticLockTtlMs = TwoPhaseCommitter::DEFAULT_OPTIMISTIC_LOCK_TTL_MS,
         int $pessimisticLockTtlMs = TwoPhaseCommitter::DEFAULT_PESSIMISTIC_LOCK_TTL_MS,
         bool $eagerPessimisticLocks = true,
+        bool $enable1Pc = false,
     ): Transaction {
         $resolver = new RegionResolver($this->pdClient, $this->regionCache);
 
@@ -152,6 +178,7 @@ final class PrimaryLockKeepAliveTest extends TestCase
             regionResolver: $resolver,
             maxBackoffMs: 20000,
             retryDeadlineMs: 3000,
+            enable1Pc: $enable1Pc,
             eagerPessimisticLocks: $eagerPessimisticLocks,
             optimisticLockTtlMs: $optimisticLockTtlMs,
             pessimisticLockTtlMs: $pessimisticLockTtlMs,
@@ -459,5 +486,91 @@ final class PrimaryLockKeepAliveTest extends TestCase
         self::assertSame(TwoPhaseCommitter::MAX_TXN_TTL_MS, (int) $this->heartbeatRequests[1]->getAdviseLockTtl());
 
         $txn->rollback();
+    }
+
+    /**
+     * Issue #852: when TiKV declines 1PC, the prewrite heartbeats stay
+     * suppressed (!$onePc in $maybeHeartbeat) for the whole prewrite, so
+     * the manual two-phase path must heartbeat the primary lock before
+     * allocating the commit timestamp once half the base TTL has elapsed.
+     * The clock jump lands inside the (single) prewrite RPC. Pre-fix this
+     * sequence had no KvTxnHeartBeat at all.
+     */
+    public function testDeclinedOnePcHeartbeatsPrimaryBeforeCommitTsWhenHalfTtlElapsed(): void
+    {
+        $this->prewriteClockJumpMs = 6000;
+        $this->onePcCommitTs = 0;
+        $txn = $this->transaction(false, enable1Pc: true);
+        $txn->set('a1', 'v');
+        $txn->commit();
+
+        self::assertCount(1, $this->prewriteRequests);
+        self::assertCount(1, $this->heartbeatRequests);
+        // advise = uptime (6000) + base TTL (10000 + 10 for one mutation).
+        self::assertSame(16010, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        // The heartbeat precedes both the commit-ts allocation and KvCommit.
+        self::assertSame(
+            ['KvPrewrite', 'KvTxnHeartBeat', 'getTimestamp', 'KvCommit'],
+            $this->callSequence,
+        );
+    }
+
+    /**
+     * Issue #852 (negative): with time to spare the commit phase sends
+     * no heartbeat — the pre-commit check must not add an RPC per commit.
+     */
+    public function testOptimisticCommitSendsNoHeartbeatWhenTtlIsPlentiful(): void
+    {
+        $txn = $this->transaction(false);
+        $txn->set('a1', 'v');
+        $txn->commit();
+
+        self::assertCount(0, $this->heartbeatRequests);
+        self::assertSame(
+            ['KvPrewrite', 'getTimestamp', 'KvCommit'],
+            $this->callSequence,
+        );
+    }
+
+    /**
+     * Issue #852 (behaviour pin): a pessimistic commit whose prewrite
+     * crosses half the 30000 ms TTL sends exactly one heartbeat before
+     * KvCommit — the jump lands inside the prewrite RPC, so the primary-ack
+     * prewrite check fires and resets the timer; the pre-commit check must
+     * then stand down instead of double-firing.
+     */
+    public function testPessimisticCommitHeartbeatsPrimaryBeforeCommitTsWhenHalfTtlElapsed(): void
+    {
+        $this->prewriteClockJumpMs = 20000;
+        $txn = $this->transaction(true);
+        $txn->set('a1', 'v');
+        $txn->commit();
+
+        self::assertCount(1, $this->heartbeatRequests);
+        // advise = uptime (20000) + pessimistic TTL (30000).
+        self::assertSame(50000, (int) $this->heartbeatRequests[0]->getAdviseLockTtl());
+        self::assertSame('a1', $this->heartbeatRequests[0]->getPrimaryLock());
+        $heartbeatPos = array_search('KvTxnHeartBeat', $this->callSequence, true);
+        $commitPos = array_search('KvCommit', $this->callSequence, true);
+        self::assertNotFalse($heartbeatPos);
+        self::assertNotFalse($commitPos);
+        self::assertLessThan($commitPos, $heartbeatPos);
+    }
+
+    /**
+     * Issue #852: a committed 1PC transaction never takes the manual
+     * two-phase path, so the pre-commit heartbeat must not fire even
+     * when the clock jumps past half the TTL during the prewrite.
+     */
+    public function testOnePcCommitSendsNoPreCommitHeartbeat(): void
+    {
+        $this->prewriteClockJumpMs = 6000;
+        $this->onePcCommitTs = 5000;
+        $txn = $this->transaction(false, enable1Pc: true);
+        $txn->set('a1', 'v');
+        $txn->commit();
+
+        self::assertCount(0, $this->heartbeatRequests);
+        self::assertNotContains('KvCommit', $this->callSequence);
     }
 }

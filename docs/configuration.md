@@ -1715,8 +1715,14 @@ at a point where control returns to PHP. Those points are
 
 1. at the start of `commit()` for a pessimistic transaction, before the
    prewrite phase,
-2. after the primary region's prewrite has been acknowledged, and
-3. after the parallel fan-out of the secondary prewrites has completed.
+2. after the primary region's prewrite has been acknowledged,
+3. after the parallel fan-out of the secondary prewrites has completed, and
+4. in manual two-phase commit, before the commit timestamp is allocated,
+   when at least half of the base TTL has elapsed since the last heartbeat
+   (issue #852). Point 4 uses the same half-TTL criterion as points 2 and 3
+   moments earlier, so it normally stands down; it is the only automatic
+   heartbeat on the declined-1PC fallback, whose prewrite heartbeats are
+   suppressed.
 
 In the default two-phase path those are two separate checks. A multi-region
 async commit deliberately prewrites the primary **last** (the primary lock is
@@ -1728,13 +1734,14 @@ There is no heartbeat **inside** a `KvPrewrite` or `KvCommit` call: the gRPC
 call blocks in the extension and PHP has no timer that could run while it is
 in flight. Nor is there one between the individual secondary batches, because
 they are dispatched in parallel and the committer waits for the whole fan-out
-before checking the clock. If one RPC — or the gap between the last prewrite
-heartbeat and the primary commit, plus that commit RPC — takes longer than the
-lock TTL, the lock expires and a concurrent reader may resolve (roll back) the
-transaction. The later commit then fails with `TxnLockNotFound`. A
-single-region transaction **that fits in one request batch** (the default for
-small write sets) is the simplest case: it has exactly one prewrite RPC and
-therefore no between-RPC point at which a heartbeat could be sent. A larger
+before checking the clock. If one RPC — or the commit timestamp fetch plus
+the primary commit RPC after the last heartbeat — takes longer than the
+remaining lock TTL, the lock expires and a concurrent reader may resolve
+(roll back) the transaction. The later commit then fails with
+`TxnLockNotFound`. A single-region transaction **that fits in one request
+batch** (the default for small write sets) is the simplest case: it has
+exactly one prewrite RPC, so if that RPC itself outlives the TTL no
+heartbeat was possible at all. A larger
 single-region write set is split into a primary batch plus secondary batches
 in the same region and gets the same batch-boundary checks as a multi-region
 transaction, but no individual request can be heartbeated mid-flight.
