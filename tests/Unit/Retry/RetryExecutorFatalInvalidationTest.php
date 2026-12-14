@@ -249,6 +249,98 @@ class RetryExecutorFatalInvalidationTest extends TestCase
         $this->assertNull($this->cache->getByKey(self::KEY));
     }
 
+    public function testFatalStoreNotFoundInvalidatesOtherRegionsOnTheMissingStore(): void
+    {
+        // Lock resolution routes the primary key inside the executor call:
+        // a StoreNotFound for the primary region's store must drop that
+        // region's entry even though it is not the executor key's region,
+        // while the executor key's own region (different store) stays
+        // cached (issue #633).
+        $this->cache->put(new RegionInfo(
+            regionId: self::REGION_ID,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        ));
+        $primaryRegion = new RegionInfo(
+            regionId: 77,
+            leaderPeerId: 7,
+            leaderStoreId: 99,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'p',
+            endKey: 'q',
+        );
+        $this->cache->put($primaryRegion);
+        $executor = $this->createExecutor();
+
+        $error = new StoreNotFoundException(99);
+        $caught = null;
+        try {
+            $executor->execute(self::KEY, static function () use ($error): string {
+                throw $error;
+            });
+        } catch (StoreNotFoundException $e) {
+            $caught = $e;
+        }
+
+        $this->assertSame($error, $caught, 'fail closed: the original exception must propagate');
+
+        $this->assertInstanceOf(
+            RegionInfo::class,
+            $this->cache->getById(self::REGION_ID),
+            'the executor key region uses another store and must stay cached',
+        );
+        $this->assertNull(
+            $this->cache->getById(77),
+            'the primary region on the removed store must be dropped',
+        );
+        $this->assertSame(1, $this->metrics->getInvalidations('fatal_region_error'));
+    }
+    public function testFatalStoreNotFoundKeepsOtherRegionWithOnlyAFollowerOnTheMissingStore(): void
+    {
+        // The sweep drops regions whose LEADER is on the missing store.
+        // A region that merely has a peer there stays cached: in a
+        // replicated topology almost every region has a peer on any given
+        // store, so matching peers would empty the cache (issue #633).
+        $this->cache->put(new RegionInfo(
+            regionId: self::REGION_ID,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'm',
+        ));
+        $this->cache->put(new RegionInfo(
+            regionId: 78,
+            leaderPeerId: 8,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'p',
+            endKey: 'q',
+            peers: [new PeerInfo(peerId: 9, storeId: 99)],
+        ));
+        $executor = $this->createExecutor();
+
+        try {
+            $executor->execute(self::KEY, static function (): string {
+                throw new StoreNotFoundException(99);
+            });
+        } catch (StoreNotFoundException) {
+        }
+
+        $this->assertInstanceOf(
+            RegionInfo::class,
+            $this->cache->getById(78),
+            'a follower on the missing store does not stale the region',
+        );
+        $this->assertSame(0, $this->metrics->getInvalidations('fatal_region_error'));
+    }
     public function testInvalidatesRoutingOnFatalAcceptsStoreNotFound(): void
     {
         $this->assertTrue(RetryExecutor::invalidatesRoutingOnFatal(new StoreNotFoundException(7)));

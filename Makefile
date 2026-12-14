@@ -78,7 +78,7 @@ up:
 	@echo "Starting TiKV cluster..."
 	$(COMPOSE) up -d pd tikv1 tikv2 tikv3
 	@echo "Waiting for cluster to be healthy..."
-	@sleep 10
+	@scripts/lib/wait-for-cluster.sh "cluster"
 	@$(COMPOSE) ps
 
 # Stop TiKV cluster
