@@ -247,10 +247,17 @@ final readonly class RawKvScanner
         $results = [];
         $remaining = $limit;
         $clipper = new RegionRangeClipper();
+        $batchCursor = $cursor;
 
         foreach ($this->regionBatches($cursor, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
+            // Clip at this batch's cursor (issue #673): a region a merge
+            // produced between batches keeps its real bounds, and only its
+            // segment from the cursor on is read here.
             /** @var list<array{RegionInfo, string, string}> $segments */
-            $segments = iterator_to_array($clipper->clipForward($batch, $cursor, $endKey), false);
+            $segments = iterator_to_array($clipper->clipForward($batch, $batchCursor, $endKey), false);
+            if ($batch !== []) {
+                $batchCursor = $batch[count($batch) - 1]->endKey;
+            }
             if ($segments === []) {
                 continue;
             }

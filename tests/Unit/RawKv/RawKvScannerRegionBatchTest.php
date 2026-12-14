@@ -189,36 +189,37 @@ final class RawKvScannerRegionBatchTest extends TestCase
      */
     private function stubScan(): void
     {
-        $regions = $this->regions();
-
         $this->grpc->method('call')->willReturnCallback(
-            function (
+            fn(
                 string $address,
                 string $service,
                 string $method,
                 RawScanRequest $request,
-            ) use ($regions): RawScanResponse {
-                $response = new RawScanResponse();
-
-                // A forward scan resolves on its start key, a reverse scan on
-                // its end key (see RawKvScanner::executeReverseScanForSubRange()).
-                $resolutionKey = $request->getReverse() ? $request->getEndKey() : $request->getStartKey();
-
-                foreach ($regions as $index => $region) {
-                    if (!KeyOrder::inRange($resolutionKey, $region->startKey, $region->endKey)) {
-                        continue;
-                    }
-
-                    $pair = new KvPair();
-                    $pair->setKey($this->keyOf($index));
-                    $pair->setValue('v-' . $this->keyOf($index));
-                    $response->setKvs([...$response->getKvs(), $pair]);
-                    break;
-                }
-
-                return $response;
-            },
+            ): RawScanResponse => $this->scanResponseFor($request),
         );
+    }
+
+    private function scanResponseFor(RawScanRequest $request): RawScanResponse
+    {
+        $response = new RawScanResponse();
+
+        // A forward scan resolves on its start key, a reverse scan on
+        // its end key (see RawKvScanner::executeReverseScanForSubRange()).
+        $resolutionKey = $request->getReverse() ? $request->getEndKey() : $request->getStartKey();
+
+        foreach ($this->regions() as $index => $region) {
+            if (!KeyOrder::inRange($resolutionKey, $region->startKey, $region->endKey)) {
+                continue;
+            }
+
+            $pair = new KvPair();
+            $pair->setKey($this->keyOf($index));
+            $pair->setValue('v-' . $this->keyOf($index));
+            $response->setKvs([...$response->getKvs(), $pair]);
+            break;
+        }
+
+        return $response;
     }
 
     private function scanner(): RawKvScanner
@@ -327,5 +328,43 @@ final class RawKvScannerRegionBatchTest extends TestCase
         $this->assertSame($expected, array_column($result, 'key'));
         $this->assertCount(2, $this->scanRegionsCalls);
         $this->assertSame($this->boundary(RegionScanBatch::MAX_REGIONS), $this->scanRegionsCalls[1][0]);
+    }
+
+    public function testUnboundedScanMergedRegionBetweenBatchesIsNotReadTwice(): void
+    {
+        // The scanPage() path (limit: 0 pages through scanPage) must clip
+        // batch 2 at batch 2's cursor exactly like the sequential path:
+        // the merged region starts below it, and reading it from its real
+        // start would return the boundary row twice (issue #673).
+        $regions = $this->regions();
+
+        $merged = new RegionInfo(
+            regionId: 1000,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: $this->boundary(31),
+            endKey: $this->boundary(33),
+        );
+
+        $this->regionBatchAnswers = [
+            array_slice($regions, 0, RegionScanBatch::MAX_REGIONS),
+            [$merged],
+        ];
+
+        // The unbounded page fans its segments out over callAsync.
+        $this->grpc->method('callAsync')->willReturnCallback(
+            fn(string $address, string $service, string $method, RawScanRequest $request) => \CrazyGoat\TiKV\Client\Batch\GrpcFuture::completed($this->scanResponseFor($request)),
+        );
+
+        $result = $this->scanner()->scan('k000', '', 0, false);
+
+        $expected = [];
+        for ($index = 0; $index <= RegionScanBatch::MAX_REGIONS; $index++) {
+            $expected[] = $this->keyOf($index);
+        }
+
+        $this->assertSame($expected, array_column($result, 'key'));
     }
 }

@@ -32,7 +32,7 @@ use CrazyGoat\TiKV\Client\Util\KeyOrder;
  * requested end key, a non-advancing end key, a page shorter than the limit,
  * and a non-advancing cached chain all stop the enumeration.
  *
- * @see RegionScanBatch for the batch-size bound and the cursor trimming.
+ * @see RegionScanBatch for the batch-size bound and the cursor drop rule.
  */
 final readonly class RegionScanSource
 {

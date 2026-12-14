@@ -1265,8 +1265,8 @@ should not be "simplified" away:
    regions it can consume. Do not "simplify" this by asking PD for the region
    *above* the upper bound: that region does not exist when the upper bound
    sits exactly on a region boundary, which is the common case. A merge
-   between two descending batches is handled by
-   `RegionScanBatch::trimEndToCursor()`.
+   between two descending batches is handled by queueing segments clipped
+   to the reverse cursor (issue #673).
 
 Two smaller rules the same fix settled:
 
