@@ -192,6 +192,46 @@ final class KeyErrorMapperTest extends TestCase
         self::assertSame(KeyErrorOutcomeKind::Abort, $outcome->kind);
     }
 
+    public function testPessimisticLockAbortWinsOverCoSetRetryable(): void
+    {
+        $error = new KeyError();
+        $error->setAbort('abort text');
+        $error->setRetryable('retryable text');
+
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::PessimisticLock, 'pessimistic lock');
+
+        self::assertSame(KeyErrorOutcomeKind::Abort, $outcome->kind);
+        self::assertSame('abort text', $outcome->detail);
+    }
+
+    public function testCommitRetryableWinsOverCoSetAbort(): void
+    {
+        // Commit keeps the pre-#847 order: retryable before abort.
+        $error = new KeyError();
+        $error->setAbort('abort text');
+        $error->setRetryable('retryable text');
+
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::Commit, 'commit');
+
+        self::assertSame(KeyErrorOutcomeKind::Retryable, $outcome->kind);
+        self::assertSame('retryable text', $outcome->detail);
+    }
+
+    public function testEmptyPayloadPerProfileNamesTheOperation(): void
+    {
+        $cases = [
+            [KeyErrorProfile::Read, 'get', 'unknown error during get'],
+            [KeyErrorProfile::Commit, 'commit', 'unknown error during commit'],
+            [KeyErrorProfile::PessimisticLock, 'pessimistic lock', 'unknown error during pessimistic lock'],
+            [KeyErrorProfile::ResolveLock, 'resolve lock', 'unknown error during resolve lock'],
+        ];
+
+        foreach ($cases as [$profile, $operation, $expected]) {
+            $outcome = KeyErrorMapper::map(new KeyError(), $profile, $operation);
+            self::assertSame(KeyErrorOutcomeKind::Unknown, $outcome->kind);
+            self::assertSame($expected, $outcome->detail);
+        }
+    }
     public function testDescriberEmptyPayloadFallsBackWithOperationContext(): void
     {
         self::assertSame('unknown error during scan', KeyErrorDescriber::describe(new KeyError(), 'scan'));

@@ -259,8 +259,30 @@ final class TxnReaderBatchLockResolutionTest extends TestCase
         }
 
         $this->assertSame([], $this->resolves, 'no KvResolveLock may be sent for a fatal pair');
+        $this->assertNotContains('KvCheckTxnStatus', $this->methods);
     }
 
+    /**
+     * Issue #847 concrete order: a locked pair first, then the fatal
+     * abort pair. The abort still pre-empts: no status check and no
+     * resolve RPC run at all.
+     */
+    public function testScanLockedFirstThenFatalAbortStillPreemptsResolution(): void
+    {
+        $response = new ScanResponse();
+        $response->setPairs([$this->lockedPair('k1'), $this->abortPair(), $this->lockedPair('k2')]);
+        $this->readResponse = $response;
+
+        try {
+            $this->scanAll();
+            $this->fail('Expected the typed GC abort');
+        } catch (TxnAbortedByGcException) {
+        }
+
+        $this->assertSame([], $this->resolves, 'no KvResolveLock may be sent for a fatal pair');
+        $this->assertNotContains('KvCheckTxnStatus', $this->methods);
+        $this->assertNotContains('KvResolveLock', $this->methods);
+    }
     public function testBatchGetRetryablePairPreemptsLockResolution(): void
     {
         $response = new BatchGetResponse();

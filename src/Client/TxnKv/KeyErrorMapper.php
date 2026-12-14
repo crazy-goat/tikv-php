@@ -23,6 +23,14 @@ use CrazyGoat\TiKV\Client\Region\KeyErrorDescriber;
  *
  * - Heartbeat: `retryable`, then `abort`, then `locked` (never resolved —
  *   the only lock a heartbeat can report is the caller's own primary).
+ * - Prewrite: `deadlock`, `locked`, `conflict`, the named variants,
+ *   then `abort`, then `retryable`. (Before #847 the strings were tested
+ *   before the named variants; the flip changes only the message text
+ *   on co-set errors, still `TransactionConflictException`.)
+ * - PessimisticLock: `deadlock`, `locked`, `conflict`, then `abort`,
+ *   then `retryable` (same message-only flip as prewrite).
+ * - Read: `locked`, then `abort`, then `retryable` — a co-set GC abort
+ *   surfaces as the typed `TxnAbortedByGcException` (#847).
  * - Rollback: `locked`, then `abort` (a fatal abort is never swallowed by
  *   a structured variant — #559), then the success variants
  *   `txn_not_found`/`txn_lock_not_found`, then `conflict`, then `retryable`.
@@ -87,7 +95,7 @@ final class KeyErrorMapper
             'txn_not_found' => $error->getTxnNotFound(),
             'commit_ts_too_large' => $error->getCommitTsTooLarge(),
         ]);
-        if ($named instanceof \CrazyGoat\TiKV\Client\TxnKv\KeyErrorOutcome) {
+        if ($named instanceof KeyErrorOutcome) {
             return $named;
         }
         if (($abort = $error->getAbort()) !== '') {
@@ -186,7 +194,7 @@ final class KeyErrorMapper
             'txn_not_found' => $error->getTxnNotFound(),
             'txn_lock_not_found' => $error->getTxnLockNotFound(),
         ]);
-        if ($named instanceof \CrazyGoat\TiKV\Client\TxnKv\KeyErrorOutcome) {
+        if ($named instanceof KeyErrorOutcome) {
             return $named;
         }
         if (($retryable = $error->getRetryable()) !== '') {

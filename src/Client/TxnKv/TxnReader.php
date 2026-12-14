@@ -1022,8 +1022,8 @@ final readonly class TxnReader
             throw new TxnRetryableException($this->lockRetryMessage($operation), BackoffType::TxnLock);
         }
 
-        // Only an empty $pairErrors reaches here (callers guard on
-        // non-empty); there is nothing to resolve and nothing to throw.
+        // An empty $pairErrors falls through as a no-op (callers invoke
+        // this only with a non-empty list): nothing to resolve or throw.
     }
 
     /**

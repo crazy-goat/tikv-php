@@ -1027,7 +1027,7 @@ final readonly class LockResolver
             return;
         }
 
-        $detail = KeyErrorDescriber::describe($error);
+        $detail = KeyErrorDescriber::describe($error, 'resolve lock');
         $this->logger->warning('ResolveLock returned error', [
             'lockTs' => $lockTs,
             'error' => $detail,
@@ -1039,7 +1039,7 @@ final readonly class LockResolver
         // before the compatibility `retryable` string, which newer TiKV
         // co-sets with `txn_lock_not_found` (#559). Only a bare retryable
         // retries; every other variant fails closed.
-        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::ResolveLock);
+        $outcome = KeyErrorMapper::map($error, KeyErrorProfile::ResolveLock, 'resolve lock');
 
         if ($outcome->kind === KeyErrorOutcomeKind::Retryable) {
             throw new TxnRetryableException(
