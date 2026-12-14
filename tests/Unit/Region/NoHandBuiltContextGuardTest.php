@@ -103,7 +103,7 @@ final class NoHandBuiltContextGuardTest extends TestCase
             new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
         );
         foreach ($iterator as $file) {
-            if ($file->isFile() && str_ends_with($file->getFilename(), '.php')) {
+            if ($file instanceof \SplFileInfo && $file->isFile() && str_ends_with($file->getFilename(), '.php')) {
                 $files[] = $file->getPathname();
             }
         }

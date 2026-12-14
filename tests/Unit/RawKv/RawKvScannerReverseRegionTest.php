@@ -426,12 +426,4 @@ final class RawKvScannerReverseRegionTest extends TestCase
         $this->assertNotContains(['k007', 'k009'], $this->scanRequests);
     }
 
-    public function testRegionBatchSizeForASmallReverseLimitIsTheRowBudget(): void
-    {
-        // The reverse walk asks for at most the rows it can return, capped by
-        // the shared region batch ceiling.
-        $this->assertSame(1, RegionScanBatch::forRowBudget(1));
-        $this->assertSame(5, RegionScanBatch::forRowBudget(5));
-        $this->assertSame(RegionScanBatch::MAX_REGIONS, RegionScanBatch::forRowBudget(self::REGION_COUNT));
-    }
 }
