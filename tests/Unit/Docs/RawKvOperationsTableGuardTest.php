@@ -29,6 +29,10 @@ final class RawKvOperationsTableGuardTest extends TestCase
         self::assertNotFalse($end, 'a section follows RawKvClient Operations');
         $section = substr($doc, $start, $end - $start);
 
+        // Keyed by Class::method: a bare name counts for RawKvClient, a
+        // ScanIterator::next() row must not satisfy a (hypothetical)
+        // RawKvClient::next(). Rows are only credited when their Throws
+        // and Notes cells are non-empty (issue #812 review).
         $named = [];
         foreach (explode("\n", $section) as $line) {
             if (!str_starts_with($line, '| ')) {
@@ -36,6 +40,11 @@ final class RawKvOperationsTableGuardTest extends TestCase
             }
             $cells = explode('|', $line);
             $firstCell = $cells[1] ?? '';
+            $throwsCell = trim($cells[2] ?? '');
+            $notesCell = trim($cells[3] ?? '');
+            if ($throwsCell === '' || $notesCell === '') {
+                continue;
+            }
             if (
                 preg_match_all('/`([^`]*)`/', $firstCell, $m) === 0
                 && preg_match_all('/([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $firstCell, $m) === 0
@@ -43,20 +52,28 @@ final class RawKvOperationsTableGuardTest extends TestCase
                 continue;
             }
             foreach ($m[1] as $raw) {
-                // `batchGet(array)` -> `batchGet`; `Class::next()` -> `next`.
+                // `batchGet(array)` -> RawKvClient::batchGet;
+                // `ScanIterator::next()` -> ScanIterator::next.
                 $beforeParen = explode('(', $raw)[0];
                 $parts = explode('::', trim($beforeParen));
-                $named[end($parts)] = true;
+                $methodName = end($parts);
+                $className = count($parts) > 1 ? $parts[0] : RawKvClient::class;
+                $named[$className . '::' . $methodName] = true;
             }
         }
 
-        $missing = [];
         $reflection = new ReflectionClass(RawKvClient::class);
+        self::assertFalse(
+            $reflection->getParentClass(),
+            'RawKvClient has no parent class: the declaring-class filter below keeps full coverage',
+        );
+
+        $missing = [];
         foreach ($reflection->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
             if ($method->getDeclaringClass()->getName() !== RawKvClient::class) {
                 continue;
             }
-            if (!isset($named[$method->getName()])) {
+            if (!isset($named[RawKvClient::class . '::' . $method->getName()])) {
                 $missing[] = $method->getName();
             }
         }
