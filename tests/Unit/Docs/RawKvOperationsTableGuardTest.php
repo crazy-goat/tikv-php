@@ -36,8 +36,10 @@ final class RawKvOperationsTableGuardTest extends TestCase
             }
             $cells = explode('|', $line);
             $firstCell = $cells[1] ?? '';
-            if (preg_match_all('/`([A-Za-z_][A-Za-z0-9_]*)[^`]*`/', $firstCell, $m) === 0
-                && preg_match_all('/([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $firstCell, $m) === 0) {
+            if (
+                preg_match_all('/`([A-Za-z_][A-Za-z0-9_]*)[^`]*`/', $firstCell, $m) === 0
+                && preg_match_all('/([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $firstCell, $m) === 0
+            ) {
                 continue;
             }
             foreach ($m[1] as $name) {
