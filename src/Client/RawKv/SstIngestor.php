@@ -200,17 +200,15 @@ final readonly class SstIngestor
                 // (split/merge), so the last resolved ID is reported.
                 $failedRegionId = $region->regionId;
                 try {
-                    $appliedRegionIds = [
-                        ...$appliedRegionIds,
-                        ...$this->ingestRegionKeysWithRetry(
-                            $executor,
-                            $regionKeys,
-                            $keyValuePairs,
-                            $ttl,
-                            $columnFamily,
-                            $failedRegionId,
-                        ),
-                    ];
+                    $this->ingestRegionKeysWithRetry(
+                        $executor,
+                        $regionKeys,
+                        $keyValuePairs,
+                        $ttl,
+                        $columnFamily,
+                        $failedRegionId,
+                        $appliedRegionIds,
+                    );
                 } catch (TiKvException $e) {
                     if ($appliedRegionIds === []) {
                         throw $e;
@@ -431,17 +429,19 @@ final readonly class SstIngestor
      * the group's last key, the fitting prefix is ingested into it and
      * the remainder goes through this method recursively against its own
      * region — instead of re-sending an out-of-region SST until the retry
-     * budget is exhausted. Each recursive level consumes at least the
-     * group's first key (the resolver returns the region containing it),
-     * so the recursion terminates.
+     * budget is exhausted. The containment guard below keeps that
+     * recursion progressing even if a resolver ever returned a region
+     * that does not contain the first key.
      *
      * @param string[] $keys
      * @param array<string, string> $keyValuePairs
      * @param int $lastResolvedRegionId Set to the region ID of the last
      *     resolution attempt, so a failure reports the region that actually
      *     rejected the SST rather than the grouping-time one
-     * @return list<int> Region IDs the successful attempts ingested into,
-     *     in application order (more than one after a split re-group)
+     * @param list<int> $appliedRegionIds Regions actually ingested so far,
+     *     appended to immediately after each successful ingest — including
+     *     a fitting prefix whose remainder then fails, so the partial
+     *     failure report never loses an applied region (issue #895 review)
      *
      * @throws TiKvException
      */
@@ -452,10 +452,11 @@ final readonly class SstIngestor
         ?int $ttl,
         string $columnFamily,
         int &$lastResolvedRegionId,
-    ): array {
+        array &$appliedRegionIds,
+    ): void {
         $targetStoreId = null;
 
-        return $executor->execute(
+        $executor->execute(
             $keys[0],
             function () use (
                 $executor,
@@ -465,7 +466,8 @@ final readonly class SstIngestor
                 $columnFamily,
                 &$targetStoreId,
                 &$lastResolvedRegionId,
-            ): array {
+                &$appliedRegionIds,
+            ): void {
                 // Reset per attempt: a failure inside getRegionInfo() must
                 // not report the previous attempt's store (issue #197).
                 $targetStoreId = null;
@@ -476,10 +478,22 @@ final readonly class SstIngestor
                 $targetStoreId = $region->leaderStoreId;
                 $lastResolvedRegionId = $region->regionId;
 
+                // Containment guard (issue #895 review): a resolver that
+                // returns a region not containing the first key would make
+                // the split recursion below consume nothing and loop.
+                // Fail closed as a retryable region error instead; a
+                // deterministic bad answer then exhausts the budget.
+                if (!KeyOrder::inRange($keys[0], $region->startKey, $region->endKey)) {
+                    throw new RegionException('SST ingest', sprintf(
+                        'Resolved region %d does not contain its first key %s',
+                        $region->regionId,
+                        $this->keyRedactor->redactKey($keys[0]),
+                    ));
+                }
+
                 // Split shrink check (issue #895): keys are sorted, so the
-                // keys this region still covers form a prefix. The first
-                // key's region contains it by construction; the last key
-                // may sit outside after a split.
+                // keys this region still covers form a prefix; the last
+                // key may sit outside after a split.
                 $fittingKeys = [];
                 $remainingKeys = [];
                 foreach ($keys as $key) {
@@ -490,16 +504,13 @@ final readonly class SstIngestor
                     }
                 }
 
-                if ($remainingKeys === []) {
-                    $this->ingestRegionKeys($region, $keys, $keyValuePairs, $ttl, $columnFamily);
-
-                    return [$region->regionId];
+                $this->ingestRegionKeys($region, $fittingKeys, $keyValuePairs, $ttl, $columnFamily);
+                if (!in_array($region->regionId, $appliedRegionIds, true)) {
+                    $appliedRegionIds[] = $region->regionId;
                 }
 
-                $appliedRegionIds = [];
-                if ($fittingKeys !== []) {
-                    $this->ingestRegionKeys($region, $fittingKeys, $keyValuePairs, $ttl, $columnFamily);
-                    $appliedRegionIds[] = $region->regionId;
+                if ($remainingKeys === []) {
+                    return;
                 }
 
                 // The remainder is a fresh group for its own region. A
@@ -507,18 +518,21 @@ final readonly class SstIngestor
                 // outer execute() may retry the whole attempt (including
                 // the fitting prefix, which re-ingests idempotently) —
                 // the same re-run shape a retryable failure after a
-                // partial write already had.
-                return [
-                    ...$appliedRegionIds,
-                    ...$this->ingestRegionKeysWithRetry(
-                        $executor,
-                        $remainingKeys,
-                        $keyValuePairs,
-                        $ttl,
-                        $columnFamily,
-                        $lastResolvedRegionId,
-                    ),
-                ];
+                // partial write already had. The outer store attribution
+                // is cleared while the remainder runs, so a remainder
+                // failure is not recorded against this region's leader;
+                // the recursive call attributes its own attempts.
+                $targetStoreId = null;
+                $this->ingestRegionKeysWithRetry(
+                    $executor,
+                    $remainingKeys,
+                    $keyValuePairs,
+                    $ttl,
+                    $columnFamily,
+                    $lastResolvedRegionId,
+                    $appliedRegionIds,
+                );
+                $targetStoreId = $region->leaderStoreId;
             },
             targetStoreId: static function () use (&$targetStoreId): ?int {
                 return $targetStoreId;
