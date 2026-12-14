@@ -178,10 +178,10 @@ final class PrimaryLockKeepAliveTest extends TestCase
             regionResolver: $resolver,
             maxBackoffMs: 20000,
             retryDeadlineMs: 3000,
+            enable1Pc: $enable1Pc,
             eagerPessimisticLocks: $eagerPessimisticLocks,
             optimisticLockTtlMs: $optimisticLockTtlMs,
             pessimisticLockTtlMs: $pessimisticLockTtlMs,
-            enable1Pc: $enable1Pc,
             clock: fn(): int => $this->nowMs,
         );
     }
@@ -571,4 +571,5 @@ final class PrimaryLockKeepAliveTest extends TestCase
 
         self::assertCount(0, $this->heartbeatRequests);
         self::assertNotContains('KvCommit', $this->callSequence);
-    }}
+    }
+}
