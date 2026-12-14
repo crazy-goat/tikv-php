@@ -864,8 +864,8 @@ class PdClientTest extends TestCase
                 $this->anything(),
                 'ScanRegions',
                 $this->callback(function (\CrazyGoat\Proto\Pdpb\ScanRegionsRequest $req): bool {
-                    $this->assertSame('start-key', $req->getStartKey());
-                    $this->assertSame('end-key', $req->getEndKey());
+                    $this->assertSame('end-key', $req->getStartKey());
+                    $this->assertSame('start-key', $req->getEndKey());
                     $this->assertSame(10, $req->getLimit());
                     return true;
                 }),
@@ -874,7 +874,7 @@ class PdClientTest extends TestCase
             ->willReturn($response);
 
         $client = new PdClient($grpc, 'pd:2379');
-        $client->scanRegions('start-key', 'end-key', 10);
+        $client->scanRegions('end-key', 'start-key', 10);
     }
 
     // ========================================================================
@@ -1015,10 +1015,10 @@ class PdClientTest extends TestCase
                 $this->anything(),
                 'ScanRegions',
                 $this->callback(function (\CrazyGoat\Proto\Pdpb\ScanRegionsRequest $req): bool {
-                    // EncodeBytes("start") = 7374617274000000fc,
-                    // EncodeBytes("end")   = 656e640000000000fa.
-                    $this->assertSame('7374617274000000fc', bin2hex($req->getStartKey()));
-                    $this->assertSame('656e640000000000fa', bin2hex($req->getEndKey()));
+                    // EncodeBytes("end")   = 656e640000000000fa,
+                    // EncodeBytes("start") = 7374617274000000fc.
+                    $this->assertSame('656e640000000000fa', bin2hex($req->getStartKey()));
+                    $this->assertSame('7374617274000000fc', bin2hex($req->getEndKey()));
                     return true;
                 }),
                 $this->anything(),
@@ -1026,7 +1026,7 @@ class PdClientTest extends TestCase
             ->willReturn($response);
 
         $client = new PdClient($grpc, 'pd:2379', codec: $codec);
-        $client->scanRegions('start', 'end');
+        $client->scanRegions('end', 'start');
     }
 
     public function testScanRegionsDecodesBoundariesInTxnMode(): void

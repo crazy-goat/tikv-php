@@ -38,6 +38,7 @@ use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\Observability\DebugLogging;
 use CrazyGoat\TiKV\Client\RawKv\Dto\RegionInfoMapper;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
+use CrazyGoat\TiKV\Client\Region\RegionRangeClipper;
 use Google\Protobuf\Internal\Message;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -296,6 +297,10 @@ final class PdClient implements PdClientInterface
      */
     public function scanRegions(string $startKey, string $endKey, int $limit = 0, ?int $timeoutMs = null): array
     {
+        // Fail closed on a reversed range (issue #850): PD would answer an
+        // undefined region list for it, and callers read that as "empty".
+        RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'scanRegions');
+
         [$encodedStart, $encodedEnd] = $this->codec->encodeRange($startKey, $endKey);
 
         $request = new ScanRegionsRequest();

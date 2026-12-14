@@ -1626,6 +1626,25 @@ class TransactionTest extends TestCase
         $this->assertSame(['KvScan', 'KvCheckTxnStatus'], $methods);
     }
 
+    /**
+     * Issue #850: a reversed transactional scan range is rejected before
+     * any PD or store RPC, like the RawKV scanners.
+     */
+    public function testScanRejectsReversedRangeWithoutAnyRpc(): void
+    {
+        $this->pdClient->expects($this->never())->method('scanRegions');
+        $this->grpc->expects($this->never())->method('call');
+        $this->grpc->expects($this->never())->method('callAsync');
+
+        $txn = $this->createTransaction(['pessimistic' => false]);
+
+        try {
+            $txn->scan('z', 'a');
+            $this->fail('Expected InvalidArgumentException for a reversed scan range');
+        } catch (\CrazyGoat\TiKV\Client\Exception\InvalidArgumentException $e) {
+            $this->assertStringContainsString('start key must not sort after end key', $e->getMessage());
+        }
+    }
     public function testScanWithLimitZeroUsesMaxScanLimit(): void
     {
         $region = $this->makeRegion(1, '', '');

@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- `Transaction::scan()` (and `PdClient::scanRegions()`) now reject a reversed range with `InvalidArgumentException` before any RPC, like the RawKV scanners, instead of returning an undefined empty result (issue #850).
 - `bin/pick-issue.sh` now parses GitHub timestamps as UTC on both GNU and BSD `date` (`date -u`), so `age_days` and the ranking no longer shift by the local UTC offset on macOS (issue #659).
 - A `StoreNotFoundException` now invalidates every cached region on the removed store, not only the executor key's region, so a stale primary-lock region found during lock resolution no longer keeps failing reads (issue #633).
 - A per-pair `KeyError` in a parallel-scan response no longer fails the scan: `scanSegmentsInParallel()` now re-runs the whole page through the sequential retrying path, and the `batchScan()` waiter re-runs the affected sub-range through `executeScanForRegion()` (issue #631).

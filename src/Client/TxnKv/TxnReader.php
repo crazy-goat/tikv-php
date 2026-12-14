@@ -341,6 +341,11 @@ final readonly class TxnReader
             // upper bound is not +infinity and an inverted range is rejected
             // before any PD or store RPC (issue #435, GAP-21).
             RegionRangeClipper::assertReverseRangeOrder($startKey, $endKey, 'scan');
+        } else {
+            // Forward parity with the RawKV scanners (issue #850): a
+            // reversed range is rejected here instead of resolving no
+            // regions and returning an undefined empty result.
+            RegionRangeClipper::assertForwardRangeOrder($startKey, $endKey, 'scan');
         }
 
         // `limit: 0` means "the whole range"; the scan budget is the cap and
