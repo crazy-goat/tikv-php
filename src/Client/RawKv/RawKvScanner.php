@@ -533,7 +533,10 @@ final readonly class RawKvScanner
         $remaining = $limit;
         $clipper = new RegionRangeClipper();
 
-        foreach ($this->reverseRegionBatches($startKey, $endKey, RegionScanBatch::forRowBudget($limit)) as $batch) {
+        // No four-region floor here (issue #674): the reverse walk resolves
+        // regions one by one from the top, so a wider batch saves no PD
+        // round trip and would only resolve regions the page may not need.
+        foreach ($this->reverseRegionBatches($startKey, $endKey, max(1, min($limit, RegionScanBatch::MAX_REGIONS))) as $batch) {
             /** @var list<array{RegionInfo, string, string}> $segments */
             $segments = iterator_to_array($clipper->clipReverse($batch, $startKey, $endKey), false);
             if ($segments === []) {
