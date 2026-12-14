@@ -145,6 +145,11 @@ final class BenchPd implements PdClientInterface
         return $store;
     }
 
+    public function invalidateStore(int $storeId): bool
+    {
+        return false;
+    }
+
     public function getAllStores(): array
     {
         return [];

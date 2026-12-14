@@ -42,9 +42,6 @@ class StoreCacheWiringTest extends TestCase
         return $store;
     }
 
-    /**
-     * @param array<string, mixed> $options
-     */
     private function assertResolverDropsPdClientEntry(object $client, ?object $resolverOwner, string $resolverProperty): void
     {
         $pdClient = $this->property($client, 'pdClient');
