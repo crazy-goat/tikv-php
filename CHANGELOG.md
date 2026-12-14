@@ -25,6 +25,7 @@ policy now classifies as internal.
 
 ### Added
 
+- `docs/error-handling.md` now lists every public `RawKvClient` method in the RawKvClient Operations table — the missing `reapIdleChannels()` row plus `refreshRegionCache()`, `preloadRegions()` and `__destruct()` — and `RawKvOperationsTableGuardTest` fails if a future public method lacks a row (issue #812).
 - The BatchCommands multiplexed stream now pins its pooled channel for its whole lifetime (issue #658): `GrpcBatchCommandsTransport::forClient()` opens streams on `GrpcClient::pinChannel()` (one held in-flight slot, which both evictors already skip) and releases the pin exactly once when the stream is closed or discarded, instead of leaving an open stream's channel as an LRU/idle eviction candidate.
 - Scans no longer receive doctored `RegionInfo` copies from `RegionScanBatch`: batches drop regions lying entirely below the batch cursor and the call sites clip each batch at its cursor (the reverse walks queue already-clipped segments), so every `RegionInfo` a scan holds describes a range the cluster has (issue #673).
 - `BatchAsyncExecutor::executeParallel()` now cancels the already-dispatched futures when a dispatch callable throws a non-`TiKvException` throwable (e.g. a `TypeError`), matching the wait phase escape instead of leaving the sends in flight until their deadlines (issue #656).
