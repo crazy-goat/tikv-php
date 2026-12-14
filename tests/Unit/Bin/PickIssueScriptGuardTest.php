@@ -165,7 +165,11 @@ class PickIssueScriptGuardTest extends TestCase
             exec('TZ=Europe/Warsaw bash ' . escapeshellarg($tmp) . ' 2>/dev/null', $output, $exit);
 
             self::assertSame(0, $exit);
-            self::assertSame(['1786282080'], $output, 'created_at must parse as UTC under TZ=Europe/Warsaw (issue #659).');
+            self::assertSame(
+                ['1786282080'],
+                $output,
+                'created_at must parse as UTC under TZ=Europe/Warsaw (issue #659).',
+            );
         } finally {
             @unlink($tmp);
         }
