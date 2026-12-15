@@ -23,6 +23,8 @@ policy now classifies as internal.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
 ### Added
 
 - Async-commit lock finalization now resolves the transaction's primary key instead of the encountered lock's key, so a secondary lock encountered in another region no longer leaves the primary lock behind (issue #845).
@@ -875,7 +877,8 @@ $3- Both clients now accept a custom retry classifier (issue #719). `options['re
 - Branch protection rules requiring CI checks and approvals
 - PHP 8.2, 8.3, 8.4 support
 
-[Unreleased]: https://github.com/crazy-goat/tikv-php/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/crazy-goat/tikv-php/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/crazy-goat/tikv-php/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/crazy-goat/tikv-php/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/crazy-goat/tikv-php/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/crazy-goat/tikv-php/compare/v0.11.0...v0.12.0
