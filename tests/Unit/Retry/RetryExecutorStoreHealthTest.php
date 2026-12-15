@@ -198,6 +198,70 @@ class RetryExecutorStoreHealthTest extends TestCase
         $this->assertTrue($this->tracker->isAvailable(self::STORE_ID));
     }
 
+    public function testSlowSuccessfulResponsesDemoteTheStore(): void
+    {
+        $this->useSlowThresholdTracker(10);
+        $executor = $this->executor(maxAttempts: 3);
+
+        $slowOperation = static function (): string {
+            usleep(50_000);
+
+            return 'ok';
+        };
+
+        for ($i = 0; $i < 3; $i++) {
+            $result = $executor->execute(
+                self::KEY,
+                $slowOperation,
+                null,
+                static fn(): int => self::STORE_ID,
+            );
+            self::assertSame('ok', $result);
+        }
+
+        self::assertFalse($this->tracker->isAvailable(self::STORE_ID));
+        self::assertSame(1, $this->metrics->getStoreUnhealthyCount(self::STORE_ID));
+        self::assertNull($this->regionCache->getById(99));
+        // Both cached regions are led by store 1, so demotion drops both.
+        self::assertSame(2, $this->metrics->getInvalidations('store_unhealthy'));
+    }
+
+    public function testFastSuccessfulResponsesDoNotDemoteTheStore(): void
+    {
+        $this->useSlowThresholdTracker(10);
+        $executor = $this->executor(maxAttempts: 3);
+
+        for ($i = 0; $i < 3; $i++) {
+            $result = $executor->execute(
+                self::KEY,
+                static fn(): string => 'ok',
+                null,
+                static fn(): int => self::STORE_ID,
+            );
+            self::assertSame('ok', $result);
+        }
+
+        self::assertTrue($this->tracker->isAvailable(self::STORE_ID));
+        self::assertSame(0, $this->metrics->getStoreUnhealthyCount(self::STORE_ID));
+        self::assertSame(0, $this->tracker->getConsecutiveFailures(self::STORE_ID));
+    }
+
+    private function useSlowThresholdTracker(int $slowThresholdMs): void
+    {
+        $this->tracker = new StoreHealthTracker(
+            metrics: $this->metrics,
+            clockMs: fn(): int => $this->now,
+            slowResponseThresholdMs: $slowThresholdMs,
+        );
+        $this->resolver = new RegionResolver(
+            $this->pdClient,
+            $this->regionCache,
+            $this->metrics,
+            logger: new NullLogger(),
+            storeHealth: $this->tracker,
+        );
+    }
+
     private function executor(int $maxAttempts): RetryExecutor
     {
         return new RetryExecutor(

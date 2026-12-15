@@ -709,6 +709,37 @@ final readonly class RegionResolver
             return;
         }
 
+        $this->invalidateLeaderRegionsAfterDemotion($storeId);
+    }
+
+    /**
+     * The slow-response threshold of the health tracker (issue #915), in
+     * milliseconds; `0` means slow-but-successful responses never demote.
+     */
+    public function slowResponseThresholdMs(): int
+    {
+        return $this->storeHealth->slowResponseThresholdMs();
+    }
+
+    /**
+     * Record one completed response that took $durationMs against a store
+     * (issue #915). Slower than the configured threshold demotes exactly
+     * like {@see recordStoreFailure()}; anything else recovers the store
+     * like {@see recordStoreSuccess()}.
+     */
+    public function recordStoreResponse(int $storeId, int $durationMs): void
+    {
+        if ($storeId <= 0) {
+            return;
+        }
+
+        if ($this->storeHealth->recordResponse($storeId, $durationMs)) {
+            $this->invalidateLeaderRegionsAfterDemotion($storeId);
+        }
+    }
+
+    private function invalidateLeaderRegionsAfterDemotion(int $storeId): void
+    {
         // Issue #913: the cache drops its own leader regions behind a
         // narrow seam instead of materialising every cached region here.
         $invalidatedRegionIds = $this->regionCache->invalidateLeaderRegions($storeId, 'store_unhealthy');

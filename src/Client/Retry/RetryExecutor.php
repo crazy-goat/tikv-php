@@ -146,6 +146,10 @@ final readonly class RetryExecutor
         $budget = $this->budget ?? $this->newBudget();
         $attempt = 0;
         $lastError = null;
+        // Issue #915: a store that answers slowly but successfully must
+        // trip the breaker too. The threshold is immutable per resolver,
+        // so read it once; 0 (the default) skips timing entirely.
+        $slowThresholdMs = $this->regionResolver->slowResponseThresholdMs();
 
         while (true) {
             // Enforce absolute attempt cap before running the operation.
@@ -183,8 +187,12 @@ final readonly class RetryExecutor
             }
 
             try {
+                $startedAtNs = $slowThresholdMs > 0 ? hrtime(true) : 0;
                 $result = $operation();
-                $this->recordStoreSuccess($key, $targetStoreId);
+                $durationMs = $slowThresholdMs > 0
+                    ? (int) ((hrtime(true) - $startedAtNs) / 1_000_000)
+                    : 0;
+                $this->recordStoreSuccess($key, $targetStoreId, $durationMs);
                 $this->recordStoreOutcome($targetStoreId, true, null);
 
                 return $result;
@@ -855,15 +863,21 @@ final readonly class RetryExecutor
      *
      * @param (callable(): ?int)|null $targetStoreId
      */
-    private function recordStoreSuccess(string $key, ?callable $targetStoreId): void
+    private function recordStoreSuccess(string $key, ?callable $targetStoreId, int $durationMs = 0): void
     {
-        if ($targetStoreId === null && !$this->regionResolver->hasTrackedStoreFailures()) {
+        // A measured duration must reach the tracker even for a store with
+        // no tracked failures yet (issue #915): slow successes are how its
+        // counter starts. An unmeasured success on an untracked store is a
+        // no-op, so it keeps the cheap early return.
+        if ($targetStoreId === null && !$this->regionResolver->hasTrackedStoreFailures() && $durationMs === 0) {
             return;
         }
 
         $storeId = $this->failedStoreIdFor($key, $targetStoreId);
         if ($storeId !== null) {
-            $this->regionResolver->recordStoreSuccess($storeId);
+            // Issue #915: a slow-enough success counts toward demotion
+            // instead of resetting the failure counter.
+            $this->regionResolver->recordStoreResponse($storeId, $durationMs);
         }
     }
 
