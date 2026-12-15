@@ -856,10 +856,9 @@ Closing is the mirror image of creating:
   `ownsGrpcClient` / `ownsPdClient` to `false`, so `close()` and the
   destructor leave both **given** connections open and you can share them
   with other clients — pass `ownsGrpcClient: true` / `ownsPdClient: true` to
-  transfer ownership. `TxnKvClient` still defaults `ownsGrpcClient` to `true`
-  and always closes its PD client; pass `ownsGrpcClient: false` there. #990
-  tracks aligning it with `RawKvClient`. Either way, the client still clears
-  its own region cache.
+  transfer ownership. `TxnKvClient` follows the same rule since #990:
+  `ownsGrpcClient` and the new `ownsPdClient` both default to `false` there.
+  Either way, the client still clears its own region cache.
 
 ```php
 use CrazyGoat\TiKV\Client\Grpc\GrpcClient;

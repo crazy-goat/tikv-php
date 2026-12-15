@@ -346,6 +346,7 @@ class TxnKvClientCloseTransactionTest extends TestCase
             maxBackoffMs: $maxBackoffMs,
             logger: $this->logger,
             ownsGrpcClient: $ownsGrpcClient,
+            ownsPdClient: true,
         );
     }
 

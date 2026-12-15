@@ -134,15 +134,12 @@ interface GrpcClientInterface
      *   the property of the application — the client never closes it, so the
      *   same transport can be shared by several clients. Close it yourself
      *   when the application is done with it;
-     * - a client assembled by hand (`new RawKvClient($pdClient, $grpc)`) is
-     *   given a transport it did not create. Whether this call closes it is
-     *   controlled by the `ownsGrpcClient` flag, whose default differs between
-     *   the two clients: `RawKvClient` defaults to `false`, so it does **not**
-     *   close the transport and the caller keeps owning it — pass
-     *   `ownsGrpcClient: true` to transfer ownership. `TxnKvClient` still
-     *   defaults to `true` for backward compatibility (#990 tracks
-     *   aligning it), so a hand-assembled `TxnKvClient` **does** close the
-     *   transport — pass `ownsGrpcClient: false` to keep it open.
+     * - a client assembled by hand (`new RawKvClient($pdClient, $grpc)` or
+     *   `new TxnKvClient($pdClient, $grpc)`) is given a transport it did not
+     *   create. Both clients default `ownsGrpcClient` to `false`, so the
+     *   client does **not** close the transport and the caller keeps owning
+     *   it — pass `ownsGrpcClient: true` to transfer ownership (issues #204,
+     *   #990).
      *
      * "Close" means this client's handles: ext-grpc keeps the underlying
      * channel in its process-global persistent table, so the TCP connection
