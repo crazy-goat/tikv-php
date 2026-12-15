@@ -104,13 +104,6 @@ final class StoreHealthTracker
     }
 
     /**
-     * Record one successful RPC against a store.
-     *
-     * Resets the consecutive-failure counter and clears the unhealthy state.
-     * A success while half-open is the recovery signal: it emits the healthy
-     * transition to metrics.
-     */
-    /**
      * The slow-response threshold in milliseconds (issue #915); `0` means
      * slow-but-successful responses never count toward demotion.
      */
@@ -139,6 +132,13 @@ final class StoreHealthTracker
         return false;
     }
 
+    /**
+     * Record one successful RPC against a store.
+     *
+     * Resets the consecutive-failure counter and clears the unhealthy state.
+     * A success while half-open is the recovery signal: it emits the healthy
+     * transition to metrics.
+     */
     public function recordSuccess(int $storeId): void
     {
         if ($storeId <= 0) {

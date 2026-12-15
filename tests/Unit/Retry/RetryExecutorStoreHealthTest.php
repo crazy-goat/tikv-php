@@ -246,6 +246,29 @@ class RetryExecutorStoreHealthTest extends TestCase
         self::assertSame(0, $this->tracker->getConsecutiveFailures(self::STORE_ID));
     }
 
+    public function testSlowSuccessfulResponsesDemoteWithoutAStoreProvider(): void
+    {
+        // Issue #915 (review): with no provider the executor falls back to
+        // the cached region's leader; a measured slow duration must still
+        // reach the tracker even before any failure is tracked.
+        $this->useSlowThresholdTracker(10);
+        $executor = $this->executor(maxAttempts: 3);
+
+        $slowOperation = static function (): string {
+            usleep(50_000);
+
+            return 'ok';
+        };
+
+        for ($i = 0; $i < 3; $i++) {
+            $result = $executor->execute(self::KEY, $slowOperation);
+            self::assertSame('ok', $result);
+        }
+
+        self::assertFalse($this->tracker->isAvailable(self::STORE_ID));
+        self::assertSame(1, $this->metrics->getStoreUnhealthyCount(self::STORE_ID));
+    }
+
     private function useSlowThresholdTracker(int $slowThresholdMs): void
     {
         $this->tracker = new StoreHealthTracker(
