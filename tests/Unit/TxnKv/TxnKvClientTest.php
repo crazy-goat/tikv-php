@@ -1158,12 +1158,54 @@ class TxnKvClientTest extends TestCase
         $client->close();
     }
 
-    public function testCreateRejectsAnInvalidStoreHealthOption(): void
+    public function testCreateUsesStoreHealthDefaults(): void
     {
+        $client = TxnKvClient::create(['pd:2379'], options: [
+            'grpcClient' => $this->createMock(GrpcClientInterface::class),
+        ]);
+
+        $resolver = (new \ReflectionProperty(TxnKvClient::class, 'regionResolver'))->getValue($client);
+        self::assertInstanceOf(RegionResolver::class, $resolver);
+        $tracker = (new \ReflectionProperty(RegionResolver::class, 'storeHealth'))->getValue($resolver);
+        self::assertInstanceOf(StoreHealthTracker::class, $tracker);
+        self::assertSame(3, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
+        self::assertSame(1000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
+        self::assertSame(60000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+
+        $client->close();
+    }
+
+    /**
+     * @return iterable<string, array{string, mixed, string}>
+     */
+    public static function invalidStoreHealthOptionProvider(): iterable
+    {
+        yield 'threshold zero' => ['storeHealthFailureThreshold', 0, "options['storeHealthFailureThreshold'] must be >= 1"];
+        yield 'threshold string' => ['storeHealthFailureThreshold', '3', "options['storeHealthFailureThreshold'] must be an int, string given"];
+        yield 'cooldown negative' => ['storeHealthCooldownMs', -1, "options['storeHealthCooldownMs'] must be >= 0"];
+        yield 'window zero' => ['storeHealthFailureWindowMs', 0, "options['storeHealthFailureWindowMs'] must be >= 1"];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidStoreHealthOptionProvider')]
+    public function testCreateRejectsAnInvalidStoreHealthOption(string $key, mixed $value, string $message): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        TxnKvClient::create(['pd:2379'], options: ['grpcClient' => $this->createMock(GrpcClientInterface::class), $key => $value]);
+    }
+
+    public function testV2CreateRejectsAnInvalidStoreHealthOptionBeforeAnyPdRpc(): void
+    {
+        // Issue #914 (review): with API V2 the keyspace resolution costs
+        // a PD RPC; the configuration error must still win.
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage("options['storeHealthFailureThreshold'] must be >= 1");
 
-        TxnKvClient::create(['pd:2379'], options: ['storeHealthFailureThreshold' => 0]);
+        TxnKvClient::create(['127.0.0.1:2379'], options: [
+            'apiVersion' => 2,
+            'storeHealthFailureThreshold' => 0,
+        ]);
     }
 
     // ========================================================================

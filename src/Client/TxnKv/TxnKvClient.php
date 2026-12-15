@@ -464,6 +464,28 @@ final class TxnKvClient
     {
         self::assertSlowLogNotConfigured($options);
 
+        // Resolve the store-health options before the factory runs: with
+        // API V2 the factory resolves the keyspace through PD, and a
+        // configuration error must win over that RPC (issue #914).
+        $storeHealthFailureThreshold = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_THRESHOLD,
+            self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
+            1,
+        );
+        $storeHealthCooldownMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_COOLDOWN_MS,
+            self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
+            0,
+        );
+        $storeHealthFailureWindowMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            1,
+        );
+
         // V1 TxnKV resolves regions in the memory-comparable-encoded key
         // space; API V2 adds its mode/keyspace prefix at the shared
         // transport boundary. PD boundaries are decoded before caching.
@@ -506,24 +528,9 @@ final class TxnKvClient
             tracer: $bundle->tracer,
             retryClassifier: self::resolveRetryClassifier($options),
             keyRedactor: self::resolveKeyRedactor($options),
-            storeHealthFailureThreshold: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_FAILURE_THRESHOLD,
-                self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
-                1,
-            ),
-            storeHealthCooldownMs: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_COOLDOWN_MS,
-                self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
-                0,
-            ),
-            storeHealthFailureWindowMs: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_FAILURE_WINDOW_MS,
-                self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
-                1,
-            ),
+            storeHealthFailureThreshold: $storeHealthFailureThreshold,
+            storeHealthCooldownMs: $storeHealthCooldownMs,
+            storeHealthFailureWindowMs: $storeHealthFailureWindowMs,
         );
     }
 

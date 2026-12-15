@@ -422,6 +422,28 @@ final class RawKvClient
         ?LoggerInterface $logger = null,
         array $options = []
     ): self {
+        // Resolve the store-health options before the factory runs: with
+        // API V2 the factory resolves the keyspace through PD, and a
+        // configuration error must win over that RPC (issue #914).
+        $storeHealthFailureThreshold = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_THRESHOLD,
+            self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
+            1,
+        );
+        $storeHealthCooldownMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_COOLDOWN_MS,
+            self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
+            0,
+        );
+        $storeHealthFailureWindowMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            1,
+        );
+
         // V1 RawKV passes keys through byte-for-byte; API V2 adds its
         // keyspace prefix at the shared transport boundary.
         $bundle = ConnectionFactory::create(
@@ -463,24 +485,9 @@ final class RawKvClient
             ownsPdClient: true,
             retryClassifier: self::resolveRetryClassifier($options),
             keyRedactor: self::resolveKeyRedactor($options),
-            storeHealthFailureThreshold: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_FAILURE_THRESHOLD,
-                self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
-                1,
-            ),
-            storeHealthCooldownMs: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_COOLDOWN_MS,
-                self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
-                0,
-            ),
-            storeHealthFailureWindowMs: self::resolveStoreHealthOption(
-                $options,
-                self::OPT_STORE_HEALTH_FAILURE_WINDOW_MS,
-                self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
-                1,
-            ),
+            storeHealthFailureThreshold: $storeHealthFailureThreshold,
+            storeHealthCooldownMs: $storeHealthCooldownMs,
+            storeHealthFailureWindowMs: $storeHealthFailureWindowMs,
         );
     }
 

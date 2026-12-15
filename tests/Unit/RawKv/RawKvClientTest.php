@@ -432,6 +432,19 @@ class RawKvClientTest extends TestCase
         );
     }
 
+    public function testV2CreateRejectsAnInvalidStoreHealthOptionBeforeAnyPdRpc(): void
+    {
+        // Issue #914 (review): with API V2 the keyspace resolution costs
+        // a PD RPC; the configuration error must still win.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("options['storeHealthFailureThreshold'] must be >= 1");
+
+        RawKvClient::create(['127.0.0.1:2379'], options: [
+            'apiVersion' => 2,
+            'storeHealthFailureThreshold' => 0,
+        ]);
+    }
+
     private function storeHealthTrackerOf(RawKvClient $client): StoreHealthTracker
     {
         $resolver = (new \ReflectionProperty(RawKvClient::class, 'regionResolver'))->getValue($client);
