@@ -2491,6 +2491,40 @@ $client = RawKvClient::create(['127.0.0.1:2379']);
   ranges, including TxnKV's `Transaction::scan()` (issue #425) — see
   [Scan-path Region Cache Use](#scan-path-region-cache-use)
 
+### Store Health Tuning
+
+When transport calls against one store fail repeatedly, the client marks
+that store unhealthy, drops its leader regions from the cache, and routes
+around it until a probe succeeds (issue #424). Three create options tune
+that behaviour (issue #914); the defaults match the previous fixed values,
+so existing code does not change:
+
+```php
+$client = RawKvClient::create(
+    ['127.0.0.1:2379'],
+    options: [
+        'storeHealthFailureThreshold' => 3,      // failures before demotion (>= 1)
+        'storeHealthCooldownMs' => 1000,         // unavailable time after demotion (>= 0)
+        'storeHealthFailureWindowMs' => 60000,   // failures older than this do not count (>= 1)
+    ],
+);
+```
+
+- `storeHealthFailureThreshold` (default `3`): consecutive failures
+  against one store that mark it unhealthy. Set `1` to demote on the first
+  failure.
+- `storeHealthCooldownMs` (default `1000`): how long a demoted store stays
+  unavailable before one probe request may pass. `0` lets the very next
+  request probe.
+- `storeHealthFailureWindowMs` (default `60000`): failures older than the
+  window do not count toward the threshold, so isolated failures spread
+  over time never demote a store.
+
+An invalid value (a non-integer, or below the minimum) throws
+`InvalidArgumentException` at `create()` time. The options configure the
+tracker of the default region resolver; a caller-supplied region resolver
+keeps its own tracker, so the options do not apply to it.
+
 ### Region Cache Refresh and Preload
 
 PHP has no background threads, so the client starts no timer and no loop. Two

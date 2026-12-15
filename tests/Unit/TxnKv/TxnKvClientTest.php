@@ -12,11 +12,13 @@ use CrazyGoat\Proto\Kvrpcpb\GetResponse;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteRequest;
 use CrazyGoat\Proto\Kvrpcpb\PrewriteResponse;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
+use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
 use CrazyGoat\TiKV\Client\Exception\ClientClosedException;
 use CrazyGoat\TiKV\Client\Exception\InvalidArgumentException;
 use CrazyGoat\TiKV\Client\Grpc\GrpcClientInterface;
 use CrazyGoat\TiKV\Client\Observability\InMemoryMetrics;
+use CrazyGoat\TiKV\Client\Region\RegionResolver;
 use CrazyGoat\TiKV\Client\Region\ResourceControl;
 use CrazyGoat\TiKV\Client\TxnKv\Transaction;
 use CrazyGoat\TiKV\Client\TxnKv\TransactionState;
@@ -1134,6 +1136,34 @@ class TxnKvClientTest extends TestCase
 
         $this->assertSame(250, $property->getValue($client));
         $client->close();
+    }
+
+    public function testCreateForwardsStoreHealthOptionsToTheTracker(): void
+    {
+        $client = TxnKvClient::create(['pd:2379'], options: [
+            'grpcClient' => $this->createMock(GrpcClientInterface::class),
+            'storeHealthFailureThreshold' => 2,
+            'storeHealthCooldownMs' => 2500,
+            'storeHealthFailureWindowMs' => 30000,
+        ]);
+
+        $resolver = (new \ReflectionProperty(TxnKvClient::class, 'regionResolver'))->getValue($client);
+        self::assertInstanceOf(RegionResolver::class, $resolver);
+        $tracker = (new \ReflectionProperty(RegionResolver::class, 'storeHealth'))->getValue($resolver);
+        self::assertInstanceOf(StoreHealthTracker::class, $tracker);
+        self::assertSame(2, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
+        self::assertSame(2500, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
+        self::assertSame(30000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+
+        $client->close();
+    }
+
+    public function testCreateRejectsAnInvalidStoreHealthOption(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("options['storeHealthFailureThreshold'] must be >= 1");
+
+        TxnKvClient::create(['pd:2379'], options: ['storeHealthFailureThreshold' => 0]);
     }
 
     // ========================================================================

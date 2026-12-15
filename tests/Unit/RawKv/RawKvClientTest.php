@@ -35,6 +35,7 @@ use CrazyGoat\Proto\Metapb\Peer;
 use CrazyGoat\Proto\Metapb\Store;
 use CrazyGoat\TiKV\Client\Batch\GrpcFuture;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
+use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
 use CrazyGoat\TiKV\Client\Codec\CodecV2;
 use CrazyGoat\TiKV\Client\Codec\Mode;
 use CrazyGoat\TiKV\Client\Connection\PdClientInterface;
@@ -341,6 +342,104 @@ class RawKvClientTest extends TestCase
             ['pd:2379'],
             options: ['grpcClient' => $this->grpc, 'maxIngestSize' => $value],
         );
+    }
+
+    public function testCreateForwardsStoreHealthOptionsToTheTracker(): void
+    {
+        $client = RawKvClient::create(
+            ['pd:2379'],
+            options: [
+                'grpcClient' => $this->grpc,
+                'storeHealthFailureThreshold' => 1,
+                'storeHealthCooldownMs' => 5000,
+                'storeHealthFailureWindowMs' => 12345,
+            ],
+        );
+
+        $tracker = $this->storeHealthTrackerOf($client);
+        self::assertSame(1, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
+        self::assertSame(5000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
+        self::assertSame(12345, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+
+        $client->close();
+    }
+
+    public function testCreateUsesStoreHealthDefaults(): void
+    {
+        $client = RawKvClient::create(
+            ['pd:2379'],
+            options: ['grpcClient' => $this->grpc],
+        );
+
+        $tracker = $this->storeHealthTrackerOf($client);
+        self::assertSame(3, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
+        self::assertSame(1000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
+        self::assertSame(60000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+
+        $client->close();
+    }
+
+    public function testStoreHealthThresholdOneDemotesOnTheFirstFailure(): void
+    {
+        $client = RawKvClient::create(
+            ['pd:2379'],
+            options: [
+                'grpcClient' => $this->grpc,
+                'storeHealthFailureThreshold' => 1,
+            ],
+        );
+        $resolver = (new \ReflectionProperty(RawKvClient::class, 'regionResolver'))->getValue($client);
+        self::assertInstanceOf(RegionResolver::class, $resolver);
+        $cache = (new \ReflectionProperty(RawKvClient::class, 'regionCache'))->getValue($client);
+        self::assertInstanceOf(\CrazyGoat\TiKV\Client\Cache\RegionCache::class, $cache);
+        $cache->put(new RegionInfo(
+            regionId: 1,
+            leaderPeerId: 1,
+            leaderStoreId: 1,
+            epochConfVer: 1,
+            epochVersion: 1,
+            startKey: 'a',
+            endKey: 'b',
+        ));
+
+        $resolver->recordStoreFailure(1);
+
+        self::assertNull($cache->getById(1));
+
+        $client->close();
+    }
+
+    /**
+     * @return iterable<string, array{string, mixed, string}>
+     */
+    public static function invalidStoreHealthOptionProvider(): iterable
+    {
+        yield 'threshold zero' => ['storeHealthFailureThreshold', 0, "options['storeHealthFailureThreshold'] must be >= 1"];
+        yield 'threshold string' => ['storeHealthFailureThreshold', '3', "options['storeHealthFailureThreshold'] must be an int, string given"];
+        yield 'cooldown negative' => ['storeHealthCooldownMs', -1, "options['storeHealthCooldownMs'] must be >= 0"];
+        yield 'window zero' => ['storeHealthFailureWindowMs', 0, "options['storeHealthFailureWindowMs'] must be >= 1"];
+    }
+
+    #[DataProvider('invalidStoreHealthOptionProvider')]
+    public function testCreateRejectsAnInvalidStoreHealthOption(string $key, mixed $value, string $message): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        RawKvClient::create(
+            ['pd:2379'],
+            options: ['grpcClient' => $this->grpc, $key => $value],
+        );
+    }
+
+    private function storeHealthTrackerOf(RawKvClient $client): StoreHealthTracker
+    {
+        $resolver = (new \ReflectionProperty(RawKvClient::class, 'regionResolver'))->getValue($client);
+        self::assertInstanceOf(RegionResolver::class, $resolver);
+        $tracker = (new \ReflectionProperty(RegionResolver::class, 'storeHealth'))->getValue($resolver);
+        self::assertInstanceOf(StoreHealthTracker::class, $tracker);
+
+        return $tracker;
     }
 
     // ========================================================================
