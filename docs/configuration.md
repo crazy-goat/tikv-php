@@ -1011,21 +1011,19 @@ directory"), like the matching option does.
 **Who closes the connections on the manual path.** The rule of
 [Sharing One Transport Between Clients](#sharing-one-transport-between-clients)
 is "the connections belong to whoever created them". A client assembled by
-hand is *given* a transport and a PD client it did not create, but the two
-clients do not treat them the same way today:
+hand is *given* a transport and a PD client it did not create, and neither
+client closes them by default:
 
-- `RawKvClient` defaults `ownsGrpcClient` and `ownsPdClient` to `false`:
+- Both clients default `ownsGrpcClient` and `ownsPdClient` to `false`:
   `close()` — and therefore `__destruct()`, which delegates to it — leaves
-  both open (issue #204). That makes sharing safe: destroying one client
-  cannot close the channels another one still uses. The client still clears
-  its own region cache.
-- `TxnKvClient` differs: `ownsGrpcClient` still defaults to `true`, and
-  `close()` closes the PD client unconditionally (there is no `ownsPdClient`
-  flag). Pass `ownsGrpcClient: false` to keep a shared transport open; the PD
-  client it is given is always closed. #990 tracks aligning the two clients.
+  both open (issue #204 for `RawKvClient`; issue #990 aligned `TxnKvClient`,
+  which previously defaulted `ownsGrpcClient` to `true` and always closed
+  its PD client). That makes sharing safe: destroying one client cannot
+  close the channels another one still uses. The client still clears its
+  own region cache.
 
-If the application wants to hand ownership over on a `RawKvClient`, say so
-explicitly:
+If the application wants to hand ownership over, say so explicitly (shown
+for `RawKvClient`; `TxnKvClient` takes the same flags):
 
 ```php
 $client = new RawKvClient(
@@ -1036,9 +1034,9 @@ $client = new RawKvClient(
 );
 ```
 
-With `ownsGrpcClient: true` / `ownsPdClient: true` the `RawKvClient` closes
-the matching dependency in `close()` (and in the destructor). `TxnKvClient`
-accepts `ownsGrpcClient` only, and still defaults it to `true`.
+With `ownsGrpcClient: true` / `ownsPdClient: true` the client closes the
+matching dependency in `close()` (and in the destructor). `TxnKvClient`
+accepts the same two flags since #990.
 
 ### Security: Fail-Closed TLS
 

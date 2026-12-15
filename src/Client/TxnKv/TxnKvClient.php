@@ -549,11 +549,34 @@ final class TxnKvClient
             storeHealthCooldownMs: $storeHealthCooldownMs,
             storeHealthFailureWindowMs: $storeHealthFailureWindowMs,
             storeHealthSlowThresholdMs: $storeHealthSlowThresholdMs,
+            // ConnectionFactory always builds the PD client, even when the
+            // transport is injected through options['grpcClient'], so
+            // create() owns it on every path (issue #990; same rule as
+            // RawKvClient, issue #204). If the factory ever accepts an
+            // injected PD client, this flag must follow the bundle the way
+            // ownsGrpcClient does.
+            ownsPdClient: true,
         );
     }
 
     private readonly KeyRedactorInterface $keyRedactor;
 
+    /**
+     * ## Connection ownership
+     *
+     * A client closes only the connections it owns. This constructor accepts
+     * connections the caller already created, so it treats them as externally
+     * owned and neither `close()` nor `__destruct()` closes them (issue #990,
+     * aligning with `RawKvClient`, issue #204). Sharing one
+     * `PdClientInterface` and one `GrpcClientInterface` between several
+     * clients is therefore safe: destroying one client cannot close the
+     * channels the others still use.
+     *
+     * Pass `ownsGrpcClient: true` and/or `ownsPdClient: true` to transfer
+     * ownership explicitly; the client then closes the matching dependency in
+     * `close()`. `TxnKvClient::create()` builds the whole bundle itself and
+     * sets both flags accordingly.
+     */
     public function __construct(
         private readonly PdClientInterface $pdClient,
         private readonly GrpcClientInterface $grpc,
@@ -580,18 +603,13 @@ final class TxnKvClient
         /**
          * Whether this client owns the gRPC transport and may close it.
          *
-         * true (the default) for a client that built the transport itself —
-         * and, because that is the legacy behaviour, for a client assembled
-         * by hand, which therefore closes the transport it was given. #990
-         * tracks aligning this default with `RawKvClient`, which closes only
-         * what the client created (issue #204).
-         * false when the transport was supplied by the application
-         * (options['grpcClient']): the application stays its owner, so the
-         * client never closes it and the same transport can be shared with
-         * other clients. Pass false explicitly to keep a hand-supplied
-         * transport open.
+         * false (the default) for a client assembled by hand: the caller
+         * supplied the transport, so the caller keeps it open and may share
+         * it with other clients. true when the client built the transport
+         * itself (`TxnKvClient::create()`) or when the caller explicitly
+         * transfers ownership (issue #990, aligning with `RawKvClient`).
          */
-        private readonly bool $ownsGrpcClient = true,
+        private readonly bool $ownsGrpcClient = false,
         /**
          * Optional clock (milliseconds) for the lock TTL bookkeeping, handed
          * to every transaction. Test seam (issue #429); defaults to the wall clock.
@@ -670,6 +688,16 @@ final class TxnKvClient
         int $storeHealthCooldownMs = self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
         int $storeHealthFailureWindowMs = self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
         int $storeHealthSlowThresholdMs = self::DEFAULT_STORE_HEALTH_SLOW_THRESHOLD_MS,
+        /**
+         * Whether this client owns the PD client and may close it.
+         *
+         * false (the default) for a client assembled by hand: the caller
+         * supplied the PD client, so the caller keeps it open and may share
+         * it with other clients. true when the client built the PD client
+         * itself (`TxnKvClient::create()`) or when the caller explicitly
+         * transfers ownership (issue #990).
+         */
+        private readonly bool $ownsPdClient = false,
     ) {
         $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
@@ -1840,8 +1868,8 @@ final class TxnKvClient
      * abort the shutdown; the attempted rollback still leaves the transaction
      * terminal (closed, `RolledBack`, issue #231), so neither its destructor
      * nor a second `close()` retries it.
-     * The region cache is then cleared, the owned transport is closed and the
-     * PD client is closed.
+     * The region cache is then cleared, and the transport and the PD client
+     * are closed only when this client owns them (issue #990).
      *
      * Idempotent and never throws. The transaction rollback can perform
      * network I/O and block while its retry loop runs.
@@ -1887,7 +1915,11 @@ final class TxnKvClient
         }
 
         try {
-            $this->pdClient->close();
+            // Same rule for the PD client: a hand-assembled client is given
+            // one it did not create and must not close it (issue #990).
+            if ($this->ownsPdClient) {
+                $this->pdClient->close();
+            }
         } catch (\Throwable $e) {
             SafeLogging::log($this->logger, 'error', 'Failed to close PD client', ['exception' => $e]);
         }

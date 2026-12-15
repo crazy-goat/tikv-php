@@ -1321,9 +1321,8 @@ open, so the application remains their owner and may share them with other
 clients (issue #204). Pass `ownsGrpcClient: true` and/or `ownsPdClient: true`
 to transfer ownership — see
 [Sharing One Transport Between Clients](configuration.md#sharing-one-transport-between-clients).
-A hand-assembled `TxnKvClient` is the exception: its `ownsGrpcClient` defaults
-to `true` and it always closes its PD client, so pass `ownsGrpcClient: false`
-to keep a shared transport open; #990 tracks aligning it with `RawKvClient`.
+A hand-assembled `TxnKvClient` follows the same rule since #990: both
+ownership flags default to `false` there too.
 A `RegionCache` passed to the constructor is still cleared by `close()` (the
 client has no ownership flag for it), so do not share one between clients
 that you close independently.
@@ -1398,7 +1397,7 @@ closes the gRPC transport if the client owns it, and closes the PD client if
 it owns it too. `RawKvClient::create()` owns the PD client and the transport
 it built; a hand-assembled `RawKvClient` leaves both supplied connections open
 (see [Sharing One Transport Between Clients](configuration.md#sharing-one-transport-between-clients)).
-`TxnKvClient` still closes its PD client unconditionally. Outside PHP's shutdown
+Outside PHP's shutdown
 sequence, the transaction rollback runs while the region cache, transport
 and PD client are still usable, so an abandoned transaction does not leave
 its locks behind until the TTL expires. Once PHP is shutting down, the
@@ -1448,9 +1447,8 @@ only to the default collaborators the client wires itself.
 `__destruct()` calls `close()`, so a client built by `create()` releases its
 caches, handles and connections when the object is destroyed. A hand-assembled
 `RawKvClient` releases only its own caches: the transport and PD client it was
-given stay open, because the caller owns them (issue #204). A hand-assembled
-`TxnKvClient` is the exception — its `ownsGrpcClient` still defaults to `true`,
-so it closes the transport unless you pass `ownsGrpcClient: false`. In a
+given stay open, because the caller owns them (issues #204, #990 — the same
+rule for a hand-assembled `TxnKvClient`). In a
 long-running process, still call `close()` explicitly so resources are
 released at a known point instead of at an arbitrary destructor.
 

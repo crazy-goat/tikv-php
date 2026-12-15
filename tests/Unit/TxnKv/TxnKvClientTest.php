@@ -499,7 +499,7 @@ class TxnKvClientTest extends TestCase
                 ++$grpcCloses;
             });
 
-        $client = new TxnKvClient($pdClient, $grpc);
+        $client = new TxnKvClient($pdClient, $grpc, ownsGrpcClient: true, ownsPdClient: true);
         $client->close();
 
         $this->assertSame(1, $grpcCloses);
@@ -552,7 +552,7 @@ class TxnKvClientTest extends TestCase
                 ++$grpcCloses;
             });
 
-        $client = new TxnKvClient($pdClient, $grpc);
+        $client = new TxnKvClient($pdClient, $grpc, ownsGrpcClient: true, ownsPdClient: true);
         $client->close();
         $client->close(); // second close must not throw or call close again
 
@@ -581,7 +581,7 @@ class TxnKvClientTest extends TestCase
                 throw new \RuntimeException('grpc boom');
             });
 
-        $client = new TxnKvClient($pdClient, $grpc);
+        $client = new TxnKvClient($pdClient, $grpc, ownsGrpcClient: true, ownsPdClient: true);
         $client->close();
 
         $this->assertSame(1, $grpcCloses);
@@ -609,7 +609,7 @@ class TxnKvClientTest extends TestCase
                 ++$grpcCloses;
             });
 
-        $client = new TxnKvClient($pdClient, $grpc);
+        $client = new TxnKvClient($pdClient, $grpc, ownsGrpcClient: true, ownsPdClient: true);
         $client->close();
 
         $this->assertSame(1, $grpcCloses, 'a throwing PD close must not undo the gRPC close');
@@ -638,7 +638,7 @@ class TxnKvClientTest extends TestCase
                 throw new \RuntimeException('grpc boom');
             });
 
-        $client = new TxnKvClient($pdClient, $grpc);
+        $client = new TxnKvClient($pdClient, $grpc, ownsGrpcClient: true, ownsPdClient: true);
         $client->close();
 
         $this->assertSame(1, $grpcCloses);

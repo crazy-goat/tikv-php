@@ -1415,13 +1415,14 @@ to be unambiguous, and the answer is not "whoever calls `close()`":
    `maxChannels`, `idleTtlMs`, `grpc`) are rejected next to it instead of
    ignored — an ignored `allowInsecure: false` would leave the caller
    believing TLS is enforced while the transport is used without it.
-3. **A client assembled by hand does not own the connections it is given.** The
-   `RawKvClient` constructor defaults `ownsGrpcClient` and `ownsPdClient` to
-   `false`, so `new RawKvClient($pdClient, $grpc)` leaves both open in
-   `close()` and in the destructor. `ownsGrpcClient: true` / `ownsPdClient:
-   true` transfers ownership (issue #204). `TxnKvClient` still defaults
-   `ownsGrpcClient` to `true` and closes its PD client unconditionally, pending
-   the follow-up issue #990.
+3. **A client assembled by hand does not own the connections it is given.**
+   Both constructors default `ownsGrpcClient` and `ownsPdClient` to `false`,
+   so `new RawKvClient($pdClient, $grpc)` and `new TxnKvClient($pdClient,
+   $grpc)` leave both open in `close()` and in the destructor.
+   `ownsGrpcClient: true` / `ownsPdClient: true` transfers ownership
+   (issue #204 for `RawKvClient`; issue #990 aligned `TxnKvClient`, which
+   previously defaulted `ownsGrpcClient` to `true` and closed its PD client
+   unconditionally).
 
 The rule is published in three places, and a reader of any one of them has to
 find the same answer: `GrpcClientInterface::close()` (the API contract), the
