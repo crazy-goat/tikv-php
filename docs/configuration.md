@@ -2495,9 +2495,9 @@ $client = RawKvClient::create(['127.0.0.1:2379']);
 
 When transport calls against one store fail repeatedly, the client marks
 that store unhealthy, drops its leader regions from the cache, and routes
-around it until a probe succeeds (issue #424). Three create options tune
-that behaviour (issue #914); the defaults match the previous fixed values,
-so existing code does not change:
+around it until a probe succeeds (issue #424). Four create options tune
+that behaviour (issues #914, #915); the defaults match the previous fixed
+values, so existing code does not change:
 
 ```php
 $client = RawKvClient::create(
@@ -2506,6 +2506,7 @@ $client = RawKvClient::create(
         'storeHealthFailureThreshold' => 3,      // failures before demotion (>= 1)
         'storeHealthCooldownMs' => 1000,         // unavailable time after demotion (>= 0)
         'storeHealthFailureWindowMs' => 60000,   // failures older than this do not count (>= 1)
+        'storeHealthSlowThresholdMs' => 0,       // slow successes count toward demotion (>= 0; 0 disables)
     ],
 );
 ```
@@ -2519,6 +2520,13 @@ $client = RawKvClient::create(
 - `storeHealthFailureWindowMs` (default `60000`): failures older than the
   window do not count toward the threshold, so isolated failures spread
   over time never demote a store.
+- `storeHealthSlowThresholdMs` (default `0`, disabled): a successful
+  response slower than this many milliseconds counts toward demotion
+  exactly like a failure (issue #915). A store that answers just under
+  the RPC timeout forever never trips the breaker on failures alone;
+  with a threshold set, its slow replies demote it and the fast replies
+  of healthy stores reset the counter. Only successful attempts are
+  measured; a failed attempt keeps its existing classification.
 
 An invalid value (a non-integer, or below the minimum) throws
 `InvalidArgumentException` at `create()` time. The options configure the

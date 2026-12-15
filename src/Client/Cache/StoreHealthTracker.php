@@ -51,6 +51,15 @@ final class StoreHealthTracker
      */
     public const DEFAULT_FAILURE_WINDOW_MS = 60_000;
 
+    /**
+     * Response duration in milliseconds above which a *successful* reply
+     * counts toward demotion like a failure (issue #915): a store that
+     * answers just under the RPC timeout forever never trips the breaker
+     * on failures alone. `0` (the default) disables the slow-response
+     * rule, so only transport failures demote — the pre-#915 behaviour.
+     */
+    public const DEFAULT_SLOW_RESPONSE_THRESHOLD_MS = 0;
+
     /** @var array<int, int> storeId => consecutive failures since the last success */
     private array $consecutiveFailures = [];
 
@@ -76,6 +85,7 @@ final class StoreHealthTracker
         private readonly MetricsInterface $metrics = new NoOpMetrics(),
         ?Closure $clockMs = null,
         private readonly int $failureWindowMs = self::DEFAULT_FAILURE_WINDOW_MS,
+        private readonly int $slowResponseThresholdMs = self::DEFAULT_SLOW_RESPONSE_THRESHOLD_MS,
     ) {
         if ($failureThreshold < 1) {
             throw new \InvalidArgumentException('failureThreshold must be >= 1');
@@ -86,8 +96,40 @@ final class StoreHealthTracker
         if ($failureWindowMs < 1) {
             throw new \InvalidArgumentException('failureWindowMs must be >= 1');
         }
+        if ($slowResponseThresholdMs < 0) {
+            throw new \InvalidArgumentException('slowResponseThresholdMs must be >= 0');
+        }
 
         $this->clockMs = $clockMs ?? static fn(): int => (int) (hrtime(true) / 1_000_000);
+    }
+
+    /**
+     * The slow-response threshold in milliseconds (issue #915); `0` means
+     * slow-but-successful responses never count toward demotion.
+     */
+    public function slowResponseThresholdMs(): int
+    {
+        return $this->slowResponseThresholdMs;
+    }
+
+    /**
+     * Record one completed response that took $durationMs (issue #915).
+     *
+     * Slower than the configured threshold counts exactly like a failure
+     * ({@see recordFailure()}); anything else is a success
+     * ({@see recordSuccess()}). Returns true exactly when this response
+     * crossed the threshold and demoted the store, so the caller can
+     * invalidate cached regions led by it once.
+     */
+    public function recordResponse(int $storeId, int $durationMs): bool
+    {
+        if ($this->slowResponseThresholdMs > 0 && $durationMs > $this->slowResponseThresholdMs) {
+            return $this->recordFailure($storeId);
+        }
+
+        $this->recordSuccess($storeId);
+
+        return false;
     }
 
     /**

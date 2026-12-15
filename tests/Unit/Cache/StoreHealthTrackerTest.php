@@ -180,6 +180,57 @@ class StoreHealthTrackerTest extends TestCase
         new StoreHealthTracker(failureWindowMs: 0);
     }
 
+    public function testSlowResponsesCountTowardDemotion(): void
+    {
+        $clock = new MutableClock();
+        $tracker = $this->tracker($clock, slowResponseThresholdMs: 100);
+
+        $this->assertFalse($tracker->recordResponse(1, 101));
+        $this->assertFalse($tracker->recordResponse(1, 250));
+        $this->assertTrue($tracker->isAvailable(1));
+
+        $this->assertTrue($tracker->recordResponse(1, 150));
+
+        $this->assertFalse($tracker->isAvailable(1));
+        $this->assertSame(1, $this->metrics->getStoreUnhealthyCount(1));
+    }
+
+    public function testFastResponseResetsSlowFailureCount(): void
+    {
+        $clock = new MutableClock();
+        $tracker = $this->tracker($clock, slowResponseThresholdMs: 100);
+
+        $tracker->recordResponse(1, 150);
+        $tracker->recordResponse(1, 150);
+        $tracker->recordResponse(1, 100);
+
+        $this->assertSame(0, $tracker->getConsecutiveFailures(1));
+
+        $tracker->recordResponse(1, 150);
+        $tracker->recordResponse(1, 150);
+
+        $this->assertTrue($tracker->isAvailable(1));
+    }
+
+    public function testDisabledSlowThresholdIgnoresDuration(): void
+    {
+        $clock = new MutableClock();
+        $tracker = $this->tracker($clock);
+
+        $tracker->recordResponse(1, PHP_INT_MAX);
+        $tracker->recordResponse(1, PHP_INT_MAX);
+        $tracker->recordResponse(1, PHP_INT_MAX);
+
+        $this->assertTrue($tracker->isAvailable(1));
+        $this->assertSame(0, $tracker->getConsecutiveFailures(1));
+    }
+
+    public function testConstructorRejectsNegativeSlowResponseThreshold(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new StoreHealthTracker(slowResponseThresholdMs: -1);
+    }
+
     private function markUnhealthy(StoreHealthTracker $tracker): void
     {
         $tracker->recordFailure(1);
@@ -192,6 +243,7 @@ class StoreHealthTrackerTest extends TestCase
         int $threshold = 3,
         int $cooldownMs = 1000,
         int $failureWindowMs = StoreHealthTracker::DEFAULT_FAILURE_WINDOW_MS,
+        int $slowResponseThresholdMs = StoreHealthTracker::DEFAULT_SLOW_RESPONSE_THRESHOLD_MS,
     ): StoreHealthTracker {
         return new StoreHealthTracker(
             $threshold,
@@ -199,6 +251,7 @@ class StoreHealthTrackerTest extends TestCase
             $this->metrics,
             static fn(): int => $clock->nowMs,
             $failureWindowMs,
+            $slowResponseThresholdMs,
         );
     }
 }

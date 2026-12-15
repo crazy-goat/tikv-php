@@ -199,6 +199,17 @@ final class TxnKvClient
     public const DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS = StoreHealthTracker::DEFAULT_FAILURE_WINDOW_MS;
 
     /**
+     * options[] key for the store-health slow-response threshold in
+     * milliseconds (issue #915): a successful response slower than this
+     * counts toward demotion like a failure, so a slow-but-alive store
+     * trips the breaker. `0` (the default) disables the rule. Must be >= 0.
+     */
+    public const OPT_STORE_HEALTH_SLOW_THRESHOLD_MS = 'storeHealthSlowThresholdMs';
+
+    /** Default store-health slow-response threshold in milliseconds (issue #915). */
+    public const DEFAULT_STORE_HEALTH_SLOW_THRESHOLD_MS = StoreHealthTracker::DEFAULT_SLOW_RESPONSE_THRESHOLD_MS;
+
+    /**
      * begin() options[] key for one-phase commit (issue #419): a
      * single-region transaction under the key limit commits in one
      * prewrite round trip (try_one_pc). false (default): always two-phase.
@@ -485,6 +496,12 @@ final class TxnKvClient
             self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
             1,
         );
+        $storeHealthSlowThresholdMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_SLOW_THRESHOLD_MS,
+            self::DEFAULT_STORE_HEALTH_SLOW_THRESHOLD_MS,
+            0,
+        );
 
         // V1 TxnKV resolves regions in the memory-comparable-encoded key
         // space; API V2 adds its mode/keyspace prefix at the shared
@@ -531,6 +548,7 @@ final class TxnKvClient
             storeHealthFailureThreshold: $storeHealthFailureThreshold,
             storeHealthCooldownMs: $storeHealthCooldownMs,
             storeHealthFailureWindowMs: $storeHealthFailureWindowMs,
+            storeHealthSlowThresholdMs: $storeHealthSlowThresholdMs,
         );
     }
 
@@ -651,6 +669,7 @@ final class TxnKvClient
         int $storeHealthFailureThreshold = self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
         int $storeHealthCooldownMs = self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
         int $storeHealthFailureWindowMs = self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
+        int $storeHealthSlowThresholdMs = self::DEFAULT_STORE_HEALTH_SLOW_THRESHOLD_MS,
     ) {
         $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
@@ -665,6 +684,9 @@ final class TxnKvClient
         }
         if ($storeHealthFailureWindowMs < 1) {
             throw new InvalidArgumentException('storeHealthFailureWindowMs must be >= 1');
+        }
+        if ($storeHealthSlowThresholdMs < 0) {
+            throw new InvalidArgumentException('storeHealthSlowThresholdMs must be >= 0');
         }
         if ($retryDeadlineMs < 0) {
             throw new InvalidArgumentException('retryDeadlineMs must be >= 0');
@@ -712,6 +734,7 @@ final class TxnKvClient
                     cooldownMs: $storeHealthCooldownMs,
                     metrics: $this->metrics,
                     failureWindowMs: $storeHealthFailureWindowMs,
+                    slowResponseThresholdMs: $storeHealthSlowThresholdMs,
                 ),
                 keyRedactor: $this->keyRedactor,
             );

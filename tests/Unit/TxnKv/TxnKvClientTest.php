@@ -1145,6 +1145,7 @@ class TxnKvClientTest extends TestCase
             'storeHealthFailureThreshold' => 2,
             'storeHealthCooldownMs' => 2500,
             'storeHealthFailureWindowMs' => 30000,
+            'storeHealthSlowThresholdMs' => 750,
         ]);
 
         $resolver = (new \ReflectionProperty(TxnKvClient::class, 'regionResolver'))->getValue($client);
@@ -1154,6 +1155,7 @@ class TxnKvClientTest extends TestCase
         self::assertSame(2, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
         self::assertSame(2500, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
         self::assertSame(30000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+        self::assertSame(750, (new \ReflectionProperty(StoreHealthTracker::class, 'slowResponseThresholdMs'))->getValue($tracker));
 
         $client->close();
     }
@@ -1171,6 +1173,7 @@ class TxnKvClientTest extends TestCase
         self::assertSame(3, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
         self::assertSame(1000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
         self::assertSame(60000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+        self::assertSame(0, (new \ReflectionProperty(StoreHealthTracker::class, 'slowResponseThresholdMs'))->getValue($tracker));
 
         $client->close();
     }
@@ -1184,6 +1187,7 @@ class TxnKvClientTest extends TestCase
         yield 'threshold string' => ['storeHealthFailureThreshold', '3', "options['storeHealthFailureThreshold'] must be an int, string given"];
         yield 'cooldown negative' => ['storeHealthCooldownMs', -1, "options['storeHealthCooldownMs'] must be >= 0"];
         yield 'window zero' => ['storeHealthFailureWindowMs', 0, "options['storeHealthFailureWindowMs'] must be >= 1"];
+        yield 'slow threshold negative' => ['storeHealthSlowThresholdMs', -1, "options['storeHealthSlowThresholdMs'] must be >= 0"];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('invalidStoreHealthOptionProvider')]

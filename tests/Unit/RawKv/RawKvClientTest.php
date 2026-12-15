@@ -353,6 +353,7 @@ class RawKvClientTest extends TestCase
                 'storeHealthFailureThreshold' => 1,
                 'storeHealthCooldownMs' => 5000,
                 'storeHealthFailureWindowMs' => 12345,
+                'storeHealthSlowThresholdMs' => 250,
             ],
         );
 
@@ -360,6 +361,7 @@ class RawKvClientTest extends TestCase
         self::assertSame(1, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
         self::assertSame(5000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
         self::assertSame(12345, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+        self::assertSame(250, (new \ReflectionProperty(StoreHealthTracker::class, 'slowResponseThresholdMs'))->getValue($tracker));
 
         $client->close();
     }
@@ -375,6 +377,7 @@ class RawKvClientTest extends TestCase
         self::assertSame(3, (new \ReflectionProperty(StoreHealthTracker::class, 'failureThreshold'))->getValue($tracker));
         self::assertSame(1000, (new \ReflectionProperty(StoreHealthTracker::class, 'cooldownMs'))->getValue($tracker));
         self::assertSame(60000, (new \ReflectionProperty(StoreHealthTracker::class, 'failureWindowMs'))->getValue($tracker));
+        self::assertSame(0, (new \ReflectionProperty(StoreHealthTracker::class, 'slowResponseThresholdMs'))->getValue($tracker));
 
         $client->close();
     }
@@ -418,6 +421,7 @@ class RawKvClientTest extends TestCase
         yield 'threshold string' => ['storeHealthFailureThreshold', '3', "options['storeHealthFailureThreshold'] must be an int, string given"];
         yield 'cooldown negative' => ['storeHealthCooldownMs', -1, "options['storeHealthCooldownMs'] must be >= 0"];
         yield 'window zero' => ['storeHealthFailureWindowMs', 0, "options['storeHealthFailureWindowMs'] must be >= 1"];
+        yield 'slow threshold negative' => ['storeHealthSlowThresholdMs', -1, "options['storeHealthSlowThresholdMs'] must be >= 0"];
     }
 
     #[DataProvider('invalidStoreHealthOptionProvider')]
