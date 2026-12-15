@@ -92,7 +92,7 @@ Then require the package with the current release constraint (see
 [Which version to require](../README.md#which-version-to-require)):
 
 ```bash
-composer require crazy-goat/tikv-client:~0.14.0
+composer require crazy-goat/tikv-client:~0.15.0
 ```
 
 `ext-grpc` is a hard requirement — Composer refuses to install the package on a

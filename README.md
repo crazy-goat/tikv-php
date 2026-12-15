@@ -43,7 +43,7 @@ Then require the package, using the constraint from
 [Which version to require](#which-version-to-require):
 
 ```bash
-composer require crazy-goat/tikv-client:~0.14.0
+composer require crazy-goat/tikv-client:~0.15.0
 ```
 
 The client speaks gRPC through the **`ext-grpc`** PHP extension, so the
@@ -137,7 +137,7 @@ covers where each transactional exception originates.
 The library is **pre-1.0**. It follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html), but before `1.0.0`
 a breaking change bumps the **minor** version — so a `0.x` release may break
-your code, and `0.14.0 → 0.15.0` is not a safe upgrade on its own.
+your code, and `0.15.0 → 0.16.0` is not a safe upgrade on its own.
 
 [`CHANGELOG.md`](CHANGELOG.md) marks every breaking change of the public API
 below with a **BREAKING** prefix and a migration note. A change that breaks a
@@ -146,23 +146,23 @@ migration note and needs no version bump of its own.
 
 ### Which version to require
 
-The current release is **v0.14.0**. Allow patch releases inside the current
+The current release is **v0.15.0**. Allow patch releases inside the current
 minor line only:
 
 ```json
 {
     "require": {
-        "crazy-goat/tikv-client": "~0.14.0"
+        "crazy-goat/tikv-client": "~0.15.0"
     }
 }
 ```
 
-That constraint resolves to `>=0.14.0 <0.15.0`, so it never pulls `0.15.0` — and
-therefore never pulls a breaking change. Use `"0.14.0"` instead when you want a
+That constraint resolves to `>=0.15.0 <0.16.0`, so it never pulls `0.16.0` — and
+therefore never pulls a breaking change. Use `"0.15.0"` instead when you want a
 reproducible build.
 
 Avoid the constraints that *do* admit the next minor: `^0`, `0.*`, `*` and
-`~0.14` all resolve to a range that includes `0.15.0` and every later release.
+`~0.15` all resolve to a range that includes `0.16.0` and every later release.
 
 The versions above follow the releases: every one of them is updated in the
 same pull request as the changelog section of the release, because the guard
@@ -1408,7 +1408,7 @@ are tracked in their own issues and are not part of the roadmap. A
 feature-gap issue whose work already shipped stays out of the list even while
 the issue is still open.
 
-Every roadmap feature gap has shipped as of v0.14.0; the list is empty.
+Every roadmap feature gap has shipped as of v0.15.0; the list is empty.
 
 ## Contributing
 
