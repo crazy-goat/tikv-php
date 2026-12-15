@@ -1011,8 +1011,8 @@ directory"), like the matching option does.
 **Who closes the connections on the manual path.** The rule of
 [Sharing One Transport Between Clients](#sharing-one-transport-between-clients)
 is "the connections belong to whoever created them". A client assembled by
-hand is *given* a transport and a PD client it did not create, but the two
-clients do not treat them the same way today:
+hand is *given* a transport and a PD client it did not create, and neither
+client closes them by default:
 
 - Both clients default `ownsGrpcClient` and `ownsPdClient` to `false`:
   `close()` — and therefore `__destruct()`, which delegates to it — leaves

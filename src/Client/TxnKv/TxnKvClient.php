@@ -1868,8 +1868,8 @@ final class TxnKvClient
      * abort the shutdown; the attempted rollback still leaves the transaction
      * terminal (closed, `RolledBack`, issue #231), so neither its destructor
      * nor a second `close()` retries it.
-     * The region cache is then cleared, the owned transport is closed and the
-     * PD client is closed.
+     * The region cache is then cleared, and the transport and the PD client
+     * are closed only when this client owns them (issue #990).
      *
      * Idempotent and never throws. The transaction rollback can perform
      * network I/O and block while its retry loop runs.
