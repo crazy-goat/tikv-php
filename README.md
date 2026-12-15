@@ -1148,6 +1148,7 @@ reference, with the defaults, is in [Configuration](docs/configuration.md).
 | `gcSafePointValidation` / `gcSafePointRefreshMs` | TxnKV GC safe-point validation and its refresh interval |
 | `lockWaitTimeMs` | TxnKV client-wide pessimistic-lock wait timeout; `begin()` overrides it per transaction ([Pessimistic Lock Wait Timeout](docs/configuration.md#pessimistic-lock-wait-timeout-txnkv)) |
 | `regionCacheRefreshMs` | Minimum interval between non-forced `refreshRegionCache()` ticks; `0` (default) disables the non-forced refresh, which is opt-in ([Region Cache Refresh and Preload](docs/configuration.md#region-cache-refresh-and-preload)) |
+| `storeHealthFailureThreshold` / `storeHealthCooldownMs` / `storeHealthFailureWindowMs` | Store-health demotion tuning: failures against one store before it is marked unhealthy (default `3`), cooldown in milliseconds (default `1000`), failure window in milliseconds (default `60000`) ([Store Health Tuning](docs/configuration.md#store-health-tuning)) |
 
 The transport options (`tls`, `allowInsecure`, `maxChannels`, `idleTtlMs`,
 `grpc`) cannot be combined with `grpcClient` — they configure a transport the

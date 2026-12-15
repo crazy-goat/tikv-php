@@ -9,6 +9,7 @@ use CrazyGoat\Proto\Kvrpcpb\CommandPri;
 use CrazyGoat\TiKV\Client\Batch\BatchAsyncExecutor;
 use CrazyGoat\TiKV\Client\Cache\RegionCache;
 use CrazyGoat\TiKV\Client\Cache\RegionCacheInterface;
+use CrazyGoat\TiKV\Client\Cache\StoreHealthTracker;
 use CrazyGoat\TiKV\Client\Codec\CodecInterface;
 use CrazyGoat\TiKV\Client\Codec\CodecV1;
 use CrazyGoat\TiKV\Client\Codec\CodecV2;
@@ -166,6 +167,36 @@ final class TxnKvClient
 
     /** Default region-cache refresh interval: disabled (issue #425). */
     public const DEFAULT_REGION_CACHE_REFRESH_MS = RegionCacheWarmer::DEFAULT_REFRESH_INTERVAL_MS;
+
+    /**
+     * options[] key for the store-health failure threshold (issue #914):
+     * consecutive transport failures against one store that mark it
+     * unhealthy and drop its leader regions. Must be >= 1.
+     */
+    public const OPT_STORE_HEALTH_FAILURE_THRESHOLD = 'storeHealthFailureThreshold';
+
+    /** Default store-health failure threshold (issue #914). */
+    public const DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD = StoreHealthTracker::DEFAULT_FAILURE_THRESHOLD;
+
+    /**
+     * options[] key for the store-health cooldown in milliseconds
+     * (issue #914): how long a demoted store stays unavailable before a
+     * probe request may pass. Must be >= 0.
+     */
+    public const OPT_STORE_HEALTH_COOLDOWN_MS = 'storeHealthCooldownMs';
+
+    /** Default store-health cooldown in milliseconds (issue #914). */
+    public const DEFAULT_STORE_HEALTH_COOLDOWN_MS = StoreHealthTracker::DEFAULT_COOLDOWN_MS;
+
+    /**
+     * options[] key for the store-health failure window in milliseconds
+     * (issue #914): failures older than the window do not count toward
+     * the threshold, so isolated failures never accumulate. Must be >= 1.
+     */
+    public const OPT_STORE_HEALTH_FAILURE_WINDOW_MS = 'storeHealthFailureWindowMs';
+
+    /** Default store-health failure window in milliseconds (issue #914). */
+    public const DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS = StoreHealthTracker::DEFAULT_FAILURE_WINDOW_MS;
 
     /**
      * begin() options[] key for one-phase commit (issue #419): a
@@ -433,6 +464,28 @@ final class TxnKvClient
     {
         self::assertSlowLogNotConfigured($options);
 
+        // Resolve the store-health options before the factory runs: with
+        // API V2 the factory resolves the keyspace through PD, and a
+        // configuration error must win over that RPC (issue #914).
+        $storeHealthFailureThreshold = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_THRESHOLD,
+            self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
+            1,
+        );
+        $storeHealthCooldownMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_COOLDOWN_MS,
+            self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
+            0,
+        );
+        $storeHealthFailureWindowMs = self::resolveStoreHealthOption(
+            $options,
+            self::OPT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
+            1,
+        );
+
         // V1 TxnKV resolves regions in the memory-comparable-encoded key
         // space; API V2 adds its mode/keyspace prefix at the shared
         // transport boundary. PD boundaries are decoded before caching.
@@ -475,6 +528,9 @@ final class TxnKvClient
             tracer: $bundle->tracer,
             retryClassifier: self::resolveRetryClassifier($options),
             keyRedactor: self::resolveKeyRedactor($options),
+            storeHealthFailureThreshold: $storeHealthFailureThreshold,
+            storeHealthCooldownMs: $storeHealthCooldownMs,
+            storeHealthFailureWindowMs: $storeHealthFailureWindowMs,
         );
     }
 
@@ -586,11 +642,29 @@ final class TxnKvClient
          */
         ?callable $retryClassifier = null,
         ?KeyRedactorInterface $keyRedactor = null,
+        /**
+         * Store-health tuning for the default region resolver (issue #914;
+         * see OPT_STORE_HEALTH_FAILURE_THRESHOLD and friends). A resolver
+         * supplied by the caller keeps its own tracker and these values do
+         * not apply to it.
+         */
+        int $storeHealthFailureThreshold = self::DEFAULT_STORE_HEALTH_FAILURE_THRESHOLD,
+        int $storeHealthCooldownMs = self::DEFAULT_STORE_HEALTH_COOLDOWN_MS,
+        int $storeHealthFailureWindowMs = self::DEFAULT_STORE_HEALTH_FAILURE_WINDOW_MS,
     ) {
         $this->keyRedactor = $keyRedactor ?? KeyRedactor::shared();
         $this->regionCache = $regionCache ?? new RegionCache(keyRedactor: $this->keyRedactor);
         if ($regionCacheRefreshMs < 0) {
             throw new InvalidArgumentException('regionCacheRefreshMs must be >= 0');
+        }
+        if ($storeHealthFailureThreshold < 1) {
+            throw new InvalidArgumentException('storeHealthFailureThreshold must be >= 1');
+        }
+        if ($storeHealthCooldownMs < 0) {
+            throw new InvalidArgumentException('storeHealthCooldownMs must be >= 0');
+        }
+        if ($storeHealthFailureWindowMs < 1) {
+            throw new InvalidArgumentException('storeHealthFailureWindowMs must be >= 1');
         }
         if ($retryDeadlineMs < 0) {
             throw new InvalidArgumentException('retryDeadlineMs must be >= 0');
@@ -633,6 +707,12 @@ final class TxnKvClient
                 $this->pdEndpoints,
                 $this->allowedStorePorts,
                 $payloadCodec,
+                storeHealth: new StoreHealthTracker(
+                    failureThreshold: $storeHealthFailureThreshold,
+                    cooldownMs: $storeHealthCooldownMs,
+                    metrics: $this->metrics,
+                    failureWindowMs: $storeHealthFailureWindowMs,
+                ),
                 keyRedactor: $this->keyRedactor,
             );
         $this->regionCacheWarmer = $regionCacheWarmer
@@ -860,6 +940,41 @@ final class TxnKvClient
         }
 
         return $refreshMs;
+    }
+    /**
+     * Resolve one store-health tuning option for create() (issue #914;
+     * see OPT_STORE_HEALTH_FAILURE_THRESHOLD and friends): an int at
+     * least $min, or $default when the key is absent.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveStoreHealthOption(
+        array $options,
+        string $key,
+        int $default,
+        int $min,
+    ): int {
+        if (!array_key_exists($key, $options)) {
+            return $default;
+        }
+
+        $value = $options[$key];
+        if (!is_int($value)) {
+            throw new InvalidArgumentException(sprintf(
+                "options['%s'] must be an int, %s given",
+                $key,
+                get_debug_type($value),
+            ));
+        }
+        if ($value < $min) {
+            throw new InvalidArgumentException(sprintf(
+                "options['%s'] must be >= %d",
+                $key,
+                $min,
+            ));
+        }
+
+        return $value;
     }
 
     /**
