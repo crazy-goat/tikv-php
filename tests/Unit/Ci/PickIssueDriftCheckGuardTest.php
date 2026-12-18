@@ -125,6 +125,12 @@ final class PickIssueDriftCheckGuardTest extends TestCase
             'docs/workflow.md must state the sync duty for bin/pick-issue.sh (issue #1091).',
         );
         self::assertStringContainsString(
+            '**Issue: CI fails with "pick-issue.sh drift"**',
+            $contributing,
+            'docs/contributing.md must quote the real CI error title pick-issue.sh drift in the '
+            . 'troubleshooting heading (issue #1178).',
+        );
+        self::assertStringContainsString(
             'workflow.md#shared-standard-files',
             $contributing,
             'docs/contributing.md must link contributors to the workflow.md sync section '
