@@ -764,6 +764,22 @@ composer run phpstan
 # Fix type issues or add annotations
 ```
 
+**Issue: CI fails with "pick-issue.sh differs from the upstream standard"**
+
+`bin/pick-issue.sh` is an exact copy of `standard/pick-issue.sh` in
+[crazy-goat/.github](https://github.com/crazy-goat/.github). The `lint` job fetches the
+upstream file on every run to detect drift, so an upstream-only change can fail a pull
+request that does not touch the script.
+
+```bash
+# Solution: copy the upstream standard file over the local copy, then commit it
+curl -fsSL -o bin/pick-issue.sh \
+  https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh
+```
+
+Do not edit, pin or disable the check. See
+[Shared standard files](workflow.md#shared-standard-files).
+
 **Issue: gRPC extension not found**
 
 The client requires the `ext-grpc` PHP extension, 1.57 or newer, and

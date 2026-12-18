@@ -23,6 +23,10 @@ policy now classifies as internal.
 
 ## [Unreleased]
 
+### Changed
+
+- The `lint` job's `bin/pick-issue.sh` drift check now prints the sync steps on failure, and `docs/workflow.md`, `docs/contributing.md`, `AGENTS.md` and `docs/helpers/faq.md` document the sync duty: when `standard/pick-issue.sh` in `crazy-goat/.github` main changes, copy it over `bin/pick-issue.sh` exactly in the pull request (issue #1091).
+
 ### Fixed
 
 - Async-commit lock recovery now reads the async-commit flag, the secondaries list and the primary `min_commit_ts` from the primary lock's `lock_info` returned by `CheckTxnStatus`, so a reader that encounters a secondary lock first enters async-commit finalization instead of stalling on the TTL/undetermined-status retry path (issue #1103).

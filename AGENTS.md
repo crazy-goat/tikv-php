@@ -143,6 +143,10 @@ reintroduced (issue #365). `ci-ok` aggregates the
 results and is the check to require. The `lint` job does
 the setup (PHP, Composer, hadolint), runs `composer audit --locked` and then `bin/lint.sh`. Workflow runs of external
 contributors need maintainer approval (repository setting); there is no custom actor gate.
+The `lint` job also fetches `standard/pick-issue.sh` from `crazy-goat/.github` main and
+fails when `bin/pick-issue.sh` differs. The mutable fetch is intentional drift detection
+(issue #1091). Sync by copying the upstream file over `bin/pick-issue.sh` exactly in the
+pull request; see `docs/workflow.md` ("Shared standard files").
 
 The `grpc-unit-tests` job runs the `Unit` and `Grpc` suites together under PCOV, uploads the Clover
 report as the `coverage-clover` artifact and enforces the coverage floor with
