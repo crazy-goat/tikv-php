@@ -28,6 +28,10 @@ policy now classifies as internal.
 - Async-commit lock recovery now reads the async-commit flag, the secondaries list and the primary `min_commit_ts` from the primary lock's `lock_info` returned by `CheckTxnStatus`, so a reader that encounters a secondary lock first enters async-commit finalization instead of stalling on the TTL/undetermined-status retry path (issue #1103).
 - `RawKvClient::deletePrefix()` now rejects a prefix above `MAX_KEY_SIZE` with the same `InvalidArgumentException` as the other RawKV entry points, before any PD or store RPC (issue #813 follow-up, #1101). The empty and all-`0xFF` prefix checks are unchanged.
 
+### Tests
+
+- `LintFinderScopeGuardTest` now checks the PHP-CS-Fixer Finder more strictly (issue #1096): `src/Client` and `tests` must be inside the `in()` array (a dead string elsewhere no longer satisfies the guard), other Finder filters (`exclude`, `notPath`, `notName`, `path`, `filter`, `depth`) are rejected with any whitespace, `name('*.php')` is pinned as the only name filter, and any returning `phpcs.xml.dist` or `phpcs.xml` is checked for the `*.cache` pattern case-insensitively. Witness tests mutate the config text and prove the guard fails on each weaker shape.
+
 ## [0.15.0] - 2026-12-15
 
 ### Added
