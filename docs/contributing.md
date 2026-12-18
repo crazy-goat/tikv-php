@@ -764,7 +764,7 @@ composer run phpstan
 # Fix type issues or add annotations
 ```
 
-**Issue: CI fails with "pick-issue.sh differs from the upstream standard"**
+**Issue: CI fails with "pick-issue.sh drift"**
 
 `bin/pick-issue.sh` is an exact copy of `standard/pick-issue.sh` in
 [crazy-goat/.github](https://github.com/crazy-goat/.github). The `lint` job fetches the
