@@ -2007,7 +2007,9 @@ final class RawKvClient
 
     /**
      * @throws ClientClosedException
-     * @throws InvalidArgumentException
+     * @throws InvalidArgumentException When the prefix is empty, consists
+     *     entirely of 0xFF bytes, or exceeds the maximum key size (issue
+     *     #1101)
      * @throws RegionException
      * @throws GrpcException
      * @throws BatchPartialFailureException A region whose retry loop exhausted
@@ -2021,6 +2023,7 @@ final class RawKvClient
     public function deletePrefix(string $prefix): void
     {
         $this->ensureOpen();
+        $this->validateKeySize($prefix, 'deletePrefix');
 
         if ($prefix === '') {
             throw new InvalidArgumentException('Prefix must not be empty -- refusing to delete all keys');

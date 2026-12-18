@@ -794,7 +794,7 @@ $client->deletePrefix('cache:');
 
 **Returns:** `void`
 
-**Throws:** `InvalidArgumentException` if prefix is empty
+**Throws:** `InvalidArgumentException` if the prefix is empty, consists entirely of `0xFF` bytes, or exceeds `MAX_KEY_SIZE`
 
 **Example:**
 
@@ -1261,7 +1261,8 @@ Its message names the size and the method, for example `Value size (5242880) exc
 The key and value checks apply to `get`, `put`, `delete`, `getKeyTTL`, `getKeyTTLResult`, `compareAndSwap`, `putIfAbsent`, `batchGet`, `batchPut`, `batchDelete` and `ingest`.
 `putIfAbsent` calls `compareAndSwap`, so its error message names `compareAndSwap`.
 A batch method checks every key and value before it sends the first RPC.
-`scan` and `reverseScan` check the size of the start key and of the end key. `scan` accepts an empty start key (the keyspace start); `reverseScan` accepts it only together with an empty end key (`reverseScan('', '')`, the empty range), because it has no +infinity upper-bound sentinel.
+`scan`, `reverseScan`, `scanIterator`, `scanPrefixIterator`, `scanPrefix`, `batchScan`, `deleteRange`, `deletePrefix` and `checksum` check the size of every start key, end key or prefix before any RPC. `scan` accepts an empty start key (the keyspace start); `reverseScan` accepts it only together with an empty end key (`reverseScan('', '')`, the empty range), because it has no +infinity upper-bound sentinel.
+`preloadRegions()` does not size-check its range keys: they go to PD region enumeration only (see `docs/helpers/decisions.md`).
 
 ### Batch auto-split
 
