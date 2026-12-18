@@ -2502,7 +2502,7 @@ $client = RawKvClient::create(
     ['127.0.0.1:2379'],
     options: [
         'storeHealthFailureThreshold' => 3,      // failures before demotion (>= 1)
-        'storeHealthCooldownMs' => 1000,         // unavailable time after demotion (>= 0)
+        'storeHealthCooldownMs' => 1000,         // unavailable time after demotion (>= 0, up to PHP_INT_MAX)
         'storeHealthFailureWindowMs' => 60000,   // failures older than this do not count (>= 1)
         'storeHealthSlowThresholdMs' => 0,       // slow successes count toward demotion (>= 0; 0 disables)
     ],
@@ -2514,7 +2514,8 @@ $client = RawKvClient::create(
   failure.
 - `storeHealthCooldownMs` (default `1000`): how long a demoted store stays
   unavailable before one probe request may pass. `0` lets the very next
-  request probe.
+  request probe. Values are accepted up to `PHP_INT_MAX`; the computed
+  cooldown end saturates at `PHP_INT_MAX` instead of overflowing.
 - `storeHealthFailureWindowMs` (default `60000`): failures older than the
   window do not count toward the threshold, so isolated failures spread
   over time never demote a store.
