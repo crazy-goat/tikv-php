@@ -4833,7 +4833,12 @@ class RawKvClientTest extends TestCase
                 $this->anything(),
                 $this->anything(),
             )
-            ->willReturn(new RawPutResponse());
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawPut' => new RawPutResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->client->put('key', 'value');
     }
@@ -4860,7 +4865,12 @@ class RawKvClientTest extends TestCase
                 $this->anything(),
                 $this->anything(),
             )
-            ->willReturn(new RawPutResponse());
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawPut' => new RawPutResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->client->put('key', 'value');
     }
@@ -4889,7 +4899,12 @@ class RawKvClientTest extends TestCase
                 $this->anything(),
                 $this->anything(),
             )
-            ->willReturn(new RawDeleteResponse());
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawDelete' => new RawDeleteResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->client->delete('key');
     }
@@ -4916,7 +4931,12 @@ class RawKvClientTest extends TestCase
                 $this->anything(),
                 $this->anything(),
             )
-            ->willReturn(new RawDeleteResponse());
+            ->willReturnCallback(
+                fn(string $addr, string $service, string $method): object => match ($method) {
+                    'RawDelete' => new RawDeleteResponse(),
+                    default => throw new \RuntimeException("Unexpected method: $method"),
+                },
+            );
 
         $this->client->delete('key');
     }
