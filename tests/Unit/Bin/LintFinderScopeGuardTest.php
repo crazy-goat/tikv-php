@@ -181,6 +181,27 @@ final class LintFinderScopeGuardTest extends TestCase
         self::assertNotEmpty($violations, 'The PHPCS ruleset guard must report an invalid exclude pattern.');
     }
 
+    public function testGuardRejectsEscapedSlashCacheExcludePattern(): void
+    {
+        $ruleset = '<rule ref="x"><exclude-pattern>src\/Client\/Cache</exclude-pattern></rule>';
+
+        self::assertNotEmpty(
+            self::phpcsRulesetViolations($ruleset),
+            'The PHPCS ruleset guard must reject an escaped-slash pattern that matches src/Client/Cache/... (issue #1156).',
+        );
+    }
+
+    public function testGuardAcceptsLeadingHashExcludePattern(): void
+    {
+        $ruleset = '<rule ref="x"><exclude-pattern>#*.cache</exclude-pattern></rule>';
+
+        self::assertSame(
+            [],
+            self::phpcsRulesetViolations($ruleset),
+            'PHPCS treats a leading # as a literal character, not as a delimiter (issue #1156).',
+        );
+    }
+
     private static function fixerConfig(): string
     {
         return (string) file_get_contents(self::FIXER_CONFIG_PATH);
@@ -303,11 +324,11 @@ final class LintFinderScopeGuardTest extends TestCase
      */
     private static function phpcsPatternMatch(string $pattern, string $path): ?bool
     {
-        // The guard converts the pattern the way the witness tests pin the
-        // PHPCS rules: unanchored, case-insensitive, '*' becomes '.*' and '.'
-        // stays a regex wildcard (so '*.cache' matches the Cache namespace).
-        // Backslash and '#' are escaped only to keep the regex well formed.
-        $regex = '#' . str_replace(['\\', '#', '*'], ['\\\\', '\#', '.*'], $pattern) . '#i';
+        // Mirror PHP_CodeSniffer\Filters\Filter::shouldIgnorePath(): only
+        // '\\,' becomes ',' and '*' becomes '.*'; the pattern is wrapped in
+        // backtick delimiters with the 'i' flag. Backslashes are not escaped,
+        // so '\\/' stays an escaped slash as in PHPCS.
+        $regex = '`' . strtr($pattern, ['\\,' => ',', '*' => '.*']) . '`i';
         $result = @preg_match($regex, $path);
 
         if ($result === false) {
