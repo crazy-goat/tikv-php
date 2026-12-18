@@ -27,6 +27,7 @@ policy now classifies as internal.
 
 - Async-commit lock recovery now reads the async-commit flag, the secondaries list and the primary `min_commit_ts` from the primary lock's `lock_info` returned by `CheckTxnStatus`, so a reader that encounters a secondary lock first enters async-commit finalization instead of stalling on the TTL/undetermined-status retry path (issue #1103).
 - `RawKvClient::deletePrefix()` now rejects a prefix above `MAX_KEY_SIZE` with the same `InvalidArgumentException` as the other RawKV entry points, before any PD or store RPC (issue #813 follow-up, #1101). The empty and all-`0xFF` prefix checks are unchanged.
+- Store-health cooldown arithmetic now saturates at `PHP_INT_MAX` instead of overflowing to float (issue #1130), so a large `storeHealthCooldownMs` value (near `PHP_INT_MAX`) no longer makes `StoreHealthTracker::getUnhealthyUntilMs()` throw `TypeError`.
 
 ### Tests
 

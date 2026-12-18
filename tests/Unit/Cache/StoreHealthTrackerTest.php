@@ -231,6 +231,31 @@ class StoreHealthTrackerTest extends TestCase
         new StoreHealthTracker(slowResponseThresholdMs: -1);
     }
 
+    public function testCooldownNearIntMaxSaturatesAndReturnsInt(): void
+    {
+        $clock = new MutableClock();
+        $clock->nowMs = PHP_INT_MAX - 500;
+        $tracker = $this->tracker($clock, cooldownMs: PHP_INT_MAX);
+
+        $this->markUnhealthy($tracker);
+
+        $this->assertSame(PHP_INT_MAX, $tracker->getUnhealthyUntilMs(1));
+        $this->assertFalse($tracker->isAvailable(1));
+    }
+
+    public function testCooldownOfOneMsAtIntMaxClockSaturates(): void
+    {
+        $clock = new MutableClock();
+        $clock->nowMs = PHP_INT_MAX;
+        $tracker = $this->tracker($clock, cooldownMs: 1);
+
+        $this->markUnhealthy($tracker);
+
+        $this->assertSame(PHP_INT_MAX, $tracker->getUnhealthyUntilMs(1));
+        // The saturated end equals the clock, so the cooldown has elapsed.
+        $this->assertTrue($tracker->isAvailable(1));
+    }
+
     private function markUnhealthy(StoreHealthTracker $tracker): void
     {
         $tracker->recordFailure(1);
