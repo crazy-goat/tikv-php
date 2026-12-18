@@ -82,7 +82,8 @@ jobs:
       # unrelated pull request until this repository syncs; the failure
       # message says what to do, and docs/workflow.md documents the sync
       # duty ("Shared standard files", issue #1091). A failed fetch has its
-      # own message that asks for a retry, not a sync (issue #1150).
+      # own message that asks for a retry and a check of the upstream path,
+      # not a sync (issue #1150, #1163).
       - name: Check pick-issue.sh matches the upstream standard
         run: |
           set -euo pipefail
@@ -90,6 +91,8 @@ jobs:
             https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh; then
             echo "::error title=pick-issue.sh fetch failed::could not fetch standard/pick-issue.sh from crazy-goat/.github main"
             echo "Retry the job; this is a fetch failure, not drift."
+            echo "A moved upstream path returns HTTP 404, which curl --retry does not retry."
+            echo "If the retry fails again, confirm that standard/pick-issue.sh still exists in crazy-goat/.github main."
             echo "Do not sync bin/pick-issue.sh for a fetch failure."
             echo "See docs/workflow.md (Shared standard files)."
             exit 1

@@ -146,7 +146,8 @@ contributors need maintainer approval (repository setting); there is no custom a
 The `lint` job also fetches `standard/pick-issue.sh` from `crazy-goat/.github` main and
 fails when `bin/pick-issue.sh` differs. The mutable fetch is intentional drift detection
 (issue #1091). Sync by copying the upstream file over `bin/pick-issue.sh` exactly in the
-pull request; see `docs/workflow.md` ("Shared standard files").
+pull request; see `docs/workflow.md` ("Shared standard files"). If the check fails with
+`pick-issue.sh fetch failed`, retry the job instead; do not sync `bin/pick-issue.sh`.
 
 The `grpc-unit-tests` job runs the `Unit` and `Grpc` suites together under PCOV, uploads the Clover
 report as the `coverage-clover` artifact and enforces the coverage floor with
