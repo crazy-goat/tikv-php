@@ -8,7 +8,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Regression guard for issue #714, hardened in issue #1096: the style
+ * Regression guard for issue #714, hardened in issues #1096 and #1159: the style
  * checker must not silently exclude the `Cache\` namespace (or any other
  * path) from its scope.
  *
@@ -64,6 +64,51 @@ final class LintFinderScopeGuardTest extends TestCase
             "The Finder in() array must contain '/src/Client'.",
             self::finderScopeViolations($mutated),
         );
+    }
+
+    public function testGuardRejectsDeadPathStringInsideInCall(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "        __DIR__ . '/src/Client',\n",
+            "        '/src/Client' . '/unused',\n",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must replace the required path with a dead string.');
+        self::assertContains(
+            "The Finder in() array must contain '/src/Client'.",
+            self::finderScopeViolations($mutated),
+        );
+    }
+
+    public function testGuardRejectsRequiredPathInNestedInArray(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        [__DIR__ . '/benchmarks'],\n",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must nest the required path in a nested array.');
+        self::assertContains(
+            "The Finder in() array must contain '/benchmarks'.",
+            self::finderScopeViolations($mutated),
+        );
+    }
+
+    public function testGuardIgnoresCommentedOutFilterAndNameCalls(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "->name('*.php');",
+            "->name('*.php');\n// ->exclude('*')\n// ->name('*.phpc')",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add commented-out Finder calls.');
+        self::assertSame([], self::finderScopeViolations($mutated));
     }
 
     /**
@@ -216,18 +261,21 @@ final class LintFinderScopeGuardTest extends TestCase
 
         $withoutComments = (string) preg_replace('!/\*.*?\*/|//[^\n]*|#[^\n]*!s', '', $config);
 
-        $inBlocks = [];
-        preg_match_all('/->\s*in\s*\(\s*\[(.*?)]\s*\)/s', $withoutComments, $inBlocks);
-        $inContents = implode("\n", $inBlocks[1]);
+        $inItems = array_map(
+            static fn(string $item): string => (string) preg_replace('/\s+/', '', $item),
+            self::inArrayItems($withoutComments),
+        );
 
         foreach (self::REQUIRED_IN_PATHS as $path) {
-            if (!str_contains($inContents, "'" . $path . "'")) {
+            $singleQuoted = "__DIR__.'" . $path . "'";
+            $doubleQuoted = '__DIR__."' . $path . '"';
+            if (!in_array($singleQuoted, $inItems, true) && !in_array($doubleQuoted, $inItems, true)) {
                 $violations[] = sprintf("The Finder in() array must contain '%s'.", $path);
             }
         }
 
         foreach (self::FORBIDDEN_FILTER_CALLS as $call) {
-            if (preg_match('/->\s*' . preg_quote($call, '/') . '\s*\(/', $config) === 1) {
+            if (preg_match('/->\s*' . preg_quote($call, '/') . '\s*\(/', $withoutComments) === 1) {
                 $violations[] = sprintf(
                     'The PHP-CS-Fixer config must not call the Finder filter %s() (issues #714, #1096).',
                     $call,
@@ -236,7 +284,7 @@ final class LintFinderScopeGuardTest extends TestCase
         }
 
         $nameCalls = [];
-        preg_match_all('/->\s*name\s*\(([^)]*)\)/', $config, $nameCalls);
+        preg_match_all('/->\s*name\s*\(([^)]*)\)/', $withoutComments, $nameCalls);
         $normalised = array_map(
             static fn(string $argument): string => (string) preg_replace('/\s+/', '', $argument),
             $nameCalls[1],
@@ -246,6 +294,114 @@ final class LintFinderScopeGuardTest extends TestCase
         }
 
         return $violations;
+    }
+
+    /**
+     * Extract the top-level items of every Finder `->in([...])` array from
+     * comment-free config text. A nested array stays one item, so a path
+     * inside it cannot satisfy a required path (issue #1159).
+     *
+     * @return list<string>
+     */
+    private static function inArrayItems(string $withoutComments): array
+    {
+        $items = [];
+        $offset = 0;
+        while (preg_match('/->\s*in\s*\(\s*\[/', $withoutComments, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $match[0][1] + strlen($match[0][0]);
+            $contents = self::balancedArrayContents($withoutComments, $start);
+            if ($contents === null) {
+                break;
+            }
+            foreach (self::splitTopLevelItems($contents) as $item) {
+                $items[] = $item;
+            }
+            $offset = $start + strlen($contents) + 1;
+        }
+
+        return $items;
+    }
+
+    private static function balancedArrayContents(string $text, int $start): ?string
+    {
+        $depth = 1;
+        $length = strlen($text);
+        $quote = null;
+        for ($i = $start; $i < $length; $i++) {
+            $char = $text[$i];
+            if ($quote !== null) {
+                if ($char === '\\') {
+                    $i++;
+                } elseif ($char === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($char === "'" || $char === '"') {
+                $quote = $char;
+                continue;
+            }
+            if ($char === '[') {
+                $depth++;
+                continue;
+            }
+            if ($char === ']') {
+                $depth--;
+                if ($depth === 0) {
+                    return substr($text, $start, $i - $start);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function splitTopLevelItems(string $contents): array
+    {
+        $items = [];
+        $current = '';
+        $depth = 0;
+        $quote = null;
+        $length = strlen($contents);
+        for ($i = 0; $i < $length; $i++) {
+            $char = $contents[$i];
+            if ($quote !== null) {
+                $current .= $char;
+                if ($char === '\\' && $i + 1 < $length) {
+                    $current .= $contents[++$i];
+                } elseif ($char === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($char === "'" || $char === '"') {
+                $quote = $char;
+                $current .= $char;
+                continue;
+            }
+            if (in_array($char, ['[', '(', '{'], true)) {
+                $depth++;
+            } elseif (in_array($char, [']', ')', '}'], true)) {
+                $depth--;
+            } elseif ($char === ',' && $depth === 0) {
+                $item = trim($current);
+                if ($item !== '') {
+                    $items[] = $item;
+                }
+                $current = '';
+                continue;
+            }
+            $current .= $char;
+        }
+        $item = trim($current);
+        if ($item !== '') {
+            $items[] = $item;
+        }
+
+        return $items;
     }
 
     /**
