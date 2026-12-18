@@ -39,6 +39,7 @@ policy now classifies as internal.
 
 ### Tests
 
+- `LintFinderScopeGuardTest` and `BenchmarkLintCoverageGuardTest` now strip PHP comments with `token_get_all()` instead of a regex, so `//` or `#` inside string literals and PHP 8 `#[...]` attributes are preserved (issue #1160). Witness tests cover a `https://` string, a `#` string and an attribute.
 - `LintFinderScopeGuardTest` now parses the PHPCS ruleset as XML with `DOMDocument`, so entity-encoded and CDATA-wrapped cache exclude patterns (`&#42;.cache`, `<![CDATA[*.cache]]>`) are decoded and rejected instead of passing raw (issue #1155).
 - `LintFinderScopeGuardTest::phpcsPatternMatch()` now converts PHPCS exclude patterns the same way PHPCS `Filter::shouldIgnorePath()` does: only `\,` becomes `,` and `*` becomes `.*`, with backtick delimiters and no backslash escaping, so an escaped-slash cache pattern is rejected and a leading `#` stays a literal character (issue #1156).
 - `BenchmarkLintCoverageGuardTest::benchmarkNamespaceViolation()` now reads real PHP tokens with `token_get_all()` instead of matching raw file text, so a `namespace CrazyGoat\\TiKV\\Benchmarks\\...;` line inside a comment, string or heredoc no longer satisfies the guard (issue #1165). Witness tests cover a block comment with a fake namespace plus a real namespace outside `Benchmarks\\`, and a string or heredoc with no real namespace.

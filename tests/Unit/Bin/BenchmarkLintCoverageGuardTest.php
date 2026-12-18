@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\Bin;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -108,6 +109,56 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         }
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function stringLiteralWithCommentMarkerProvider(): iterable
+    {
+        yield 'double slash in string' => ["'https://example.com'"];
+        yield 'hash in string' => ["'*.php#1'"];
+    }
+
+    #[DataProvider('stringLiteralWithCommentMarkerProvider')]
+    public function testGuardsKeepStringLiteralsContainingCommentMarkers(string $literal): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        {$literal}, __DIR__ . '/benchmarks',\n",
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must add the string literal before the Rector benchmarks path.');
+        self::assertSame(
+            [],
+            self::rectorPathViolations($mutatedRector),
+            sprintf('A comment marker inside the string literal %s must not hide the Rector benchmarks path (issue #1160).', $literal),
+        );
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        {$literal}, __DIR__ . '/benchmarks',\n",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must add the string literal before the Finder benchmarks path.');
+        self::assertSame(
+            [],
+            self::fixerInPathViolations($mutatedFixer),
+            sprintf('A comment marker inside the string literal %s must not hide the Finder benchmarks path (issue #1160).', $literal),
+        );
+    }
+
+    public function testCommentStrippingKeepsPhpAttributes(): void
+    {
+        $source = "<?php\n\n#[SomeAttribute]\nfinal class Example {}\n";
+
+        self::assertSame(
+            $source,
+            self::stripComments($source),
+            'A PHP 8 attribute must not be treated as a # comment (issue #1160).',
+        );
+    }
+
     public function testDevelopmentDocsBenchmarkTemplateUsesABenchmarksNamespace(): void
     {
         $docs = $this->read('docs/development.md');
@@ -170,6 +221,24 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         return false;
     }
 
+    private static function stripComments(string $source): string
+    {
+        $code = '';
+        foreach (token_get_all($source) as $token) {
+            if (is_array($token)) {
+                if ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+                    $code .= ' ';
+                    continue;
+                }
+                $code .= $token[1];
+                continue;
+            }
+            $code .= $token;
+        }
+
+        return $code;
+    }
+
     /**
      * Extract the items of the array passed to `-><name>([...])` after
      * removing PHP comments, so a commented-out entry is not an item.
@@ -178,7 +247,7 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
      */
     private static function arrayItems(string $config, string $name): ?array
     {
-        $withoutComments = (string) preg_replace('!/\*.*?\*/|//[^\n]*|#[^\n]*!s', '', $config);
+        $withoutComments = self::stripComments($config);
 
         if (preg_match('/->\s*' . preg_quote($name, '/') . '\s*\(\s*\[([^]]*)]\s*\)/', $withoutComments, $matches) !== 1) {
             return null;
