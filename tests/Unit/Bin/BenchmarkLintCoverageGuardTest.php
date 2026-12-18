@@ -231,10 +231,66 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         self::assertNull(self::benchmarkNamespaceViolation($contents));
     }
 
+    public function testGuardRejectsFakeNamespaceInBlockCommentWithRealNamespaceOutsideBenchmarks(): void
+    {
+        $contents = "<?php\n\n/*\nnamespace CrazyGoat\\TiKV\\Benchmarks\\Fake;\n*/\n\nnamespace CrazyGoat\\TiKV\\Other;\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A fake namespace inside a block comment must not satisfy the guard.');
+    }
+
+    public function testGuardRejectsFakeNamespaceInStringWithNoRealNamespace(): void
+    {
+        $contents = "<?php\n\n\$text = 'namespace CrazyGoat\\TiKV\\Benchmarks\\Fake;';\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A fake namespace inside a string must not satisfy the guard.');
+    }
+
+    public function testGuardRejectsFakeNamespaceInHeredocWithNoRealNamespace(): void
+    {
+        $contents = "<?php\n\n\$text = <<<'PHP'\nnamespace CrazyGoat\\TiKV\\Benchmarks\\Fake;\nPHP;\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A fake namespace inside a heredoc must not satisfy the guard.');
+    }
+
     private static function benchmarkNamespaceViolation(string $contents): ?string
     {
-        if (preg_match('/^namespace\s+CrazyGoat\\\\TiKV\\\\Benchmarks\\\\[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*\s*;/m', $contents) === 1) {
-            return null;
+        $tokens = token_get_all($contents);
+        $count = count($tokens);
+
+        for ($i = 0; $i < $count; $i++) {
+            $token = $tokens[$i];
+            if (!is_array($token) || $token[0] !== T_NAMESPACE) {
+                continue;
+            }
+
+            $name = '';
+            $j = $i + 1;
+            while ($j < $count) {
+                $next = $tokens[$j];
+                if (is_string($next)) {
+                    break;
+                }
+                if (in_array($next[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                    $j++;
+                    continue;
+                }
+                if (in_array($next[0], [T_STRING, T_NS_SEPARATOR, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED], true)) {
+                    $name .= $next[1];
+                    $j++;
+                    continue;
+                }
+                break;
+            }
+
+            $terminator = $tokens[$j] ?? null;
+            if (
+                $terminator === ';'
+                && preg_match('/^CrazyGoat\\\\TiKV\\\\Benchmarks\\\\[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*$/', $name) === 1
+            ) {
+                return null;
+            }
+
+            $i = $j;
         }
 
         return 'Benchmark files must declare a CrazyGoat\\TiKV\\Benchmarks\\... namespace (issue #1145).';
