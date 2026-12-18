@@ -204,9 +204,10 @@ If you rebased or amended since the last check, run the
 - The required check is `ci-ok`. If CI fails, read the log (`gh run view --log-failed`),
   and go back to **step 3**. Do not disable or skip a check to make it green.
 - PRs from first-time contributors need a maintainer to approve the workflow run.
-- If the `lint` job fails at "Check pick-issue.sh matches the upstream standard", see
-  [Shared standard files](#shared-standard-files): copy the upstream standard file over
-  `bin/pick-issue.sh` in this pull request and push again.
+- If the `lint` job fails at "Check pick-issue.sh matches the upstream standard" with
+  `pick-issue.sh drift`, see [Shared standard files](#shared-standard-files): copy the
+  upstream standard file over `bin/pick-issue.sh` in this pull request and push again.
+  If it fails with `pick-issue.sh fetch failed`, retry the job instead.
 
 ## 6. Merge
 
@@ -313,6 +314,10 @@ mutable fetch is intentional: a pin would hide upstream changes (issue #1091).
 `crazy-goat/.github` main over `bin/pick-issue.sh` exactly, commit it in the pull request,
 and push again. An upstream-only change can fail a pull request that does not touch
 `bin/pick-issue.sh`; sync the file there. Do not pin, edit or disable the check.
+
+A failed fetch of the upstream file prints `pick-issue.sh fetch failed` and exits
+non-zero. That is a fetch failure, not drift: retry the job. Do not sync
+`bin/pick-issue.sh` for a fetch failure.
 
 ## Worktree-safe repositories
 

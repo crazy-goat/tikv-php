@@ -170,8 +170,10 @@ of the file.
 defeat it. An upstream-only change can therefore turn an unrelated pull request red.
 That is the sync duty, not a broken check: copy `standard/pick-issue.sh` from
 `crazy-goat/.github` main over `bin/pick-issue.sh` exactly, commit it in the pull
-request, and push again. Do not pin, edit or disable the fetch. See `docs/workflow.md`
-("Shared standard files").
+request, and push again. Do not pin, edit or disable the fetch. When the fetch itself
+fails (network error, timeout or a moved upstream URL), the job prints
+`pick-issue.sh fetch failed` and exits non-zero; retry the job instead of syncing
+the file (issue #1150). See `docs/workflow.md` ("Shared standard files").
 
 ## A `uint64` above `PHP_INT_MAX` wraps when decoded but clamps when set
 
