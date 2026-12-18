@@ -1,0 +1,134 @@
+<?php
+
+declare(strict_types=1);
+
+namespace CrazyGoat\TiKV\Tests\Unit\Ci;
+
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Guard for issue #1091: the pick-issue.sh drift check stays a mutable fetch
+ * of upstream main, and its failure message plus the contributor docs tell
+ * the reader how to sync the file.
+ *
+ * The check fetches standard/pick-issue.sh from crazy-goat/.github main on
+ * every run on purpose: a pin would defeat drift detection. An upstream-only
+ * change can therefore fail an unrelated pull request until this repository
+ * syncs. The chosen fix is documentation and an actionable failure message,
+ * not a scheduled workflow, so the message and the docs must not drift apart.
+ */
+final class PickIssueDriftCheckGuardTest extends TestCase
+{
+    private const UPSTREAM_URL = 'https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh';
+
+    public function testTheDriftCheckStillFetchesUpstreamMainAndDiffsTheLocalCopy(): void
+    {
+        $step = $this->lintJob();
+
+        self::assertStringContainsString(
+            self::UPSTREAM_URL,
+            $step,
+            'The lint job must keep fetching standard/pick-issue.sh from crazy-goat/.github '
+            . 'main: the mutable fetch is intentional drift detection (issue #1091).',
+        );
+
+        self::assertStringContainsString(
+            'if ! diff -u "$RUNNER_TEMP/pick-issue-upstream.sh" bin/pick-issue.sh; then',
+            $step,
+            'The lint job must still diff the fetched upstream file against bin/pick-issue.sh '
+            . 'and report a readable failure (issue #1091).',
+        );
+    }
+
+    public function testTheFailureMessageTellsHowToSyncTheFile(): void
+    {
+        $step = $this->lintJob();
+
+        foreach ([
+            'Sync duty: copy standard/pick-issue.sh from crazy-goat/.github main over bin/pick-issue.sh exactly',
+            'An upstream-only change can cause this failure.',
+            'Do not pin, edit or disable this check.',
+            'docs/workflow.md',
+            'docs/contributing.md',
+        ] as $instruction) {
+            self::assertStringContainsString(
+                $instruction,
+                $step,
+                sprintf(
+                    'The pick-issue.sh drift failure message lost the sync instruction %s, so a '
+                    . 'failing pull request no longer tells the contributor what to do '
+                    . '(issue #1091).',
+                    var_export($instruction, true),
+                ),
+            );
+        }
+    }
+
+    public function testTheSyncDutyIsDocumentedWhereContributorsReadIt(): void
+    {
+        $workflowDoc = $this->read('docs/workflow.md');
+        $contributing = $this->read('docs/contributing.md');
+        $agents = $this->read('AGENTS.md');
+        $faq = $this->read('docs/helpers/faq.md');
+
+        self::assertStringContainsString(
+            '## Shared standard files',
+            $workflowDoc,
+            'docs/workflow.md must have the "Shared standard files" section that documents '
+            . 'the bin/pick-issue.sh sync duty (issue #1091).',
+        );
+        self::assertStringContainsString(
+            'Sync duty:',
+            $workflowDoc,
+            'docs/workflow.md must state the sync duty for bin/pick-issue.sh (issue #1091).',
+        );
+        self::assertStringContainsString(
+            'workflow.md#shared-standard-files',
+            $contributing,
+            'docs/contributing.md must link contributors to the workflow.md sync section '
+            . '(issue #1091).',
+        );
+        self::assertStringContainsString(
+            'standard/pick-issue.sh',
+            $contributing,
+            'docs/contributing.md must name the upstream standard file (issue #1091).',
+        );
+        self::assertStringContainsString(
+            'standard/pick-issue.sh',
+            $agents,
+            'AGENTS.md must document the bin/pick-issue.sh sync duty for agents (issue #1091).',
+        );
+        self::assertStringContainsString(
+            '## The pick-issue.sh drift check fails on an upstream-only change (issue #1091)',
+            $faq,
+            'docs/helpers/faq.md must record the upstream-only failure as a recurring pitfall '
+            . '(issue #1091).',
+        );
+    }
+
+    private function lintJob(): string
+    {
+        $workflow = $this->read('.github/workflows/ci.yml');
+        $matches = [];
+        $found = preg_match(
+            '/^  lint:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\z)/ms',
+            $workflow,
+            $matches,
+        );
+
+        self::assertSame(1, $found, 'The CI workflow has no lint job block (issue #1091).');
+
+        return $matches[1];
+    }
+
+    private function read(string $file): string
+    {
+        $path = dirname(__DIR__, 3) . '/' . $file;
+        self::assertFileExists($path, sprintf('Expected %s to exist', $path));
+
+        $contents = file_get_contents($path);
+        self::assertNotFalse($contents, sprintf('Unable to read %s', $path));
+
+        return $contents;
+    }
+}

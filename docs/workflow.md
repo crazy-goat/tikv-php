@@ -204,6 +204,9 @@ If you rebased or amended since the last check, run the
 - The required check is `ci-ok`. If CI fails, read the log (`gh run view --log-failed`),
   and go back to **step 3**. Do not disable or skip a check to make it green.
 - PRs from first-time contributors need a maintainer to approve the workflow run.
+- If the `lint` job fails at "Check pick-issue.sh matches the upstream standard", see
+  [Shared standard files](#shared-standard-files): copy the upstream standard file over
+  `bin/pick-issue.sh` in this pull request and push again.
 
 ## 6. Merge
 
@@ -298,6 +301,18 @@ The script stops the worktree's containers (`docker compose down -v`), runs the 
 `bin/worktree-teardown.sh`, removes the worktree, switches the main checkout to the default
 branch, pulls it, and deletes the local branch. `findings.md` and `review.md` disappear
 with the worktree, so run this only after step 7.
+
+## Shared standard files
+
+`bin/pick-issue.sh` is an exact copy of `standard/pick-issue.sh` in
+`crazy-goat/.github`. The `lint` job of `.github/workflows/ci.yml` fetches that file
+from upstream `main` on every pull request and fails when the two copies differ. The
+mutable fetch is intentional: a pin would hide upstream changes (issue #1091).
+
+**Sync duty:** when the check fails, copy `standard/pick-issue.sh` from
+`crazy-goat/.github` main over `bin/pick-issue.sh` exactly, commit it in the pull request,
+and push again. An upstream-only change can fail a pull request that does not touch
+`bin/pick-issue.sh`; sync the file there. Do not pin, edit or disable the check.
 
 ## Worktree-safe repositories
 

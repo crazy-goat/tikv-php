@@ -78,13 +78,22 @@ jobs:
 
       # The fetch follows upstream main on purpose: this step detects drift
       # between the two copies, so a pin would defeat it. The file is
-      # only diffed, never executed.
+      # only diffed, never executed. An upstream-only change can fail an
+      # unrelated pull request until this repository syncs; the failure
+      # message says what to do, and docs/workflow.md documents the sync
+      # duty ("Shared standard files", issue #1091).
       - name: Check pick-issue.sh matches the upstream standard
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --max-time 30 -o "$RUNNER_TEMP/pick-issue-upstream.sh" \
             https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh
-          diff -u "$RUNNER_TEMP/pick-issue-upstream.sh" bin/pick-issue.sh
+          if ! diff -u "$RUNNER_TEMP/pick-issue-upstream.sh" bin/pick-issue.sh; then
+            echo "::error title=pick-issue.sh drift::bin/pick-issue.sh differs from standard/pick-issue.sh in crazy-goat/.github main"
+            echo "Sync duty: copy standard/pick-issue.sh from crazy-goat/.github main over bin/pick-issue.sh exactly, commit it in this PR, and push again."
+            echo "An upstream-only change can cause this failure. Do not pin, edit or disable this check."
+            echo "See docs/workflow.md (Shared standard files) and docs/contributing.md (Common Issues for New Contributors)."
+            exit 1
+          fi
 
       - name: Lint
         run: bin/lint.sh

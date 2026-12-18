@@ -12,6 +12,7 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [The pick-issue.sh drift check fails on an upstream-only change (issue #1091)](#the-pick-issuesh-drift-check-fails-on-an-upstream-only-change-issue-1091)
 - [A `uint64` above `PHP_INT_MAX` wraps when decoded but clamps when set](#a-uint64-above-php_int_max-wraps-when-decoded-but-clamps-when-set)
 - [A reflective probe cannot pass an argument by reference with `invoke()`](#a-reflective-probe-cannot-pass-an-argument-by-reference-with-invoke)
 - [Detect the cluster mode with a V2 RawKV read — the error names the storage mode](#detect-the-cluster-mode-with-a-v2-rawkv-read--the-error-names-the-storage-mode)
@@ -160,6 +161,17 @@ of the file.
 - [The batch deadline is finite by default, and checked only between waits (#275)](#the-batch-deadline-is-finite-by-default-and-checked-only-between-waits-275)
 - [Destructors log best-effort and skip rollback during shutdown (#287)](#destructors-log-best-effort-and-skip-rollback-during-shutdown-287)
 <!-- index:end -->
+
+## The pick-issue.sh drift check fails on an upstream-only change (issue #1091)
+
+`bin/pick-issue.sh` mirrors `standard/pick-issue.sh` in `crazy-goat/.github`. The
+`lint` job fetches that file from upstream `main` on every run and diffs it against
+`bin/pick-issue.sh`; the mutable fetch is intentional drift detection, so a pin would
+defeat it. An upstream-only change can therefore turn an unrelated pull request red.
+That is the sync duty, not a broken check: copy `standard/pick-issue.sh` from
+`crazy-goat/.github` main over `bin/pick-issue.sh` exactly, commit it in the pull
+request, and push again. Do not pin, edit or disable the fetch. See `docs/workflow.md`
+("Shared standard files").
 
 ## A `uint64` above `PHP_INT_MAX` wraps when decoded but clamps when set
 
