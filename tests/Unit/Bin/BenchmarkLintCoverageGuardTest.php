@@ -195,6 +195,51 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         return $items;
     }
 
+    public function testEveryBenchmarkFileDeclaresABenchmarksNamespace(): void
+    {
+        $benchmarks = glob(self::ROOT . '/benchmarks/*.php');
+        self::assertIsArray($benchmarks);
+        self::assertNotEmpty($benchmarks, 'benchmarks/ must contain at least one PHP file.');
+
+        foreach ($benchmarks as $benchmark) {
+            $contents = file_get_contents($benchmark);
+            self::assertNotFalse($contents, sprintf('Unable to read %s', $benchmark));
+
+            $violation = self::benchmarkNamespaceViolation($contents);
+            self::assertNull($violation, sprintf('%s: %s', basename($benchmark), (string) $violation));
+        }
+    }
+
+    public function testGuardRejectsBenchmarkFileWithoutNamespace(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\nrequire __DIR__ . '/../vendor/autoload.php';\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A benchmark file without a namespace must fail the guard.');
+    }
+
+    public function testGuardRejectsBenchmarkFileOutsideBenchmarksNamespace(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\nnamespace CrazyGoat\\TiKV\\Other;\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A benchmark file outside CrazyGoat\\TiKV\\Benchmarks\\ must fail the guard.');
+    }
+
+    public function testGuardAcceptsBenchmarkFileWithBenchmarksNamespace(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\nnamespace CrazyGoat\\TiKV\\Benchmarks\\RegionCache;\n";
+
+        self::assertNull(self::benchmarkNamespaceViolation($contents));
+    }
+
+    private static function benchmarkNamespaceViolation(string $contents): ?string
+    {
+        if (preg_match('/^namespace\s+CrazyGoat\\\\TiKV\\\\Benchmarks\\\\[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*\s*;/m', $contents) === 1) {
+            return null;
+        }
+
+        return 'Benchmark files must declare a CrazyGoat\\TiKV\\Benchmarks\\... namespace (issue #1145).';
+    }
+
     private function read(string $path): string
     {
         $fullPath = self::ROOT . '/' . $path;
