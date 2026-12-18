@@ -25,7 +25,7 @@ policy now classifies as internal.
 
 ### Changed
 
-- The `lint` job's `bin/pick-issue.sh` drift check now prints the sync steps on failure, and `docs/workflow.md`, `docs/contributing.md`, `AGENTS.md` and `docs/helpers/faq.md` document the sync duty: when `standard/pick-issue.sh` in `crazy-goat/.github` main changes, copy it over `bin/pick-issue.sh` exactly in the pull request (issue #1091).
+- The `lint` job's `bin/pick-issue.sh` drift check now prints the sync steps on failure, and `docs/workflow.md`, `docs/contributing.md`, `AGENTS.md` and `docs/helpers/faq.md` document the sync duty: when `standard/pick-issue.sh` in `crazy-goat/.github` main changes, copy it over `bin/pick-issue.sh` exactly in the pull request (issue #1091). A failed fetch of the upstream file now prints a distinct `pick-issue.sh fetch failed` error that asks to retry, instead of exiting on `curl` before the drift message (issue #1150).
 
 ### Fixed
 

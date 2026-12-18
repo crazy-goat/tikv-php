@@ -64,6 +64,34 @@ final class PickIssueDriftCheckGuardTest extends TestCase
         }
     }
 
+    public function testAFailedFetchTellsToRetryInsteadOfSync(): void
+    {
+        $step = $this->lintJob();
+
+        self::assertStringContainsString(
+            'if ! curl -fsSL --retry 3 --max-time 30 -o "$RUNNER_TEMP/pick-issue-upstream.sh" \\',
+            $step,
+            'The curl fetch must be guarded so a failed fetch does not exit under set -e '
+            . 'before the retry message is printed (issue #1150).',
+        );
+
+        foreach ([
+            '::error title=pick-issue.sh fetch failed::',
+            'Retry the job; this is a fetch failure, not drift.',
+            'Do not sync bin/pick-issue.sh for a fetch failure.',
+        ] as $instruction) {
+            self::assertStringContainsString(
+                $instruction,
+                $step,
+                sprintf(
+                    'The pick-issue.sh fetch failure message lost %s, so a transient fetch '
+                    . 'failure is no longer distinct from drift (issue #1150).',
+                    var_export($instruction, true),
+                ),
+            );
+        }
+    }
+
     public function testTheSyncDutyIsDocumentedWhereContributorsReadIt(): void
     {
         $workflowDoc = $this->read('docs/workflow.md');

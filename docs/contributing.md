@@ -777,7 +777,8 @@ curl -fsSL -o bin/pick-issue.sh \
   https://raw.githubusercontent.com/crazy-goat/.github/main/standard/pick-issue.sh
 ```
 
-Do not edit, pin or disable the check. See
+A failed fetch of the upstream file prints `pick-issue.sh fetch failed`; retry the
+job instead of syncing the file. Do not edit, pin or disable the check. See
 [Shared standard files](workflow.md#shared-standard-files).
 
 **Issue: gRPC extension not found**
