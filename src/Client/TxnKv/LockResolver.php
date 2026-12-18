@@ -335,7 +335,6 @@ final readonly class LockResolver
                     $notLeaderOwnedByRetryExecutor,
                     $deadlineAtMs,
                 );
-                $this->invalidateRegionFor((string) $lock->getKey());
                 return;
             }
 
@@ -832,6 +831,8 @@ final readonly class LockResolver
             );
 
             $this->assertResolveLockSucceeded($response, $lockTs);
+
+            $this->invalidateRegionFor($regionData['keys'][0]);
         }
 
         $this->recordResolvedLock($lockTs, $commitTs);

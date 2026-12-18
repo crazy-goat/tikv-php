@@ -996,6 +996,85 @@ class OnePhaseAsyncCommitTest extends TestCase
         $this->assertSame(4500, (int) $resolves[0]->getCommitVersion());
     }
 
+    /**
+     * Issue #1141: async-commit finalization sends one KvResolveLock per
+     * region, so every resolved region must be invalidated, not only the
+     * region of the encountered lock.
+     */
+    public function testResolveAsyncCommitInvalidatesEveryResolvedRegion(): void
+    {
+        $region1 = $this->makeRegion(1, '', 'm'); // holds the primary 'a1'
+        $region2 = $this->makeRegion(2, 'm', ''); // holds the secondary 'x2'
+        $this->stubRegionLookup([$region1, $region2]);
+        $this->pdClient->method('getTimestamp')->willReturn(999999);
+
+        $lock = new LockInfo();
+        $lock->setKey('a1');
+        $lock->setLockVersion(self::START_TS);
+        $lock->setPrimaryLock('a1');
+        $lock->setUseAsyncCommit(true);
+        $lock->setMinCommitTs(4500);
+        $lock->setSecondaries(['x2']);
+
+        $secondaryLock = new LockInfo();
+        $secondaryLock->setKey('x2');
+        $secondaryLock->setLockVersion(self::START_TS);
+        $secondaryResponse = new CheckSecondaryLocksResponse();
+        $secondaryResponse->setLocks([$secondaryLock]);
+        $resolved = new ResolveLockResponse();
+
+        /** @var list<int> $resolveRegionIds */
+        $resolveRegionIds = [];
+        $queue = [
+            ['method' => 'KvCheckTxnStatus', 'response' => $this->makeUndecidedStatusResponse()],
+            ['method' => 'KvCheckSecondaryLocks', 'response' => $secondaryResponse],
+        ];
+        $index = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+            ?object $request = null,
+        ) use (&$resolveRegionIds, &$queue, &$index, $resolved): object {
+            if ($request instanceof ResolveLockRequest) {
+                $context = $request->getContext();
+                $resolveRegionIds[] = $context === null ? -1 : (int) $context->getRegionId();
+                return $resolved;
+            }
+            $call = $queue[$index++] ?? null;
+            if ($call === null || $call['method'] !== $method) {
+                throw new \RuntimeException("Unexpected method at $index: $method");
+            }
+            return $call['response'];
+        });
+
+        /** @var list<array{int, string}> $invalidations */
+        $invalidations = [];
+        $this->regionCache->method('invalidate')->willReturnCallback(
+            static function (int $regionId, string $reason) use (&$invalidations): void {
+                $invalidations[] = [$regionId, $reason];
+            },
+        );
+
+        $resolver = new LockResolver(
+            $this->grpc,
+            $this->regionResolver,
+            $this->regionCache,
+            $this->pdClient,
+            self::START_TS,
+        );
+        $resolver->resolveLock('a1', $lock);
+
+        sort($resolveRegionIds);
+        $this->assertSame([1, 2], $resolveRegionIds);
+        sort($invalidations);
+        $this->assertSame(
+            [[1, 'lock_resolve'], [2, 'lock_resolve']],
+            $invalidations,
+            'every region that receives KvResolveLock must be invalidated',
+        );
+    }
+
     private function makeUndecidedStatusResponse(): CheckTxnStatusResponse
     {
         $status = new CheckTxnStatusResponse();
