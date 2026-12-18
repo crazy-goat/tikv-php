@@ -114,6 +114,61 @@ final class LintFinderScopeGuardTest extends TestCase
     /**
      * @return iterable<string, array{string}>
      */
+    public static function stringLiteralWithCommentMarkerProvider(): iterable
+    {
+        yield 'double slash in string' => ["'https://example.com'"];
+        yield 'hash in string' => ["'*.php#1'"];
+    }
+
+    #[DataProvider('stringLiteralWithCommentMarkerProvider')]
+    public function testGuardKeepsStringLiteralsContainingCommentMarkers(string $literal): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "        __DIR__ . '/src/Client',\n",
+            "        {$literal}, __DIR__ . '/src/Client',\n",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add the string literal before the required path.');
+        self::assertSame(
+            [],
+            self::finderScopeViolations($mutated),
+            sprintf('A comment marker inside the string literal %s must not hide the rest of the line (issue #1160).', $literal),
+        );
+    }
+
+    public function testCommentStrippingKeepsPhpAttributes(): void
+    {
+        $source = "<?php\n\n#[SomeAttribute]\nfinal class Example {}\n";
+
+        self::assertSame(
+            $source,
+            self::stripComments($source),
+            'A PHP 8 attribute must not be treated as a # comment (issue #1160).',
+        );
+    }
+
+    public function testGuardIgnoresCommentedOutFinderFilterCalls(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "    ->name('*.php');\n",
+            "    ->name('*.php');\n// ->exclude('*')\n// ->name('*.phpc')\n",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add commented-out Finder calls.');
+        self::assertSame(
+            [],
+            self::finderScopeViolations($mutated),
+            'Commented-out Finder filter and name calls must not count as active calls (issue #1160).',
+        );
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
     public static function forbiddenFilterProvider(): iterable
     {
         foreach (self::FORBIDDEN_FILTER_CALLS as $call) {
@@ -252,6 +307,24 @@ final class LintFinderScopeGuardTest extends TestCase
         return (string) file_get_contents(self::FIXER_CONFIG_PATH);
     }
 
+    private static function stripComments(string $source): string
+    {
+        $code = '';
+        foreach (token_get_all($source) as $token) {
+            if (is_array($token)) {
+                if ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+                    $code .= ' ';
+                    continue;
+                }
+                $code .= $token[1];
+                continue;
+            }
+            $code .= $token;
+        }
+
+        return $code;
+    }
+
     /**
      * @return list<string>
      */
@@ -259,7 +332,7 @@ final class LintFinderScopeGuardTest extends TestCase
     {
         $violations = [];
 
-        $withoutComments = (string) preg_replace('!/\*.*?\*/|//[^\n]*|#[^\n]*!s', '', $config);
+        $withoutComments = self::stripComments($config);
 
         $inItems = array_map(
             static fn(string $item): string => (string) preg_replace('/\s+/', '', $item),
