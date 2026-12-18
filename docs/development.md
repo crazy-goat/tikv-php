@@ -1073,6 +1073,8 @@ classes):
 
 declare(strict_types=1);
 
+namespace CrazyGoat\TiKV\Benchmarks\BatchPerformance;
+
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 use CrazyGoat\TiKV\Client\RawKv\RawKvClient;

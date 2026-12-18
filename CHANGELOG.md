@@ -32,6 +32,7 @@ policy now classifies as internal.
 ### Tests
 
 - `LintFinderScopeGuardTest` now checks the PHP-CS-Fixer Finder more strictly (issue #1096): `src/Client` and `tests` must be inside the `in()` array (a dead string elsewhere no longer satisfies the guard), other Finder filters (`exclude`, `notPath`, `notName`, `path`, `filter`, `depth`) are rejected with any whitespace, `name('*.php')` is pinned as the only name filter, and any returning `phpcs.xml.dist` or `phpcs.xml` is checked for the `*.cache` pattern case-insensitively. Witness tests mutate the config text and prove the guard fails on each weaker shape.
+- `BenchmarkLintCoverageGuardTest` pins `benchmarks` in the PHPStan, Rector and PHP-CS-Fixer path lists, so dropping the directory from one config can no longer leave the lint run green (issue #1093). The benchmark template in `docs/development.md` now shows the `CrazyGoat\TiKV\Benchmarks` namespace that all six benchmark scripts use.
 
 ## [0.15.0] - 2026-12-15
 
