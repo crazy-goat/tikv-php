@@ -160,6 +160,42 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertSame([], $this->findViolations($multilinePinned, 'tests/X.php'));
     }
 
+    public function testCommentContentInWithDoesNotChangeThePinnedMethodExemption(): void
+    {
+        $q = chr(39);
+
+        $commaInComment = '$grpc->method(' . $q . 'call' . $q . ')->with($a, /* , $x */ $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+        self::assertSame([], $this->findViolations($commaInComment, 'tests/X.php'));
+
+        $parenInComment = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'Tso' . $q . ' /* ) */ )->willReturn($r);';
+        self::assertSame([], $this->findViolations($parenInComment, 'tests/X.php'));
+
+        $lineComment = '$grpc->method(' . $q . 'call' . $q . ')->with(' . "\n"
+            . '    $a, // , )' . "\n"
+            . '    $b, ' . $q . 'Tso' . $q . "\n"
+            . ')->willReturn($r);';
+        self::assertSame([], $this->findViolations($lineComment, 'tests/X.php'));
+
+        // The comma in the comment must not shift the third argument.
+        $fakePinnedInComment = '$grpc->method(' . $q . 'call' . $q . ')->with($a /* , */ $b, ' . $q . 'Tso' . $q . ', $this->anything())->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($fakePinnedInComment, 'tests/X.php'));
+    }
+
+    public function testWithLookupSkipsStringsCommentsAndReadsEveryChainedWith(): void
+    {
+        $q = chr(39);
+
+        $secondWithPins = '$grpc->method(' . $q . 'call' . $q . ')->with($this->anything(), $this->anything(), $this->anything())'
+            . '->with($a, $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+        self::assertSame([], $this->findViolations($secondWithPins, 'tests/X.php'));
+
+        $withInComment = '$grpc->method(' . $q . 'call' . $q . ') /* ->with(a, b, ' . $q . 'Tso' . $q . ') */ ->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($withInComment, 'tests/X.php'));
+
+        $withInString = '$grpc->method(' . $q . 'call' . $q . ')->willReturn(' . $q . '->with(a, b, Tso)' . $q . ');';
+        self::assertNotSame([], $this->findViolations($withInString, 'tests/X.php'));
+    }
+
     public function testSurvivorAllowlistNamesOnlyTheHelperStatement(): void
     {
         $q = chr(39);
@@ -336,21 +372,70 @@ final class BlanketGrpcStubGuardTest extends TestCase
 
     private function withPinsMethodLiteral(string $statement): bool
     {
-        $open = strpos($statement, '->with(');
-        if ($open === false) {
-            return false;
-        }
-        $start = $open + strlen('->with(');
-        $end = $this->matchingCloseParen($statement, $start);
-        if ($end === null) {
-            return false;
-        }
-        $args = $this->splitTopLevelArguments(substr($statement, $start, $end - $start));
-        if (count($args) < 3) {
-            return false;
+        foreach ($this->withCallOffsets($statement) as $open) {
+            $start = $open + strlen('->with(');
+            $end = $this->matchingCloseParen($statement, $start);
+            if ($end === null) {
+                continue;
+            }
+            $args = $this->splitTopLevelArguments(substr($statement, $start, $end - $start));
+            if (count($args) >= 3 && preg_match("/^(['\"])[A-Za-z]+\\1$/", trim($args[2])) === 1) {
+                return true;
+            }
         }
 
-        return preg_match("/^(['\"])[A-Za-z]+\\1$/", trim($args[2])) === 1;
+        return false;
+    }
+
+    /** @return list<int> offsets of every `->with(` outside strings and comments */
+    private function withCallOffsets(string $statement): array
+    {
+        $offsets = [];
+        $length = strlen($statement);
+        $quote = null;
+
+        for ($i = 0; $i < $length; $i++) {
+            $char = $statement[$i];
+            if ($quote !== null) {
+                if ($char === '\\') {
+                    $i++;
+                    continue;
+                }
+                if ($char === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($char === "'" || $char === '"') {
+                $quote = $char;
+                continue;
+            }
+            if ($char === '/' && $i + 1 < $length) {
+                $next = $statement[$i + 1];
+                if ($next === '/') {
+                    $newline = strpos($statement, "\n", $i);
+                    if ($newline === false) {
+                        break;
+                    }
+                    $i = $newline;
+                    continue;
+                }
+                if ($next === '*') {
+                    $close = strpos($statement, '*/', $i + 2);
+                    if ($close === false) {
+                        break;
+                    }
+                    $i = $close + 1;
+                    continue;
+                }
+            }
+            if (substr_compare($statement, '->with(', $i, 7) === 0) {
+                $offsets[] = $i;
+                $i += 6;
+            }
+        }
+
+        return $offsets;
     }
 
     private function matchingCloseParen(string $text, int $offset): ?int
