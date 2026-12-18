@@ -309,6 +309,51 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($fakeWithInNowdoc, 'tests/X.php'));
     }
 
+    public function testPinnedMethodLiteralAllowsUnderscoresAndDigits(): void
+    {
+        $q = chr(39);
+
+        $underscore = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'get_region' . $q . ')->willReturn($r);';
+        $digit = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'Tso2' . $q . ')->willReturn($r);';
+        $invalid = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'Tso-2' . $q . ')->willReturn($r);';
+
+        self::assertSame([], $this->findViolations($underscore, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($digit, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($invalid, 'tests/X.php'));
+    }
+
+    public function testNullsafeCallsAreDetectedByBothScanners(): void
+    {
+        $q = chr(39);
+
+        $nullsafeMethod = '$grpc?->method(' . $q . 'call' . $q . ')->willReturn($r);';
+        $nullsafeTerminal = '$grpc->method(' . $q . 'call' . $q . ')?->willReturn($r);';
+        $nullsafePinned = '$grpc->method(' . $q . 'call' . $q . ')?->with($a, $b, ' . $q . 'Tso' . $q . ')?->willReturn($r);';
+        $nullsafeWith = '$grpc->method(' . $q . 'call' . $q . ')?->with($a, $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($nullsafeMethod, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($nullsafeTerminal, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($nullsafePinned, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($nullsafeWith, 'tests/X.php'));
+    }
+
+    public function testAllowlistedSurvivorIgnoresWhitespaceAndLineBreaks(): void
+    {
+        $q = chr(39);
+        $statement = '$this->grpc->method(' . $q . 'call' . $q . ")\n"
+            . '            ->willThrowException(new  TiKvException( ' . $q . 'ServerIsBusy' . $q . ' ));';
+        $inHelper = "class X
+{
+    private function alwaysServerBusy(): void
+    {
+        " . $statement . "
+    }
+}";
+
+        self::assertSame([], $this->findViolations($inHelper, 'tests/Unit/RawKv/RetryDeadlineTest.php'));
+        self::assertNotSame([], $this->findViolations($statement, 'tests/Unit/RawKv/RetryDeadlineTest.php'));
+    }
+
     /** @return list<int> 1-based line numbers of blanket stub statements */
     private function findViolations(string $content, string $relativePath): array
     {
@@ -321,8 +366,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 continue;
             }
             $offset = $tokens[$startIndex]['offset'];
-            $statement = substr($content, $offset, $tokens[$endIndex]['offset'] - $offset);
-            if ($this->isBlanketStatement($tokens, $startIndex, $endIndex, $statement, $relativePath, $content)) {
+            if ($this->isBlanketStatement($tokens, $startIndex, $endIndex, $relativePath, $content)) {
                 $lines[] = substr_count(substr($content, 0, $offset), "\n") + 1;
             }
         }
@@ -426,7 +470,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            if ($tokens[$i]['id'] !== T_OBJECT_OPERATOR) {
+            if (!in_array($tokens[$i]['id'], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true)) {
                 continue;
             }
             $methodIndex = $this->nextSignificant($tokens, $i + 1);
@@ -508,7 +552,6 @@ final class BlanketGrpcStubGuardTest extends TestCase
         array $tokens,
         int $startIndex,
         int $endIndex,
-        string $statement,
         string $relativePath,
         string $content,
     ): bool {
@@ -525,7 +568,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
             return false;
         }
 
-        return !$this->isAllowlistedSurvivor($relativePath, $statement, $content, $tokens[$startIndex]['offset']);
+        return !$this->isAllowlistedSurvivor($relativePath, $statementTokens, $content, $tokens[$startIndex]['offset']);
     }
 
     /**
@@ -559,7 +602,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            if ($tokens[$i]['id'] !== T_OBJECT_OPERATOR) {
+            if (!in_array($tokens[$i]['id'], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true)) {
                 continue;
             }
             $nameIndex = $this->nextSignificant($tokens, $i + 1);
@@ -617,7 +660,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $token = $significant[0];
 
         return $token['id'] === T_CONSTANT_ENCAPSED_STRING
-            && preg_match("/^(['\"])[A-Za-z]+\\1$/", $token['text']) === 1;
+            && preg_match("/^(['\"])[A-Za-z_][A-Za-z0-9_]*\\1$/", $token['text']) === 1;
     }
 
     /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
@@ -683,10 +726,32 @@ final class BlanketGrpcStubGuardTest extends TestCase
         return $result;
     }
 
-    private function isAllowlistedSurvivor(string $relativePath, string $statement, string $content, int $offset): bool
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return list<string>
+     */
+    private function significantTokenShape(array $tokens): array
     {
-        if ($relativePath !== 'tests/Unit/RawKv/RetryDeadlineTest.php'
-            || trim($statement) !== '->method(\'call\')->willThrowException(new TiKvException(\'ServerIsBusy\'))') {
+        $shape = [];
+        foreach ($tokens as $token) {
+            if (!$this->isTrivia($token)) {
+                $shape[] = $token['id'] . ':' . $token['text'];
+            }
+        }
+
+        return $shape;
+    }
+
+    /** @param list<array{id: int|string, text: string, offset: int}> $statementTokens */
+    private function isAllowlistedSurvivor(string $relativePath, array $statementTokens, string $content, int $offset): bool
+    {
+        if ($relativePath !== 'tests/Unit/RawKv/RetryDeadlineTest.php') {
+            return false;
+        }
+        $expected = $this->significantTokenShape(
+            $this->tokenize('->method(\'call\')->willThrowException(new TiKvException(\'ServerIsBusy\'))'),
+        );
+        if ($this->significantTokenShape($statementTokens) !== $expected) {
             return false;
         }
         $range = $this->methodBodyRange($content, 'alwaysServerBusy');
