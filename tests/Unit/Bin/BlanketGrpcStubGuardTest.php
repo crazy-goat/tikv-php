@@ -230,23 +230,90 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertSame([10], $this->findViolations($source, 'tests/Unit/RawKv/RetryDeadlineTest.php'));
     }
 
+    public function testMethodTextInsideStringOrCommentIsNotAStubStart(): void
+    {
+        $q = chr(39);
+
+        self::assertSame([], $this->findViolations('$text = ' . $q . "->method('call')->willReturn(\$r)" . $q . ';', 'tests/X.php'));
+        self::assertSame([], $this->findViolations('$text = "->method(' . $q . 'call' . $q . ')->willReturn($r)";', 'tests/X.php'));
+        self::assertSame([], $this->findViolations('// ->method(' . $q . 'call' . $q . ')->willReturn($r);', 'tests/X.php'));
+        self::assertSame([], $this->findViolations('/* ->method(' . $q . 'call' . $q . ')->willReturn($r); */', 'tests/X.php'));
+        self::assertSame([], $this->findViolations('# ->method(' . $q . 'call' . $q . ')->willReturn($r);', 'tests/X.php'));
+        self::assertSame([], $this->findViolations("?>" . "\n" . '->method(' . $q . 'call' . $q . ')->willReturn($r);' . "\n" . '<?php', 'tests/X.php'));
+    }
+
+    public function testKeywordsInsideStringOrCommentDoNotMakeAStatementBlanket(): void
+    {
+        $q = chr(39);
+
+        $callbackWithReturnText = '$grpc->method(' . $q . 'call' . $q . ')->willReturnCallback(fn() => ' . $q . '->willReturn($r)' . $q . ');';
+        self::assertSame([], $this->findViolations($callbackWithReturnText, 'tests/X.php'));
+
+        $callbackWithThrowText = '$grpc->method(' . $q . 'call' . $q . ')->willReturnCallback(fn() => ' . $q . '->willThrowException($e)' . $q . ');';
+        self::assertSame([], $this->findViolations($callbackWithThrowText, 'tests/X.php'));
+
+        $callbackWithCommentText = '$grpc->method(' . $q . 'call' . $q . ')->willReturnCallback(fn() => $r /* ->willReturn($r) ->with(a, b, Tso) */);';
+        self::assertSame([], $this->findViolations($callbackWithCommentText, 'tests/X.php'));
+    }
+
+    public function testBacktickStringsAreSkippedByTheScanner(): void
+    {
+        $q = chr(39);
+
+        $blanketWithBacktick = '$grpc->method(' . $q . 'call' . $q . ')->with($this->anything(), `echo ; )`, $c)->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($blanketWithBacktick, 'tests/X.php'));
+
+        $fakeWithInBacktick = '$grpc->method(' . $q . 'call' . $q . ')->willReturn(`echo ->with(a, b, ' . $q . 'Tso' . $q . ')`);';
+        self::assertNotSame([], $this->findViolations($fakeWithInBacktick, 'tests/X.php'));
+
+        $pinnedWithBacktick = '$grpc->method(' . $q . 'call' . $q . ')->with($a, `echo , )`, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+        self::assertSame([], $this->findViolations($pinnedWithBacktick, 'tests/X.php'));
+    }
+
+    public function testInlineHtmlRegionIsNotScannedAsPhp(): void
+    {
+        $q = chr(39);
+
+        $htmlOnly = "?>\n" . '->method(' . $q . 'call' . $q . ')->willReturn($r);' . "\n" . '<?php';
+        self::assertSame([], $this->findViolations($htmlOnly, 'tests/X.php'));
+
+        $realAfterHtml = $htmlOnly . "\n" . '$grpc->method(' . $q . 'call' . $q . ')->willReturn($r);';
+        self::assertCount(1, $this->findViolations($realAfterHtml, 'tests/X.php'));
+    }
+
+    public function testWithCallLookupSkipsHashCommentHeredocNowdocAndBackticks(): void
+    {
+        $q = chr(39);
+
+        $fakeWithInHashComment = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, $c) # ->with(a, b, ' . $q . 'Tso' . $q . ')' . "\n"
+            . '    ->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($fakeWithInHashComment, 'tests/X.php'));
+
+        $fakeWithInHeredoc = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, $c)->willReturn(<<<TXT' . "\n"
+            . '->with(a, b, ' . $q . 'Tso' . $q . ')' . "\n"
+            . 'TXT);';
+        self::assertNotSame([], $this->findViolations($fakeWithInHeredoc, 'tests/X.php'));
+
+        $fakeWithInNowdoc = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, $c)->willReturn(<<<' . $q . 'TXT' . $q . "\n"
+            . '->with(a, b, ' . $q . 'Tso' . $q . ')' . "\n"
+            . 'TXT);';
+        self::assertNotSame([], $this->findViolations($fakeWithInNowdoc, 'tests/X.php'));
+    }
+
     /** @return list<int> 1-based line numbers of blanket stub statements */
     private function findViolations(string $content, string $relativePath): array
     {
+        $tokens = $this->tokenize($content);
         $lines = [];
 
-        if (preg_match_all("/->method\(\s*['\"]call(?:Async)?['\"]\s*\)/", $content, $matches, PREG_OFFSET_CAPTURE) === false
-            || $matches[0] === []) {
-            return $lines;
-        }
-
-        foreach ($matches[0] as [, $offset]) {
-            $end = $this->statementEnd($content, $offset);
-            if ($end === null) {
+        foreach ($this->methodCallMatches($tokens) as $startIndex) {
+            $endIndex = $this->statementEndIndex($tokens, $startIndex);
+            if ($endIndex === null) {
                 continue;
             }
-            $statement = substr($content, $offset, $end - $offset);
-            if ($this->isBlanketStatement($statement, $relativePath, $content, $offset)) {
+            $offset = $tokens[$startIndex]['offset'];
+            $statement = substr($content, $offset, $tokens[$endIndex]['offset'] - $offset);
+            if ($this->isBlanketStatement($tokens, $startIndex, $endIndex, $statement, $relativePath, $content)) {
                 $lines[] = substr_count(substr($content, 0, $offset), "\n") + 1;
             }
         }
@@ -255,49 +322,80 @@ final class BlanketGrpcStubGuardTest extends TestCase
     }
 
     /**
-     * Offset of the terminating semicolon, skipping strings, comments and
-     * nested brackets so that a ';' inside an argument or body does not
-     * cut the statement short.
+     * @return list<array{id: int|string, text: string, offset: int}>
      */
-    private function statementEnd(string $content, int $offset): ?int
+    private function tokenize(string $content): array
     {
-        $length = strlen($content);
-        $depth = 0;
-        $quote = null;
+        $prefix = preg_match('/\A\s*<\?(?:php\b|=)/i', $content) === 1 ? '' : '<?php ';
+        $tokens = [];
+        $offset = -strlen($prefix);
 
-        for ($i = $offset; $i < $length; $i++) {
-            $char = $content[$i];
-            if ($quote !== null) {
-                if ($char === '\\') {
-                    $i++;
-                    continue;
+        foreach (token_get_all($prefix . $content) as $token) {
+            $id = is_array($token) ? $token[0] : $token;
+            $text = is_array($token) ? $token[1] : $token;
+            $tokenOffset = $offset;
+            $offset += strlen($text);
+            if ($tokenOffset < 0) {
+                continue;
+            }
+            $tokens[] = ['id' => $id, 'text' => $text, 'offset' => $tokenOffset];
+        }
+
+        return $tokens;
+    }
+
+    /** @param array{id: int|string, text: string, offset: int} $token */
+    private function isTrivia(array $token): bool
+    {
+        return in_array($token['id'], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true);
+    }
+
+    /** @param array{id: int|string, text: string, offset: int} $token */
+    private function isStringStart(array $token): bool
+    {
+        return in_array($token['id'], ['"', '`', T_START_HEREDOC], true);
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return int index of the last token of the string that starts at $index
+     */
+    private function stringSpanEnd(array $tokens, int $index): int
+    {
+        $id = $tokens[$index]['id'];
+        $count = count($tokens);
+
+        if ($id === '"' || $id === '`') {
+            for ($j = $index + 1; $j < $count; $j++) {
+                if ($tokens[$j]['id'] === $id) {
+                    return $j;
                 }
-                if ($char === $quote) {
-                    $quote = null;
+            }
+
+            return $count - 1;
+        }
+
+        if ($id === T_START_HEREDOC) {
+            for ($j = $index + 1; $j < $count; $j++) {
+                if ($tokens[$j]['id'] === T_END_HEREDOC) {
+                    return $j;
                 }
-                continue;
             }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-            $skipped = $this->skipCommentOrHeredoc($content, $i);
-            if ($skipped === null) {
-                return null;
-            }
-            if ($skipped !== false) {
-                $i = $skipped;
-                continue;
-            }
-            if (in_array($char, ['(', '[', '{'], true)) {
-                $depth++;
-                continue;
-            }
-            if (in_array($char, [')', ']', '}'], true)) {
-                $depth--;
-                continue;
-            }
-            if ($char === ';' && $depth === 0) {
+
+            return $count - 1;
+        }
+
+        return $index;
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     */
+    private function nextSignificant(array $tokens, int $index): ?int
+    {
+        $count = count($tokens);
+        for ($i = $index; $i < $count; $i++) {
+            if (!$this->isTrivia($tokens[$i])) {
                 return $i;
             }
         }
@@ -306,80 +404,180 @@ final class BlanketGrpcStubGuardTest extends TestCase
     }
 
     /**
-     * Last offset of a comment or heredoc/nowdoc started at $offset, false when
-     * no comment or heredoc starts there, or null when it is unterminated.
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return list<int> token indices of the `->` in `->method('call')` and its callAsync twin
      */
-    private function skipCommentOrHeredoc(string $content, int $offset): int|false|null
+    private function methodCallMatches(array $tokens): array
     {
-        $length = strlen($content);
-        $char = $content[$offset];
+        $matches = [];
+        $count = count($tokens);
 
-        if ($char === '/' && $offset + 1 < $length) {
-            $next = $content[$offset + 1];
-            if ($next === '/') {
-                $newline = strpos($content, "\n", $offset);
-                return $newline === false ? null : $newline;
+        for ($i = 0; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
+                continue;
             }
-            if ($next === '*') {
-                $close = strpos($content, '*/', $offset + 2);
-                return $close === false ? null : $close + 1;
+            if ($tokens[$i]['id'] !== T_OBJECT_OPERATOR) {
+                continue;
             }
+            $methodIndex = $this->nextSignificant($tokens, $i + 1);
+            if ($methodIndex === null || $tokens[$methodIndex]['id'] !== T_STRING || $tokens[$methodIndex]['text'] !== 'method') {
+                continue;
+            }
+            $openIndex = $this->nextSignificant($tokens, $methodIndex + 1);
+            if ($openIndex === null || $tokens[$openIndex]['id'] !== '(') {
+                continue;
+            }
+            $argumentIndex = $this->nextSignificant($tokens, $openIndex + 1);
+            if ($argumentIndex === null || $tokens[$argumentIndex]['id'] !== T_CONSTANT_ENCAPSED_STRING) {
+                continue;
+            }
+            $value = $this->stringLiteralValue($tokens[$argumentIndex]['text']);
+            if ($value !== 'call' && $value !== 'callAsync') {
+                continue;
+            }
+            $closeIndex = $this->nextSignificant($tokens, $argumentIndex + 1);
+            if ($closeIndex === null || $tokens[$closeIndex]['id'] !== ')') {
+                continue;
+            }
+            $matches[] = $i;
         }
 
-        if ($char === '#' && ($offset + 1 >= $length || $content[$offset + 1] !== '[')) {
-            $newline = strpos($content, "\n", $offset);
-            return $newline === false ? null : $newline;
-        }
-
-        if ($char === '<' && substr($content, $offset, 3) === '<<<'
-            && preg_match('/<<<[ \t]*(?:(["\'])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))[ \t]*\r?\n/', $content, $match, PREG_OFFSET_CAPTURE, $offset) === 1
-            && $match[0][1] === $offset
-        ) {
-            $label = $match[2][0] !== '' ? $match[2][0] : $match[3][0];
-            $bodyStart = $offset + strlen($match[0][0]);
-            $close = preg_match(
-                '/\n[ \t]*' . preg_quote($label, '/') . '(?![A-Za-z0-9_])/',
-                $content,
-                $closeMatch,
-                PREG_OFFSET_CAPTURE,
-                $bodyStart - 1,
-            );
-            if ($close !== 1) {
-                return null;
-            }
-
-            return $closeMatch[0][1] + strlen($closeMatch[0][0]) - 1;
-        }
-
-        return false;
+        return $matches;
     }
 
-    private function isBlanketStatement(string $statement, string $relativePath, string $content, int $offset): bool
+    private function stringLiteralValue(string $literal): ?string
     {
-        $hasWillReturn = preg_match('/->willReturn\s*\(/', $statement) === 1;
-        $hasThrow = str_contains($statement, '->willThrowException(');
+        $length = strlen($literal);
+        if ($length < 2) {
+            return null;
+        }
+        $quote = $literal[0];
+        if (($quote !== "'" && $quote !== '"') || $literal[$length - 1] !== $quote) {
+            return null;
+        }
+
+        return substr($literal, 1, -1);
+    }
+
+    /**
+     * Token index of the terminating semicolon at bracket depth zero.
+     *
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     */
+    private function statementEndIndex(array $tokens, int $startIndex): ?int
+    {
+        $depth = 0;
+        $count = count($tokens);
+
+        for ($i = $startIndex; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
+                continue;
+            }
+            $id = $tokens[$i]['id'];
+            if (in_array($id, ['(', '[', '{'], true)) {
+                $depth++;
+                continue;
+            }
+            if (in_array($id, [')', ']', '}'], true)) {
+                $depth--;
+                continue;
+            }
+            if ($id === ';' && $depth === 0) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     */
+    private function isBlanketStatement(
+        array $tokens,
+        int $startIndex,
+        int $endIndex,
+        string $statement,
+        string $relativePath,
+        string $content,
+    ): bool {
+        $statementTokens = array_slice($tokens, $startIndex, $endIndex - $startIndex);
+
+        $hasWillReturn = $this->hasMethodCall($statementTokens, 'willReturn');
+        $hasThrow = $this->hasMethodCall($statementTokens, 'willThrowException');
 
         if (!$hasWillReturn && !$hasThrow) {
             return false;
         }
 
-        if (str_contains($statement, '->with(') && $this->withPinsMethodLiteral($statement)) {
+        if ($this->withPinsMethodLiteral($statementTokens)) {
             return false;
         }
 
-        return !$this->isAllowlistedSurvivor($relativePath, $statement, $content, $offset);
+        return !$this->isAllowlistedSurvivor($relativePath, $statement, $content, $tokens[$startIndex]['offset']);
     }
 
-    private function withPinsMethodLiteral(string $statement): bool
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     */
+    private function hasMethodCall(array $tokens, string $method): bool
     {
-        foreach ($this->withCallOffsets($statement) as $open) {
-            $start = $open + strlen('->with(');
-            $end = $this->matchingCloseParen($statement, $start);
-            if ($end === null) {
+        return $this->methodCallOpenParenIndices($tokens, $method) !== [];
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return list<int> token indices of every `->with(` outside strings and comments
+     */
+    private function withCallOffsets(array $tokens): array
+    {
+        return $this->methodCallOpenParenIndices($tokens, 'with');
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return list<int> token indices of the opening parenthesis of every matching call
+     */
+    private function methodCallOpenParenIndices(array $tokens, string $method): array
+    {
+        $result = [];
+        $count = count($tokens);
+
+        for ($i = 0; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            $args = $this->splitTopLevelArguments(substr($statement, $start, $end - $start));
-            if (count($args) >= 3 && preg_match("/^(['\"])[A-Za-z]+\\1$/", trim($args[2])) === 1) {
+            if ($tokens[$i]['id'] !== T_OBJECT_OPERATOR) {
+                continue;
+            }
+            $nameIndex = $this->nextSignificant($tokens, $i + 1);
+            if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING || $tokens[$nameIndex]['text'] !== $method) {
+                continue;
+            }
+            $openIndex = $this->nextSignificant($tokens, $nameIndex + 1);
+            if ($openIndex !== null && $tokens[$openIndex]['id'] === '(') {
+                $result[] = $openIndex;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $statementTokens
+     */
+    private function withPinsMethodLiteral(array $statementTokens): bool
+    {
+        foreach ($this->withCallOffsets($statementTokens) as $open) {
+            $close = $this->matchingCloseParen($statementTokens, $open);
+            if ($close === null) {
+                continue;
+            }
+            $args = $this->splitTopLevelArguments($statementTokens, $open + 1, $close);
+            if (count($args) >= 3 && $this->isMethodLiteral($args[2])) {
                 return true;
             }
         }
@@ -387,92 +585,41 @@ final class BlanketGrpcStubGuardTest extends TestCase
         return false;
     }
 
-    /** @return list<int> offsets of every `->with(` outside strings and comments */
-    private function withCallOffsets(string $statement): array
+    /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
+    private function isMethodLiteral(array $tokens): bool
     {
-        $offsets = [];
-        $length = strlen($statement);
-        $quote = null;
-
-        for ($i = 0; $i < $length; $i++) {
-            $char = $statement[$i];
-            if ($quote !== null) {
-                if ($char === '\\') {
-                    $i++;
-                    continue;
-                }
-                if ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-            if ($char === '/' && $i + 1 < $length) {
-                $next = $statement[$i + 1];
-                if ($next === '/') {
-                    $newline = strpos($statement, "\n", $i);
-                    if ($newline === false) {
-                        break;
-                    }
-                    $i = $newline;
-                    continue;
-                }
-                if ($next === '*') {
-                    $close = strpos($statement, '*/', $i + 2);
-                    if ($close === false) {
-                        break;
-                    }
-                    $i = $close + 1;
-                    continue;
-                }
-            }
-            if (substr_compare($statement, '->with(', $i, 7) === 0) {
-                $offsets[] = $i;
-                $i += 6;
+        $significant = [];
+        foreach ($tokens as $token) {
+            if (!$this->isTrivia($token)) {
+                $significant[] = $token;
             }
         }
+        if (count($significant) !== 1) {
+            return false;
+        }
+        $token = $significant[0];
 
-        return $offsets;
+        return $token['id'] === T_CONSTANT_ENCAPSED_STRING
+            && preg_match("/^(['\"])[A-Za-z]+\\1$/", $token['text']) === 1;
     }
 
-    private function matchingCloseParen(string $text, int $offset): ?int
+    /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
+    private function matchingCloseParen(array $tokens, int $openIndex): ?int
     {
-        $length = strlen($text);
         $depth = 1;
-        $quote = null;
+        $count = count($tokens);
 
-        for ($i = $offset; $i < $length; $i++) {
-            $char = $text[$i];
-            if ($quote !== null) {
-                if ($char === '\\') {
-                    $i++;
-                    continue;
-                }
-                if ($char === $quote) {
-                    $quote = null;
-                }
+        for ($i = $openIndex + 1; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-            $skipped = $this->skipCommentOrHeredoc($text, $i);
-            if ($skipped === null) {
-                return null;
-            }
-            if ($skipped !== false) {
-                $i = $skipped;
-                continue;
-            }
-            if (in_array($char, ['(', '[', '{'], true)) {
+            $id = $tokens[$i]['id'];
+            if (in_array($id, ['(', '[', '{'], true)) {
                 $depth++;
                 continue;
             }
-            if (in_array($char, [')', ']', '}'], true)) {
+            if (in_array($id, [')', ']', '}'], true)) {
                 $depth--;
                 if ($depth === 0) {
                     return $i;
@@ -483,52 +630,36 @@ final class BlanketGrpcStubGuardTest extends TestCase
         return null;
     }
 
-    /** @return list<string> */
-    private function splitTopLevelArguments(string $args): array
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return list<list<array{id: int|string, text: string, offset: int}>>
+     */
+    private function splitTopLevelArguments(array $tokens, int $startIndex, int $endIndex): array
     {
         $result = [];
-        $current = '';
+        $current = [];
         $depth = 0;
-        $quote = null;
-        $length = strlen($args);
 
-        for ($i = 0; $i < $length; $i++) {
-            $char = $args[$i];
-            if ($quote !== null) {
-                $current .= $char;
-                if ($char === '\\' && $i + 1 < $length) {
-                    $current .= $args[++$i];
-                    continue;
+        for ($i = $startIndex; $i < $endIndex; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $spanEnd = $this->stringSpanEnd($tokens, $i);
+                for ($j = $i; $j <= $spanEnd; $j++) {
+                    $current[] = $tokens[$j];
                 }
-                if ($char === $quote) {
-                    $quote = null;
-                }
+                $i = $spanEnd;
                 continue;
             }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                $current .= $char;
-                continue;
-            }
-            $skipped = $this->skipCommentOrHeredoc($args, $i);
-            if ($skipped === null) {
-                break;
-            }
-            if ($skipped !== false) {
-                $i = $skipped;
-                $current .= ' ';
-                continue;
-            }
-            if (in_array($char, ['(', '[', '{'], true)) {
+            $id = $tokens[$i]['id'];
+            if (in_array($id, ['(', '[', '{'], true)) {
                 $depth++;
-            } elseif (in_array($char, [')', ']', '}'], true)) {
+            } elseif (in_array($id, [')', ']', '}'], true)) {
                 $depth--;
-            } elseif ($char === ',' && $depth === 0) {
+            } elseif ($id === ',' && $depth === 0) {
                 $result[] = $current;
-                $current = '';
+                $current = [];
                 continue;
             }
-            $current .= $char;
+            $current[] = $tokens[$i];
         }
         $result[] = $current;
 
@@ -549,47 +680,68 @@ final class BlanketGrpcStubGuardTest extends TestCase
     /** @return array{int, int}|null byte range of the method body braces */
     private function methodBodyRange(string $content, string $methodName): ?array
     {
-        $pattern = '/\bfunction\s+' . preg_quote($methodName, '/') . '\s*\([^)]*\)\s*(?::\s*\w+\s*)?\{/';
-        if (preg_match($pattern, $content, $match, PREG_OFFSET_CAPTURE) !== 1) {
-            return null;
-        }
-        $open = $match[0][1] + strlen($match[0][0]) - 1;
-        $length = strlen($content);
-        $depth = 0;
-        $quote = null;
+        $tokens = $this->tokenize($content);
+        $count = count($tokens);
 
-        for ($i = $open; $i < $length; $i++) {
-            $char = $content[$i];
-            if ($quote !== null) {
-                if ($char === '\\') {
-                    $i++;
+        for ($i = 0; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
+                continue;
+            }
+            if ($tokens[$i]['id'] !== T_FUNCTION) {
+                continue;
+            }
+            $nameIndex = $this->nextSignificant($tokens, $i + 1);
+            if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING || $tokens[$nameIndex]['text'] !== $methodName) {
+                continue;
+            }
+            $openIndex = null;
+            for ($j = $nameIndex + 1; $j < $count; $j++) {
+                if ($this->isStringStart($tokens[$j])) {
+                    $j = $this->stringSpanEnd($tokens, $j);
                     continue;
                 }
-                if ($char === $quote) {
-                    $quote = null;
+                if ($tokens[$j]['id'] === '{') {
+                    $openIndex = $j;
+                    break;
                 }
+                if ($tokens[$j]['id'] === ';') {
+                    break;
+                }
+            }
+            if ($openIndex === null) {
                 continue;
             }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-            $skipped = $this->skipCommentOrHeredoc($content, $i);
-            if ($skipped === null) {
+            $closeIndex = $this->matchingBrace($tokens, $openIndex);
+            if ($closeIndex === null) {
                 return null;
             }
-            if ($skipped !== false) {
-                $i = $skipped;
+
+            return [$tokens[$openIndex]['offset'], $tokens[$closeIndex]['offset']];
+        }
+
+        return null;
+    }
+
+    /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
+    private function matchingBrace(array $tokens, int $openIndex): ?int
+    {
+        $depth = 0;
+        $count = count($tokens);
+
+        for ($i = $openIndex; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            if ($char === '{') {
+            if ($tokens[$i]['id'] === '{') {
                 $depth++;
                 continue;
             }
-            if ($char === '}') {
+            if ($tokens[$i]['id'] === '}') {
                 $depth--;
                 if ($depth === 0) {
-                    return [$open, $i];
+                    return $i;
                 }
             }
         }
