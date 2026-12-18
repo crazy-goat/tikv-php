@@ -296,7 +296,7 @@ final readonly class LockResolver
     }
 
     /**
-     * @param array{commitTs: ?int, action: int, lockTtl: ?int, final: bool} $status
+     * @param array{commitTs: ?int, action: int, lockTtl: ?int, final: bool, lockInfo: ?LockInfo} $status
      */
     private function resolveLockWithStatus(
         LockInfo $lock,
@@ -313,17 +313,22 @@ final readonly class LockResolver
             // Async-commit lock (issue #419): the primary lock carries the
             // commit decision, so before spending the TTL wait ask the
             // secondary regions for their state via KvCheckSecondaryLocks.
+            // A conforming writer puts the async flag and secondaries list
+            // only on the primary lock, so read them from the primary's
+            // lock_info returned by CheckTxnStatus, not from the encountered
+            // lock (issue #1103).
+            $decisionLock = $status['lockInfo'] ?? $lock;
             /** @var list<string> $asyncSecondaries */
-            $asyncSecondaries = iterator_to_array($lock->getSecondaries());
-            $secondary = $lock->getUseAsyncCommit() && $asyncSecondaries !== []
-                ? $this->checkSecondaryLocks($lock, $notLeaderOwnedByRetryExecutor, $deadlineAtMs)
+            $asyncSecondaries = iterator_to_array($decisionLock->getSecondaries());
+            $secondary = $decisionLock->getUseAsyncCommit() && $asyncSecondaries !== []
+                ? $this->checkSecondaryLocks($decisionLock, $notLeaderOwnedByRetryExecutor, $deadlineAtMs)
                 : null;
 
             if ($secondary !== null) {
                 // Determined (committed/rolled back) or undecided-but-
                 // help-committable: finalize every lock of the transaction.
                 $this->resolveAsyncCommitLocks(
-                    $lock,
+                    $decisionLock,
                     $lockTs,
                     $secondary['commitTs'],
                     $asyncSecondaries,
@@ -463,7 +468,7 @@ final readonly class LockResolver
      * when known, otherwise a KvCheckTxnStatus round trip whose result is
      * cached when it is final (issue #428).
      *
-     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool}
+     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool, lockInfo: ?LockInfo}
      */
     private function resolveStatus(
         string $primaryKey,
@@ -479,7 +484,13 @@ final readonly class LockResolver
                     'commitTs' => $cached,
                 ]);
             }
-            return ['commitTs' => $cached, 'action' => Action::NoAction, 'lockTtl' => 0, 'final' => true];
+            return [
+                'commitTs' => $cached,
+                'action' => Action::NoAction,
+                'lockTtl' => 0,
+                'final' => true,
+                'lockInfo' => null,
+            ];
         }
 
         $status = $this->checkTxnStatus(
@@ -496,7 +507,7 @@ final readonly class LockResolver
     }
 
     /**
-     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool}
+     * @return array{commitTs: ?int, action: int, lockTtl: ?int, final: bool, lockInfo: ?LockInfo}
      */
     private function checkTxnStatus(
         string $primaryKey,
@@ -603,6 +614,7 @@ final readonly class LockResolver
             'final' => $commitTs > 0
                 || $action === Action::TTLExpireRollback
                 || $action === Action::LockNotExistRollback,
+            'lockInfo' => $response->getLockInfo(),
         ];
     }
 

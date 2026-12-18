@@ -899,6 +899,103 @@ class OnePhaseAsyncCommitTest extends TestCase
         );
     }
 
+    /**
+     * Issue #1103: a conforming writer puts use_async_commit and the
+     * secondaries list only on the primary lock, so a reader that meets a
+     * secondary lock first must take them from CheckTxnStatus.lock_info.
+     */
+    public function testResolveAsyncCommitLockReadsPrimaryInfoFromLockInfo(): void
+    {
+        $region = $this->makeRegion(1, '', '');
+        $this->regionCache->method('getByKey')->willReturn($region);
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+        $this->pdClient->method('getRegion')->willReturn($region);
+        $this->pdClient->method('scanRegions')->willReturn([$region]);
+        $this->pdClient->method('getLowResolutionTimestamp')->willReturn((1 << 42) | 999);
+
+        // The encountered lock is a secondary: it carries neither the async
+        // flag nor the secondaries list.
+        $lock = new LockInfo();
+        $lock->setKey('s1');
+        $lock->setLockVersion(self::START_TS);
+        $lock->setPrimaryLock('p');
+        $lock->setMinCommitTs(4400);
+        $this->assertFalse($lock->getUseAsyncCommit());
+        $this->assertSame([], iterator_to_array($lock->getSecondaries()));
+
+        $primaryInfo = new LockInfo();
+        $primaryInfo->setKey('p');
+        $primaryInfo->setLockVersion(self::START_TS);
+        $primaryInfo->setPrimaryLock('p');
+        $primaryInfo->setUseAsyncCommit(true);
+        $primaryInfo->setMinCommitTs(4500);
+        $primaryInfo->setSecondaries(['s2']);
+
+        $status = new CheckTxnStatusResponse();
+        $status->setCommitVersion(0);
+        $status->setLockTtl(3000);
+        $status->setLockInfo($primaryInfo);
+
+        // The secondary is still locked: the transaction is undecided and
+        // the help-commit ts is max over the primary's lock_info min_commit_ts
+        // (4500) and the secondary lock's (4300), not over the encountered
+        // lock's min_commit_ts (4400).
+        $secondaryLock = new LockInfo();
+        $secondaryLock->setKey('s2');
+        $secondaryLock->setLockVersion(self::START_TS);
+        $secondaryLock->setMinCommitTs(4300);
+        $secondary = new CheckSecondaryLocksResponse();
+        $secondary->setLocks([$secondaryLock]);
+
+        /** @var list<CheckSecondaryLocksRequest> $captured */
+        $captured = [];
+        /** @var list<ResolveLockRequest> $resolves */
+        $resolves = [];
+        $queue = [
+            ['method' => 'KvCheckTxnStatus', 'response' => $status],
+            ['method' => 'KvCheckSecondaryLocks', 'response' => $secondary],
+            ['method' => 'KvResolveLock', 'response' => new ResolveLockResponse()],
+        ];
+        $index = 0;
+        $this->grpc->method('call')->willReturnCallback(function (
+            string $addr,
+            string $svc,
+            string $method,
+            ?object $request = null,
+        ) use (
+            &$captured,
+            &$resolves,
+            &$queue,
+            &$index
+        ): object {
+            if ($request instanceof CheckSecondaryLocksRequest) {
+                $captured[] = $request;
+            }
+            if ($request instanceof ResolveLockRequest) {
+                $resolves[] = $request;
+            }
+            $call = $queue[$index++] ?? null;
+            if ($call === null || $call['method'] !== $method) {
+                throw new \RuntimeException("Unexpected method at $index: $method");
+            }
+            return $call['response'];
+        });
+
+        $resolver = new LockResolver(
+            $this->grpc,
+            $this->regionResolver,
+            $this->regionCache,
+            $this->pdClient,
+            self::START_TS,
+        );
+        $resolver->resolveLock('p', $lock);
+
+        $this->assertCount(1, $captured);
+        $this->assertSame(['s2'], iterator_to_array($captured[0]->getKeys()));
+        $this->assertCount(1, $resolves);
+        $this->assertSame(4500, (int) $resolves[0]->getCommitVersion());
+    }
+
     private function makeUndecidedStatusResponse(): CheckTxnStatusResponse
     {
         $status = new CheckTxnStatusResponse();

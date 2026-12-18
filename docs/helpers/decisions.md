@@ -11,6 +11,7 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [Async-commit recovery takes its decision fields from `lock_info`, not the encountered lock (issue #1103)](#async-commit-recovery-takes-its-decision-fields-from-lock_info-not-the-encountered-lock-issue-1103)
 - [`preloadRegions()` range keys are not size-checked (issue #1101)](#preloadregions-range-keys-are-not-size-checked-issue-1101)
 - [The TxnKV prewrite/commit fan-outs are windowed by `maxConcurrency` (issue #789)](#the-txnkv-prewritecommit-fan-outs-are-windowed-by-maxconcurrency-issue-789)
 - [Generated protobuf classes are never part of the stability promise (issue #734)](#generated-protobuf-classes-are-never-part-of-the-stability-promise-issue-734)
@@ -77,6 +78,19 @@ of the file.
 - [Workflows pin actions by commit SHA (issue #316, SEC-13)](#workflows-pin-actions-by-commit-sha-issue-316-sec-13)
 - [Resolved-lock tracking lives on the per-transaction LockResolver (issue #432, GAP-18)](#resolved-lock-tracking-lives-on-the-per-transaction-lockresolver-issue-432-gap-18)
 <!-- index:end -->
+
+## Async-commit recovery takes its decision fields from `lock_info`, not the encountered lock (issue #1103)
+
+A conforming writer puts `use_async_commit` and the `secondaries` list only on
+the primary lock (`TwoPhaseCommitter.php` prewrite), so a reader that meets a
+secondary lock first cannot read the async-commit decision from that lock.
+`CheckTxnStatusResponse.lock_info` carries the primary lock's info; `LockResolver`
+keeps it in the status array and uses it for the secondaries list,
+`use_async_commit` flag and `min_commit_ts` in the async branch of
+`resolveLockWithStatus()`. When `lock_info` is absent (older servers or the
+existing unit-test fixtures), the encountered lock remains the fallback.
+Do not move this back to the encountered lock: that stalls a reader on the
+TTL/undetermined-status retry path instead of entering async finalization.
 
 ## `preloadRegions()` range keys are not size-checked (issue #1101)
 
