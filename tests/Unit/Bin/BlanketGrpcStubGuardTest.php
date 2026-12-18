@@ -101,6 +101,47 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($interveningWith, 'tests/X.php'));
     }
 
+    public function testSemicolonInsideHashCommentOrHeredocDoesNotTruncateAStatement(): void
+    {
+        $q = chr(39);
+
+        $blanketHash = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . "    # keep; this comment\n"
+            . '    ->with($this->anything(), $this->anything(), $this->anything())' . "\n"
+            . '    ->willReturn($r);';
+        $pinnedHash = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . '    ->with(addr, # keep; this, comment' . "\n"
+            . '        svc, ' . $q . 'Tso' . $q . ")\n"
+            . '    ->willReturn($r);';
+        $blanketHeredoc = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . '    ->with($this->anything(), <<<TXT' . "\n"
+            . ');' . "\n"
+            . 'TXT, $c)' . "\n"
+            . '    ->willReturn($r);';
+        $pinnedHeredoc = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . '    ->with(addr, <<<TXT' . "\n"
+            . ')(' . "\n"
+            . 'TXT, ' . $q . 'Tso' . $q . ")\n"
+            . '    ->willReturn($r);';
+        $blanketNowdoc = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . "    ->with(\$this->anything(), <<<'TXT'\n"
+            . ');' . "\n"
+            . 'TXT, $c)' . "\n"
+            . '    ->willReturn($r);';
+        $pinnedNowdoc = '$grpc->method(' . $q . 'call' . $q . ")\n"
+            . "    ->with(addr, <<<'TXT'\n"
+            . ')(' . "\n"
+            . 'TXT, ' . $q . 'Tso' . $q . ")\n"
+            . '    ->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($blanketHash, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($pinnedHash, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($blanketHeredoc, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($pinnedHeredoc, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($blanketNowdoc, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($pinnedNowdoc, 'tests/X.php'));
+    }
+
     public function testWithArgumentsAreSplitOnTopLevelCommasOnly(): void
     {
         $q = chr(39);
@@ -204,24 +245,13 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $quote = $char;
                 continue;
             }
-            if ($char === '/' && $i + 1 < $length) {
-                $next = $content[$i + 1];
-                if ($next === '/') {
-                    $newline = strpos($content, "\n", $i);
-                    if ($newline === false) {
-                        return null;
-                    }
-                    $i = $newline;
-                    continue;
-                }
-                if ($next === '*') {
-                    $close = strpos($content, '*/', $i + 2);
-                    if ($close === false) {
-                        return null;
-                    }
-                    $i = $close + 1;
-                    continue;
-                }
+            $skipped = $this->skipCommentOrHeredoc($content, $i);
+            if ($skipped === null) {
+                return null;
+            }
+            if ($skipped !== false) {
+                $i = $skipped;
+                continue;
             }
             if (in_array($char, ['(', '[', '{'], true)) {
                 $depth++;
@@ -237,6 +267,55 @@ final class BlanketGrpcStubGuardTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * Last offset of a comment or heredoc/nowdoc started at $offset, false when
+     * no comment or heredoc starts there, or null when it is unterminated.
+     */
+    private function skipCommentOrHeredoc(string $content, int $offset): int|false|null
+    {
+        $length = strlen($content);
+        $char = $content[$offset];
+
+        if ($char === '/' && $offset + 1 < $length) {
+            $next = $content[$offset + 1];
+            if ($next === '/') {
+                $newline = strpos($content, "\n", $offset);
+                return $newline === false ? null : $newline;
+            }
+            if ($next === '*') {
+                $close = strpos($content, '*/', $offset + 2);
+                return $close === false ? null : $close + 1;
+            }
+        }
+
+        if ($char === '#' && ($offset + 1 >= $length || $content[$offset + 1] !== '[')) {
+            $newline = strpos($content, "\n", $offset);
+            return $newline === false ? null : $newline;
+        }
+
+        if ($char === '<' && substr($content, $offset, 3) === '<<<'
+            && preg_match('/<<<[ \t]*(?:(["\'])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))[ \t]*\r?\n/', $content, $match, PREG_OFFSET_CAPTURE, $offset) === 1
+            && $match[0][1] === $offset
+        ) {
+            $label = $match[2][0] !== '' ? $match[2][0] : $match[3][0];
+            $bodyStart = $offset + strlen($match[0][0]);
+            $close = preg_match(
+                '/\n[ \t]*' . preg_quote($label, '/') . '(?![A-Za-z0-9_])/',
+                $content,
+                $closeMatch,
+                PREG_OFFSET_CAPTURE,
+                $bodyStart - 1,
+            );
+            if ($close !== 1) {
+                return null;
+            }
+
+            return $closeMatch[0][1] + strlen($closeMatch[0][0]) - 1;
+        }
+
+        return false;
     }
 
     private function isBlanketStatement(string $statement, string $relativePath, string $content, int $offset): bool
@@ -296,6 +375,14 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $quote = $char;
                 continue;
             }
+            $skipped = $this->skipCommentOrHeredoc($text, $i);
+            if ($skipped === null) {
+                return null;
+            }
+            if ($skipped !== false) {
+                $i = $skipped;
+                continue;
+            }
             if (in_array($char, ['(', '[', '{'], true)) {
                 $depth++;
                 continue;
@@ -336,6 +423,15 @@ final class BlanketGrpcStubGuardTest extends TestCase
             if ($char === "'" || $char === '"') {
                 $quote = $char;
                 $current .= $char;
+                continue;
+            }
+            $skipped = $this->skipCommentOrHeredoc($args, $i);
+            if ($skipped === null) {
+                break;
+            }
+            if ($skipped !== false) {
+                $i = $skipped;
+                $current .= ' ';
                 continue;
             }
             if (in_array($char, ['(', '[', '{'], true)) {
@@ -393,24 +489,13 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $quote = $char;
                 continue;
             }
-            if ($char === '/' && $i + 1 < $length) {
-                $next = $content[$i + 1];
-                if ($next === '/') {
-                    $newline = strpos($content, "\n", $i);
-                    if ($newline === false) {
-                        return null;
-                    }
-                    $i = $newline;
-                    continue;
-                }
-                if ($next === '*') {
-                    $close = strpos($content, '*/', $i + 2);
-                    if ($close === false) {
-                        return null;
-                    }
-                    $i = $close + 1;
-                    continue;
-                }
+            $skipped = $this->skipCommentOrHeredoc($content, $i);
+            if ($skipped === null) {
+                return null;
+            }
+            if ($skipped !== false) {
+                $i = $skipped;
+                continue;
             }
             if ($char === '{') {
                 $depth++;
