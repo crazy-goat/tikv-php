@@ -11,6 +11,7 @@ branches that learn something at the same time from conflicting at the end
 of the file.
 
 <!-- index:start -->
+- [`preloadRegions()` range keys are not size-checked (issue #1101)](#preloadregions-range-keys-are-not-size-checked-issue-1101)
 - [The TxnKV prewrite/commit fan-outs are windowed by `maxConcurrency` (issue #789)](#the-txnkv-prewritecommit-fan-outs-are-windowed-by-maxconcurrency-issue-789)
 - [Generated protobuf classes are never part of the stability promise (issue #734)](#generated-protobuf-classes-are-never-part-of-the-stability-promise-issue-734)
 - [The mutation score is enforced nightly, and it is a ratchet too (issue #363)](#the-mutation-score-is-enforced-nightly-and-it-is-a-ratchet-too-issue-363)
@@ -76,6 +77,16 @@ of the file.
 - [Workflows pin actions by commit SHA (issue #316, SEC-13)](#workflows-pin-actions-by-commit-sha-issue-316-sec-13)
 - [Resolved-lock tracking lives on the per-transaction LockResolver (issue #432, GAP-18)](#resolved-lock-tracking-lives-on-the-per-transaction-lockresolver-issue-432-gap-18)
 <!-- index:end -->
+
+## `preloadRegions()` range keys are not size-checked (issue #1101)
+
+`RawKvClient::deletePrefix()` validates the prefix against `MAX_KEY_SIZE`,
+like the other RawKV entry points (#813). The prefix end key is never
+longer than the prefix, so checking the prefix is sufficient.
+`preloadRegions()` takes range keys only to enumerate PD regions; it sends
+no store RPC and stores no user data, so it does not check key size. The
+other RawKV range methods check every start key, end key and prefix before
+the first RPC.
 
 ## The TxnKV prewrite/commit fan-outs are windowed by `maxConcurrency` (issue #789)
 

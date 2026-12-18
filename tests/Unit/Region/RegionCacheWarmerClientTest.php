@@ -64,6 +64,23 @@ class RegionCacheWarmerClientTest extends TestCase
         $this->assertSame($region, $this->cache->getByKey('150'));
     }
 
+    /**
+     * Issue #1101: preloadRegions() range keys go only to PD region
+     * enumeration, so they are not subject to the RawKV MAX_KEY_SIZE limit.
+     */
+    public function testRawKvPreloadDoesNotEnforceTheMaxKeySize(): void
+    {
+        $oversized = str_repeat('k', RawKvClient::MAX_KEY_SIZE + 1);
+        $this->pdClient->expects($this->once())
+            ->method('scanRegions')
+            ->with($oversized, '')
+            ->willReturn([]);
+
+        $client = new RawKvClient($this->pdClient, $this->grpc, $this->cache);
+
+        $this->assertSame(0, $client->preloadRegions([[$oversized, '']]));
+    }
+
     public function testRawKvWarmupMethodsAreNoOpsAfterClose(): void
     {
         $this->pdClient->method('getRegion')

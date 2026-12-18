@@ -159,6 +159,24 @@ final class RawKvClientScanKeySizeTest extends TestCase
         self::assertSame([[]], $result);
     }
 
+    public function testDeletePrefixRejectsOversizedPrefixBeforeAnyRpc(): void
+    {
+        $this->expectNoRpc();
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Key size .* in deletePrefix/');
+
+        $this->client->deletePrefix(str_repeat('p', RawKvClient::MAX_KEY_SIZE + 1));
+    }
+
+    public function testDeletePrefixAcceptsPrefixAtExactlyMaxSize(): void
+    {
+        $this->stubRegionPath(async: true);
+
+        $this->client->deletePrefix(str_repeat('p', RawKvClient::MAX_KEY_SIZE));
+
+        self::addToAssertionCount(1);
+    }
+
     public function testDeleteRangeRejectsOversizedKeysBeforeAnyRpc(): void
     {
         $this->expectNoRpc();

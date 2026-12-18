@@ -23,6 +23,10 @@ policy now classifies as internal.
 
 ## [Unreleased]
 
+### Fixed
+
+- `RawKvClient::deletePrefix()` now rejects a prefix above `MAX_KEY_SIZE` with the same `InvalidArgumentException` as the other RawKV entry points, before any PD or store RPC (issue #813 follow-up, #1101). The empty and all-`0xFF` prefix checks are unchanged.
+
 ## [0.15.0] - 2026-12-15
 
 ### Added
