@@ -25,7 +25,7 @@ policy now classifies as internal.
 
 ### Changed
 
-- The `lint` job's `bin/pick-issue.sh` drift check now prints the sync steps on failure, and `docs/workflow.md`, `docs/contributing.md`, `AGENTS.md` and `docs/helpers/faq.md` document the sync duty: when `standard/pick-issue.sh` in `crazy-goat/.github` main changes, copy it over `bin/pick-issue.sh` exactly in the pull request (issue #1091). A failed fetch of the upstream file now prints a distinct `pick-issue.sh fetch failed` error that asks to retry, instead of exiting on `curl` before the drift message (issue #1150).
+- The `lint` job's `bin/pick-issue.sh` drift check now prints the sync steps on failure, and `docs/workflow.md`, `docs/contributing.md`, `AGENTS.md` and `docs/helpers/faq.md` document the sync duty: when `standard/pick-issue.sh` in `crazy-goat/.github` main changes, copy it over `bin/pick-issue.sh` exactly in the pull request (issue #1091). A failed fetch of the upstream file now prints a distinct `pick-issue.sh fetch failed` error that asks to retry, instead of exiting on `curl` before the drift message (issue #1150). The fetch-failure message also names the moved-upstream-path cause (HTTP 404 is not retried) and asks the reader to confirm that `standard/pick-issue.sh` still exists in `crazy-goat/.github` main; `AGENTS.md` documents the retry rule, and `PickIssueDriftCheckGuardTest` pins the single guarded `curl` and the new message (issue #1163).
 
 ### Fixed
 

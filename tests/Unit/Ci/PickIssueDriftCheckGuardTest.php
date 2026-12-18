@@ -66,18 +66,32 @@ final class PickIssueDriftCheckGuardTest extends TestCase
 
     public function testAFailedFetchTellsToRetryInsteadOfSync(): void
     {
-        $step = $this->lintJob();
+        $step = $this->driftStep();
 
-        self::assertStringContainsString(
+        $curlLines = array_values(array_filter(
+            preg_split('/\R/', $step) ?: [],
+            static fn(string $line): bool => preg_match('/^\s*(?:if ! )?curl\b/', $line) === 1,
+        ));
+
+        self::assertCount(
+            1,
+            $curlLines,
+            'The pick-issue.sh drift step must contain exactly one curl line; a second curl '
+            . 'line could exit under set -e without the fetch-failure message (issue #1163).',
+        );
+        self::assertStringStartsWith(
             'if ! curl -fsSL --retry 3 --max-time 30 -o "$RUNNER_TEMP/pick-issue-upstream.sh" \\',
-            $step,
-            'The curl fetch must be guarded so a failed fetch does not exit under set -e '
-            . 'before the retry message is printed (issue #1150).',
+            trim($curlLines[0]),
+            'The single curl in the pick-issue.sh drift step must be the guarded fetch, so a '
+            . 'failed fetch does not exit under set -e before the retry message is printed '
+            . '(issue #1150, #1163).',
         );
 
         foreach ([
             '::error title=pick-issue.sh fetch failed::',
             'Retry the job; this is a fetch failure, not drift.',
+            'HTTP 404',
+            'confirm that standard/pick-issue.sh still exists in crazy-goat/.github main',
             'Do not sync bin/pick-issue.sh for a fetch failure.',
         ] as $instruction) {
             self::assertStringContainsString(
@@ -127,11 +141,37 @@ final class PickIssueDriftCheckGuardTest extends TestCase
             'AGENTS.md must document the bin/pick-issue.sh sync duty for agents (issue #1091).',
         );
         self::assertStringContainsString(
+            'pick-issue.sh fetch failed',
+            $agents,
+            'AGENTS.md must tell agents to retry on pick-issue.sh fetch failed instead of '
+            . 'syncing bin/pick-issue.sh (issue #1163).',
+        );
+        self::assertStringContainsString(
+            'retry the job instead',
+            $agents,
+            'AGENTS.md must state the retry rule for a pick-issue.sh fetch failure (issue #1163).',
+        );
+        self::assertStringContainsString(
             '## The pick-issue.sh drift check fails on an upstream-only change (issue #1091)',
             $faq,
             'docs/helpers/faq.md must record the upstream-only failure as a recurring pitfall '
             . '(issue #1091).',
         );
+    }
+
+    private function driftStep(): string
+    {
+        $lintJob = $this->lintJob();
+        $matches = [];
+        $found = preg_match(
+            '/^      - name: Check pick-issue\.sh matches the upstream standard\n(.*?)(?=^      - name: |\z)/ms',
+            $lintJob,
+            $matches,
+        );
+
+        self::assertSame(1, $found, 'The CI lint job has no pick-issue.sh drift step (issue #1091).');
+
+        return $matches[1];
     }
 
     private function lintJob(): string
