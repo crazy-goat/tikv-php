@@ -418,6 +418,49 @@ class LockResolverTest extends TestCase
         $this->assertSame(self::LOCK_TS, (int) $request->getStartVersion());
     }
 
+    /**
+     * Issue #1157: the committed path must invalidate the RegionInfo sent to
+     * KvResolveLock, even when the cache serves a newer region for the key
+     * when the RPC returns.
+     */
+    public function testResolveLockCommittedInvalidatesRegionUsedForResolveLockWhenCacheChanges(): void
+    {
+        $holder = new class {
+            public ?RegionInfo $region = null;
+        };
+        $holder->region = $this->region;
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $holder->region,
+        );
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $this->grpc->method('call')->willReturnCallback(
+            function (string $address, string $service, string $method) use ($holder): object {
+                if ($method === 'KvCheckTxnStatus') {
+                    return $this->makeCheckTxnStatusResponse(commitVersion: 1);
+                }
+                if ($method === 'KvResolveLock') {
+                    $holder->region = new RegionInfo(11, 11, 1, 1, 1);
+                    return new ResolveLockResponse();
+                }
+                throw new \RuntimeException("Unexpected method: $method");
+            },
+        );
+
+        /** @var list<array{int, string}> $invalidations */
+        $invalidations = [];
+        $this->regionCache->method('invalidate')->willReturnCallback(
+            static function (int $regionId, string $reason) use (&$invalidations): void {
+                $invalidations[] = [$regionId, $reason];
+            },
+        );
+
+        $resolver = $this->createResolver();
+        $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
+
+        $this->assertSame([[self::REGION_ID, 'lock_resolve']], $invalidations);
+    }
+
     public function testResolveLockDoesNotRedactTheKeyWhenDebugLoggingIsOff(): void
     {
         $spy = new SpyKeyRedactor();
@@ -566,6 +609,85 @@ class LockResolverTest extends TestCase
         $request = $this->resolveLockRequests[0];
         $this->assertSame(0, (int) $request->getCommitVersion(), 'rolled-back lock must carry commitVersion 0');
         $this->assertSame(self::LOCK_TS, (int) $request->getStartVersion());
+    }
+
+    /**
+     * Issue #1157: the rolled-back path must invalidate the RegionInfo sent to
+     * KvResolveLock, even when the cache serves a newer region for the key
+     * when the RPC returns.
+     */
+    public function testResolveLockRolledBackInvalidatesRegionUsedForResolveLockWhenCacheChanges(): void
+    {
+        $holder = new class {
+            public ?RegionInfo $region = null;
+        };
+        $holder->region = $this->region;
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $holder->region,
+        );
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $this->grpc->method('call')->willReturnCallback(
+            function (string $address, string $service, string $method) use ($holder): object {
+                if ($method === 'KvCheckTxnStatus') {
+                    return $this->makeCheckTxnStatusResponse(action: Action::TTLExpireRollback);
+                }
+                if ($method === 'KvResolveLock') {
+                    $holder->region = new RegionInfo(11, 11, 1, 1, 1);
+                    return new ResolveLockResponse();
+                }
+                throw new \RuntimeException("Unexpected method: $method");
+            },
+        );
+
+        /** @var list<array{int, string}> $invalidations */
+        $invalidations = [];
+        $this->regionCache->method('invalidate')->willReturnCallback(
+            static function (int $regionId, string $reason) use (&$invalidations): void {
+                $invalidations[] = [$regionId, $reason];
+            },
+        );
+
+        $resolver = $this->createResolver();
+        $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
+
+        $this->assertSame([[self::REGION_ID, 'lock_resolve']], $invalidations);
+    }
+
+    /**
+     * Issue #1157: a cache lookup that returns null after the RPC must not
+     * skip the invalidation or its lock_resolve reason.
+     */
+    public function testResolveLockStillInvalidatesWhenCacheLookupReturnsNullAfterRpc(): void
+    {
+        $holder = new class {
+            public ?RegionInfo $region = null;
+        };
+        $holder->region = $this->region;
+        $this->regionCache->method('getByKey')->willReturnCallback(
+            static fn(string $key): ?RegionInfo => $holder->region,
+        );
+        $this->pdClient->method('getStore')->willReturn($this->makeStore());
+
+        $this->grpc->method('call')->willReturnCallback(
+            function (string $address, string $service, string $method) use ($holder): object {
+                if ($method === 'KvCheckTxnStatus') {
+                    return $this->makeCheckTxnStatusResponse(commitVersion: 1);
+                }
+                if ($method === 'KvResolveLock') {
+                    $holder->region = null;
+                    return new ResolveLockResponse();
+                }
+                throw new \RuntimeException("Unexpected method: $method");
+            },
+        );
+
+        $this->regionCache->expects($this->once())
+            ->method('invalidate')
+            ->with(self::REGION_ID, 'lock_resolve');
+
+        $resolver = $this->createResolver();
+        $resolver->resolveLock(self::TEST_KEY, $this->makeLockInfo());
     }
 
     public function testResolveLockWithActiveLockThrowsRetryableWithoutResolving(): void
@@ -1015,9 +1137,9 @@ class LockResolverTest extends TestCase
     // ========================================================================
     // resolveLock() — invalidation reason tag (#474)
     //
-    // LockResolver::invalidateRegionFor() drops the region through
-    // RegionCache::invalidate(), which emits the metric itself; the resolver
-    // only supplies the 'lock_resolve' reason.
+    // LockResolver drops the region through RegionCache::invalidate(), which
+    // emits the metric itself; the resolver only supplies the 'lock_resolve'
+    // reason.
     // ========================================================================
 
     public function testResolveLockInvalidatesWithLockResolveReason(): void

@@ -26,7 +26,6 @@ use CrazyGoat\TiKV\Client\Observability\NoOpMetrics;
 use CrazyGoat\TiKV\Client\Observability\NoOpTracer;
 use CrazyGoat\TiKV\Client\Observability\TraceCategory;
 use CrazyGoat\TiKV\Client\Observability\TraceEventInterface;
-use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\KeyErrorDescriber;
 use CrazyGoat\TiKV\Client\Region\RegionContextFactory;
 use CrazyGoat\TiKV\Client\Region\RegionErrorHandler;
@@ -386,8 +385,6 @@ final readonly class LockResolver
         } else {
             $this->resolveLockRolledBack($lock, $lockTs, $deadlineAtMs, $notLeaderOwnedByRetryExecutor);
         }
-
-        $this->invalidateRegionFor((string) $lock->getKey());
     }
 
     public function getGrpc(): GrpcClientInterface
@@ -963,6 +960,9 @@ final readonly class LockResolver
 
         $this->assertResolveLockSucceeded($response, $lockTs);
 
+        // Invalidate the region that received the RPC (issue #1157).
+        $this->regionCache->invalidate($region->regionId, 'lock_resolve');
+
         $this->recordResolvedLock($lockTs, $commitTs);
     }
 
@@ -1016,6 +1016,9 @@ final readonly class LockResolver
         );
 
         $this->assertResolveLockSucceeded($response, $lockTs);
+
+        // Invalidate the region that received the RPC (issue #1157).
+        $this->regionCache->invalidate($region->regionId, 'lock_resolve');
 
         $this->recordResolvedLock($lockTs, 0);
     }
@@ -1166,18 +1169,5 @@ final readonly class LockResolver
         }
 
         return max(1, min($this->timeoutConfig->pdTimeoutMs, $remainingMs));
-    }
-
-    /**
-     * Drop the cached region holding a single-lock resolve key. The batch
-     * loops invalidate the RegionInfo used for the RPC directly (#1152).
-     */
-    private function invalidateRegionFor(string $key): void
-    {
-        $region = $this->regionCache->getByKey($key);
-        if ($region instanceof RegionInfo) {
-            // The cache emits regionInvalidated('lock_resolve') itself.
-            $this->regionCache->invalidate($region->regionId, 'lock_resolve');
-        }
     }
 }
