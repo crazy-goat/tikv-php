@@ -39,6 +39,7 @@ policy now classifies as internal.
 
 ### Tests
 
+- `LintFinderScopeGuardTest` now states the full PHPCS matching rule in its class docblock and includes the PCRE compile error text from the `preg_match()` warning in the invalid-regex violation message, with a test that asserts the PCRE error (issue #1174).
 - `LintFinderScopeGuardTest` and `BenchmarkLintCoverageGuardTest` now strip PHP comments with `token_get_all()` instead of a regex, so `//` or `#` inside string literals and PHP 8 `#[...]` attributes are preserved (issue #1160). Witness tests cover a `https://` string, a `#` string and an attribute.
 - `PickIssueDriftCheckGuardTest` now reads the two older drift-check guards from the `pick-issue.sh` drift step only, cites #1150 and #1163 in the fetch-failure message assertion, and counts a `curl` that does not start the line (after `&&`, in `$()` or in `bash -c`) while ignoring mentions inside `echo` messages (issue #1177).
 - `BlanketGrpcStubGuardTest` now exempts a stub only when the last `->with(...)` call before `willReturn()`/`willThrowException()` pins the method literal, matching PHPUnit `InvocationMocker::with()`, so a pinned `->with(...)` followed by an unpinned one is a violation while the reverse order stays exempt (issue #1170).

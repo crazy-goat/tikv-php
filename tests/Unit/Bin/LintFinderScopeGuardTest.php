@@ -21,8 +21,10 @@ use PHPUnit\Framework\TestCase;
  * `tests` and `benchmarks` are inside the `in()` array, no Finder filter call can
  * quietly narrow the scope, `name('*.php')` is the only name filter, and
  * any PHPCS ruleset file that comes back is checked for every exclude
- * pattern that would match `src/Client/Cache/...` under PHPCS matching
- * (unanchored, case-insensitive, `*` as wildcard, `.` as regex wildcard).
+ * pattern that would match `src/Client/Cache/...` under PHPCS matching:
+ * the pattern is unanchored and case-insensitive (flag `i`), backticks are
+ * the delimiter, only `\,` becomes `,` and `*` becomes `.*`; backslashes
+ * are not escaped and `.` is a regex wildcard.
  */
 final class LintFinderScopeGuardTest extends TestCase
 {
@@ -278,7 +280,12 @@ final class LintFinderScopeGuardTest extends TestCase
     {
         $violations = self::phpcsRulesetViolations('<rule ref="x"><exclude-pattern>[</exclude-pattern></rule>');
 
-        self::assertNotEmpty($violations, 'The PHPCS ruleset guard must report an invalid exclude pattern.');
+        self::assertCount(1, $violations, 'The PHPCS ruleset guard must report an invalid exclude pattern.');
+        self::assertStringContainsString(
+            'missing terminating ] for character class',
+            $violations[0],
+            'The invalid-regex violation must include the PCRE compile error text.',
+        );
     }
 
     public function testGuardRejectsEscapedSlashCacheExcludePattern(): void
@@ -506,8 +513,9 @@ final class LintFinderScopeGuardTest extends TestCase
         foreach ($nodes as $node) {
             $pattern = trim($node->textContent);
             $verdict = null;
+            $error = null;
             foreach ($cachePaths as $path) {
-                $verdict = self::phpcsPatternMatch($pattern, $path);
+                $verdict = self::phpcsPatternMatch($pattern, $path, $error);
                 if ($verdict !== false) {
                     break;
                 }
@@ -515,8 +523,9 @@ final class LintFinderScopeGuardTest extends TestCase
 
             if ($verdict === null) {
                 $violations[] = sprintf(
-                    'The PHPCS exclude pattern `%s` is not a valid regular expression (issue #714).',
+                    'The PHPCS exclude pattern `%s` is not a valid regular expression: %s (issue #714).',
                     $pattern,
+                    $error ?? 'unknown PCRE error',
                 );
             } elseif ($verdict) {
                 $violations[] = sprintf(
@@ -550,17 +559,38 @@ final class LintFinderScopeGuardTest extends TestCase
 
     /**
      * Returns true on a match, false on no match and null for an invalid regex.
+     * On an invalid regex, $error receives the PCRE compile error text.
      */
-    private static function phpcsPatternMatch(string $pattern, string $path): ?bool
+    private static function phpcsPatternMatch(string $pattern, string $path, ?string &$error = null): ?bool
     {
         // Mirror PHP_CodeSniffer\Filters\Filter::shouldIgnorePath(): only
         // '\\,' becomes ',' and '*' becomes '.*'; the pattern is wrapped in
         // backtick delimiters with the 'i' flag. Backslashes are not escaped,
         // so '\\/' stays an escaped slash as in PHPCS.
         $regex = '`' . strtr($pattern, ['\\,' => ',', '*' => '.*']) . '`i';
-        $result = @preg_match($regex, $path);
+        $warning = null;
+        set_error_handler(
+            static function (int $severity, string $message) use (&$warning): bool {
+                if (($severity & (E_WARNING | E_NOTICE)) === 0) {
+                    return false;
+                }
+                $warning = $message;
+                return true;
+            },
+        );
+        try {
+            $result = @preg_match($regex, $path);
+        } finally {
+            restore_error_handler();
+        }
 
         if ($result === false) {
+            $fallback = preg_last_error_msg();
+            $text = $warning ?? '';
+            if (str_starts_with($text, 'preg_match(): ')) {
+                $text = substr($text, strlen('preg_match(): '));
+            }
+            $error = $text !== '' ? $text : $fallback;
             return null;
         }
 
