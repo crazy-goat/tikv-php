@@ -51,6 +51,12 @@ class LockResolverBatchTest extends TestCase
     /** Response returned for KvResolveLock; tests override it to inject an error */
     private ResolveLockResponse $resolveResponse;
 
+    private RegionInfo $left;
+    private RegionInfo $right;
+
+    /** Hook invoked while a KvResolveLock RPC is in flight. */
+    private ?\Closure $onResolve = null;
+
     protected function setUp(): void
     {
         $this->grpc = $this->createMock(GrpcClientInterface::class);
@@ -61,10 +67,10 @@ class LockResolverBatchTest extends TestCase
         $this->statusByTs = [];
         $this->resolveResponse = new ResolveLockResponse();
 
-        $left = new RegionInfo(1, 1, 1, 1, 1, '', self::BOUNDARY);
-        $right = new RegionInfo(2, 2, 1, 1, 1, self::BOUNDARY, '');
+        $this->left = new RegionInfo(1, 1, 1, 1, 1, '', self::BOUNDARY);
+        $this->right = new RegionInfo(2, 2, 1, 1, 1, self::BOUNDARY, '');
         $this->regionCache->method('getByKey')->willReturnCallback(
-            static fn(string $key): RegionInfo => strcmp($key, self::BOUNDARY) < 0 ? $left : $right,
+            fn(string $key): RegionInfo => strcmp($key, self::BOUNDARY) < 0 ? $this->left : $this->right,
         );
         $store = new Store();
         $store->setAddress('addr:20160');
@@ -80,6 +86,9 @@ class LockResolverBatchTest extends TestCase
                 }
                 if ($request instanceof ResolveLockRequest) {
                     $this->resolves[] = $request;
+                    if ($this->onResolve instanceof \Closure) {
+                        ($this->onResolve)($request);
+                    }
                     return $this->resolveResponse;
                 }
                 throw new \RuntimeException("Unexpected method: $method");
@@ -313,6 +322,51 @@ class LockResolverBatchTest extends TestCase
         }
         $this->assertSame(['1001', '1002'], $perRegion[1]);
         $this->assertSame(['6001'], $perRegion[2]);
+    }
+
+    /**
+     * Issue #1152: resolveKeys() must invalidate the RegionInfo sent to
+     * KvResolveLock, even when the cache serves a newer region for the key
+     * when the RPC returns.
+     */
+    public function testResolveLocksInvalidatesRegionUsedForResolveLock(): void
+    {
+        $this->statusByTs[100] = $this->txnStatus(commitTs: 120);
+
+        /** @var list<array{int, string}> $invalidations */
+        $invalidations = [];
+        $this->regionCache->method('invalidate')->willReturnCallback(
+            static function (int $regionId, string $reason) use (&$invalidations): void {
+                $invalidations[] = [$regionId, $reason];
+            },
+        );
+
+        // A cache refresh during the RPC makes the cache serve newer region
+        // ids than the RegionInfo used for the request.
+        $this->onResolve = function (): void {
+            $this->left = new RegionInfo(11, 11, 1, 1, 1, '', self::BOUNDARY);
+            $this->right = new RegionInfo(12, 12, 1, 1, 1, self::BOUNDARY, '');
+        };
+
+        $this->resolver()->resolveLocks([
+            $this->lock('1001', 100),
+            $this->lock('6001', 100),
+        ]);
+
+        $rpcRegionIds = [];
+        foreach ($this->resolves as $request) {
+            $context = $request->getContext();
+            $rpcRegionIds[] = $context === null ? -1 : (int) $context->getRegionId();
+        }
+        sort($rpcRegionIds);
+        $this->assertSame([1, 2], $rpcRegionIds);
+
+        sort($invalidations);
+        $this->assertSame(
+            [[1, 'lock_resolve'], [2, 'lock_resolve']],
+            $invalidations,
+            'invalidation must use the region sent to KvResolveLock, not a fresh cache lookup',
+        );
     }
 
     public function testMixedTransactionsResolveSeparately(): void

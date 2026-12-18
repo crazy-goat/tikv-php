@@ -832,7 +832,8 @@ final readonly class LockResolver
 
             $this->assertResolveLockSucceeded($response, $lockTs);
 
-            $this->invalidateRegionFor($regionData['keys'][0]);
+            // Invalidate the region that received the RPC (issue #1152).
+            $this->regionCache->invalidate($region->regionId, 'lock_resolve');
         }
 
         $this->recordResolvedLock($lockTs, $commitTs);
@@ -902,7 +903,8 @@ final readonly class LockResolver
 
             $this->assertResolveLockSucceeded($response, $lockTs);
 
-            $this->invalidateRegionFor($regionData['keys'][0]);
+            // Invalidate the region that received the RPC (issue #1152).
+            $this->regionCache->invalidate($region->regionId, 'lock_resolve');
         }
 
         $this->recordResolvedLock($lockTs, $commitTs);
@@ -1166,6 +1168,10 @@ final readonly class LockResolver
         return max(1, min($this->timeoutConfig->pdTimeoutMs, $remainingMs));
     }
 
+    /**
+     * Drop the cached region holding a single-lock resolve key. The batch
+     * loops invalidate the RegionInfo used for the RPC directly (#1152).
+     */
     private function invalidateRegionFor(string $key): void
     {
         $region = $this->regionCache->getByKey($key);
