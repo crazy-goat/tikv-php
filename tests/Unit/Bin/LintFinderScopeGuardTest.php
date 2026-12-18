@@ -17,8 +17,8 @@ use PHPUnit\Framework\TestCase;
  * regexes, so the pattern matched every path containing "cache" — the
  * whole `src/Client/Cache/` namespace and its tests were never linted.
  * PHPCS is gone (#624); the PHP-CS-Fixer Finder now defines the scope.
- * This guard pins the equivalent property for the Finder: `src/Client`
- * and `tests` are inside the `in()` array, no Finder filter call can
+ * This guard pins the equivalent property for the Finder: `src/Client`,
+ * `tests` and `benchmarks` are inside the `in()` array, no Finder filter call can
  * quietly narrow the scope, `name('*.php')` is the only name filter, and
  * any PHPCS ruleset file that comes back is checked for every exclude
  * pattern that would match `src/Client/Cache/...` under PHPCS matching
@@ -29,7 +29,7 @@ final class LintFinderScopeGuardTest extends TestCase
     private const FIXER_CONFIG_PATH = __DIR__ . '/../../../.php-cs-fixer.dist.php';
 
     /** @var list<string> */
-    private const REQUIRED_IN_PATHS = ['/src/Client', '/tests'];
+    private const REQUIRED_IN_PATHS = ['/src/Client', '/tests', '/benchmarks'];
 
     /** @var list<string> */
     private const FORBIDDEN_FILTER_CALLS = ['exclude', 'notPath', 'notName', 'path', 'filter', 'depth'];
@@ -41,7 +41,7 @@ final class LintFinderScopeGuardTest extends TestCase
         self::assertSame(
             [],
             self::finderScopeViolations($config),
-            'The PHP-CS-Fixer Finder must keep src/Client and tests in scope and add no narrowing filter (issues #714, #1096).',
+            'The PHP-CS-Fixer Finder must keep src/Client, tests and benchmarks in scope and add no narrowing filter (issues #714, #1096, #1144).',
         );
     }
 
@@ -191,8 +191,10 @@ final class LintFinderScopeGuardTest extends TestCase
     {
         $violations = [];
 
+        $withoutComments = (string) preg_replace('!/\*.*?\*/|//[^\n]*|#[^\n]*!s', '', $config);
+
         $inBlocks = [];
-        preg_match_all('/->\s*in\s*\(\s*\[(.*?)]\s*\)/s', $config, $inBlocks);
+        preg_match_all('/->\s*in\s*\(\s*\[(.*?)]\s*\)/s', $withoutComments, $inBlocks);
         $inContents = implode("\n", $inBlocks[1]);
 
         foreach (self::REQUIRED_IN_PATHS as $path) {
