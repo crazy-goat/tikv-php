@@ -20,7 +20,9 @@ use PHPUnit\Framework\TestCase;
  * This guard pins the equivalent property for the Finder: `src/Client`
  * and `tests` are inside the `in()` array, no Finder filter call can
  * quietly narrow the scope, `name('*.php')` is the only name filter, and
- * any PHPCS ruleset file that comes back is checked case-insensitively.
+ * any PHPCS ruleset file that comes back is checked for every exclude
+ * pattern that would match `src/Client/Cache/...` under PHPCS matching
+ * (unanchored, case-insensitive, `*` as wildcard, `.` as regex wildcard).
  */
 final class LintFinderScopeGuardTest extends TestCase
 {
@@ -129,23 +131,52 @@ final class LintFinderScopeGuardTest extends TestCase
                 [],
                 self::phpcsRulesetViolations((string) file_get_contents($rulesetPath)),
                 sprintf(
-                    'A PHPCS exclude pattern of `*.cache` in %s matches every path containing "cache" and silently excludes the Cache\\ namespace (issue #714).',
+                    'A PHPCS exclude pattern in %s matches src/Client/Cache/... and silently excludes the Cache\\ namespace (issue #714).',
                     $name,
                 ),
             );
         }
     }
 
-    public function testGuardRejectsUpperCaseCachePattern(): void
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function cacheMatchingExcludePatternProvider(): iterable
     {
-        $violations = self::phpcsRulesetViolations('<rule ref="x"><exclude-pattern>*.CACHE</exclude-pattern></rule>');
-
-        self::assertNotEmpty($violations, 'The PHPCS ruleset guard must match the cache pattern case-insensitively.');
+        yield '.cache' => ['<rule ref="x"><exclude-pattern>.cache</exclude-pattern></rule>'];
+        yield '*cache*' => ['<rule ref="x"><exclude-pattern>*cache*</exclude-pattern></rule>'];
+        yield 'cache' => ['<rule ref="x"><exclude-pattern>cache</exclude-pattern></rule>'];
+        yield '*.cache' => ['<rule ref="x"><exclude-pattern>*.cache</exclude-pattern></rule>'];
+        yield '*.CACHE' => ['<rule ref="x"><exclude-pattern>*.CACHE</exclude-pattern></rule>'];
+        yield 'single cache file' => ['<rule ref="x"><exclude-pattern>StoreEntry.php</exclude-pattern></rule>'];
     }
 
-    public function testGuardAcceptsRulesetWithoutCachePattern(): void
+    #[DataProvider('cacheMatchingExcludePatternProvider')]
+    public function testGuardRejectsCacheMatchingExcludePattern(string $ruleset): void
+    {
+        self::assertNotEmpty(
+            self::phpcsRulesetViolations($ruleset),
+            'The PHPCS ruleset guard must reject every exclude pattern that matches src/Client/Cache/...: ' . $ruleset,
+        );
+    }
+
+    public function testGuardRejectsRulesetWithAllowedAndForbiddenPatterns(): void
+    {
+        $ruleset = '<rule ref="x"><exclude-pattern>*.phpunit.cache</exclude-pattern><exclude-pattern>.cache</exclude-pattern></rule>';
+
+        self::assertCount(1, self::phpcsRulesetViolations($ruleset));
+    }
+
+    public function testGuardAcceptsRulesetWithoutCacheMatchingPattern(): void
     {
         self::assertSame([], self::phpcsRulesetViolations('<rule ref="x"><exclude-pattern>*.phpunit.cache</exclude-pattern></rule>'));
+    }
+
+    public function testGuardRejectsInvalidRegexExcludePattern(): void
+    {
+        $violations = self::phpcsRulesetViolations('<rule ref="x"><exclude-pattern>[</exclude-pattern></rule>');
+
+        self::assertNotEmpty($violations, 'The PHPCS ruleset guard must report an invalid exclude pattern.');
     }
 
     private static function fixerConfig(): string
@@ -197,10 +228,77 @@ final class LintFinderScopeGuardTest extends TestCase
      */
     private static function phpcsRulesetViolations(string $ruleset): array
     {
-        if (preg_match('/\*\.cache/i', $ruleset) === 1) {
-            return ['The PHPCS ruleset must not exclude *.cache (case-insensitive).'];
+        if (preg_match_all('#<exclude-pattern\b[^>]*>(.*?)</exclude-pattern>#is', $ruleset, $matches) < 1) {
+            return [];
         }
 
-        return [];
+        $cachePaths = self::cacheSourcePaths();
+        if ($cachePaths === []) {
+            return ['The guard found no .php files under src/Client/Cache/.'];
+        }
+
+        $violations = [];
+        foreach ($matches[1] as $rawPattern) {
+            $pattern = trim($rawPattern);
+            $verdict = null;
+            foreach ($cachePaths as $path) {
+                $verdict = self::phpcsPatternMatch($pattern, $path);
+                if ($verdict !== false) {
+                    break;
+                }
+            }
+
+            if ($verdict === null) {
+                $violations[] = sprintf(
+                    'The PHPCS exclude pattern `%s` is not a valid regular expression (issue #714).',
+                    $pattern,
+                );
+            } elseif ($verdict) {
+                $violations[] = sprintf(
+                    'The PHPCS exclude pattern `%s` matches a .php file under src/Client/Cache/ (issue #714).',
+                    $pattern,
+                );
+            }
+        }
+
+        return $violations;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function cacheSourcePaths(): array
+    {
+        $root = dirname(__DIR__, 3);
+        $directory = new \RecursiveDirectoryIterator($root . '/src/Client/Cache', \FilesystemIterator::SKIP_DOTS);
+        $paths = [];
+        foreach (new \RecursiveIteratorIterator($directory) as $file) {
+            if (!$file instanceof \SplFileInfo || !$file->isFile() || $file->getExtension() !== 'php') {
+                continue;
+            }
+            $paths[] = ltrim(str_replace('\\', '/', substr($file->getPathname(), strlen($root))), '/');
+        }
+        sort($paths);
+
+        return $paths;
+    }
+
+    /**
+     * Returns true on a match, false on no match and null for an invalid regex.
+     */
+    private static function phpcsPatternMatch(string $pattern, string $path): ?bool
+    {
+        // The guard converts the pattern the way the witness tests pin the
+        // PHPCS rules: unanchored, case-insensitive, '*' becomes '.*' and '.'
+        // stays a regex wildcard (so '*.cache' matches the Cache namespace).
+        // Backslash and '#' are escaped only to keep the regex well formed.
+        $regex = '#' . str_replace(['\\', '#', '*'], ['\\\\', '\#', '.*'], $pattern) . '#i';
+        $result = @preg_match($regex, $path);
+
+        if ($result === false) {
+            return null;
+        }
+
+        return $result === 1;
     }
 }
