@@ -7,12 +7,14 @@ namespace CrazyGoat\TiKV\Tests\Unit\Bin;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Regression guard for issue #1093: the lint tooling must keep the
- * benchmark scripts in scope.
+ * Regression guard for issue #1093, hardened in issue #1144: the lint
+ * tooling must keep the benchmark scripts in scope.
  *
  * PHPStan, Rector and PHP-CS-Fixer each keep their own list of analysed
  * paths. A later edit can drop `benchmarks` from one list and leave the
- * lint run green, so this guard pins all three lists together.
+ * lint run green, so this guard pins all three lists together. The
+ * Rector and PHP-CS-Fixer path lists are parsed as array items, so a
+ * commented-out path no longer passes and spacing variants still pass.
  */
 final class BenchmarkLintCoverageGuardTest extends TestCase
 {
@@ -27,19 +29,83 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             'phpstan.neon must list benchmarks under parameters.paths (issue #1093).',
         );
 
-        $rector = $this->read('rector.php');
-        self::assertStringContainsString(
-            "__DIR__ . '/benchmarks'",
-            $rector,
+        self::assertSame(
+            [],
+            self::rectorPathViolations($this->read('rector.php')),
             'rector.php must list benchmarks in withPaths() (issue #1093).',
         );
 
-        $fixer = $this->read('.php-cs-fixer.dist.php');
-        self::assertStringContainsString(
-            "__DIR__ . '/benchmarks'",
-            $fixer,
+        self::assertSame(
+            [],
+            self::fixerInPathViolations($this->read('.php-cs-fixer.dist.php')),
             'The PHP-CS-Fixer Finder must include benchmarks (issue #1093).',
         );
+    }
+
+    public function testRectorGuardRejectsCommentedOutBenchmarksPath(): void
+    {
+        $rector = $this->read('rector.php');
+
+        $lineComment = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        // __DIR__ . '/benchmarks',\n",
+            $rector,
+        );
+        self::assertNotSame($rector, $lineComment, 'Fixture must comment out the Rector benchmarks path.');
+        self::assertNotSame([], self::rectorPathViolations($lineComment));
+
+        $blockComment = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        /* __DIR__ . '/benchmarks', */\n",
+            $rector,
+        );
+        self::assertNotSame($rector, $blockComment, 'Fixture must comment out the Rector benchmarks path.');
+        self::assertNotSame([], self::rectorPathViolations($blockComment));
+    }
+
+    public function testRectorGuardAcceptsSpacingVariants(): void
+    {
+        $rector = $this->read('rector.php');
+
+        foreach (["__DIR__.'/benchmarks'", "__DIR__  .  '/benchmarks'"] as $variant) {
+            $mutated = str_replace("__DIR__ . '/benchmarks'", $variant, $rector);
+
+            self::assertNotSame($rector, $mutated, 'Fixture must change the Rector benchmarks spacing.');
+            self::assertSame([], self::rectorPathViolations($mutated));
+        }
+    }
+
+    public function testFixerGuardRejectsCommentedOutBenchmarksPath(): void
+    {
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+
+        $lineComment = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        // __DIR__ . '/benchmarks',\n",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $lineComment, 'Fixture must comment out the Finder benchmarks path.');
+        self::assertNotSame([], self::fixerInPathViolations($lineComment));
+
+        $blockComment = str_replace(
+            "        __DIR__ . '/benchmarks',\n",
+            "        /* __DIR__ . '/benchmarks', */\n",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $blockComment, 'Fixture must comment out the Finder benchmarks path.');
+        self::assertNotSame([], self::fixerInPathViolations($blockComment));
+    }
+
+    public function testFixerGuardAcceptsSpacingVariants(): void
+    {
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+
+        foreach (["__DIR__.'/benchmarks'", "__DIR__  .  '/benchmarks'"] as $variant) {
+            $mutated = str_replace("__DIR__ . '/benchmarks'", $variant, $fixer);
+
+            self::assertNotSame($fixer, $mutated, 'Fixture must change the Finder benchmarks spacing.');
+            self::assertSame([], self::fixerInPathViolations($mutated));
+        }
     }
 
     public function testDevelopmentDocsBenchmarkTemplateUsesABenchmarksNamespace(): void
@@ -51,6 +117,82 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             $docs,
             'The benchmark template in docs/development.md must show the per-file namespace used by all benchmarks (issue #1093).',
         );
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function rectorPathViolations(string $config): array
+    {
+        $paths = self::arrayItems($config, 'withPaths');
+
+        if ($paths === null) {
+            return ['rector.php must call withPaths([...]).'];
+        }
+
+        return self::containsBenchmarksPath($paths)
+            ? []
+            : ["rector.php must list benchmarks in withPaths() (issue #1093)."];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function fixerInPathViolations(string $config): array
+    {
+        $paths = self::arrayItems($config, 'in');
+
+        if ($paths === null) {
+            return ['The PHP-CS-Fixer Finder must call ->in([...]).'];
+        }
+
+        return self::containsBenchmarksPath($paths)
+            ? []
+            : ['The PHP-CS-Fixer Finder must include benchmarks (issue #1093).'];
+    }
+
+    /**
+     * @param list<string> $paths
+     */
+    private static function containsBenchmarksPath(array $paths): bool
+    {
+        foreach ($paths as $path) {
+            $normalised = (string) preg_replace('/\s+/', '', $path);
+
+            if (
+                $normalised === "__DIR__.'/benchmarks'"
+                || $normalised === '__DIR__."/benchmarks"'
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Extract the items of the array passed to `-><name>([...])` after
+     * removing PHP comments, so a commented-out entry is not an item.
+     *
+     * @return list<string>|null
+     */
+    private static function arrayItems(string $config, string $name): ?array
+    {
+        $withoutComments = (string) preg_replace('!/\*.*?\*/|//[^\n]*|#[^\n]*!s', '', $config);
+
+        if (preg_match('/->\s*' . preg_quote($name, '/') . '\s*\(\s*\[([^]]*)]\s*\)/', $withoutComments, $matches) !== 1) {
+            return null;
+        }
+
+        $items = [];
+        foreach (explode(',', $matches[1]) as $item) {
+            $item = trim($item);
+            if ($item !== '') {
+                $items[] = $item;
+            }
+        }
+
+        return $items;
     }
 
     private function read(string $path): string
