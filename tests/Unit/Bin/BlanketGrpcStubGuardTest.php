@@ -22,9 +22,10 @@ use PHPUnit\Framework\TestCase;
  * terminating `;` outside strings, comments and nested brackets), so
  * semicolons inside `->with(...)` arguments or callback bodies do not
  * truncate a statement, and chained forms with intervening `->with(...)`
- * lines are seen. A stub is exempt when `->with(...)` pins the method
- * argument with a string literal in third position (arguments are split on
- * top-level commas only), when it uses `willReturnCallback` (bodies are
+ * lines are seen. A stub is exempt when the last `->with(...)` before
+ * the terminal call pins the method argument with a string literal in third
+ * position (arguments are split on top-level commas only), when it uses
+ * `willReturnCallback` (bodies are
  * not inspected — a callback that ignores its `$method` argument escapes
  * by design), or when it uses `willReturnOnConsecutiveCalls` (tracked
  * separately by the issue).
@@ -188,6 +189,14 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $secondWithPins = '$grpc->method(' . $q . 'call' . $q . ')->with($this->anything(), $this->anything(), $this->anything())'
             . '->with($a, $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
         self::assertSame([], $this->findViolations($secondWithPins, 'tests/X.php'));
+
+        $lastWithUnpinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'Tso' . $q . ')'
+            . '->with($this->anything(), $this->anything(), $this->anything())->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($lastWithUnpinned, 'tests/X.php'));
+
+        $lastWithUnpinnedThrow = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, ' . $q . 'Tso' . $q . ')'
+            . '->with($this->anything(), $this->anything(), $this->anything())->willThrowException($e);';
+        self::assertNotSame([], $this->findViolations($lastWithUnpinnedThrow, 'tests/X.php'));
 
         $withInComment = '$grpc->method(' . $q . 'call' . $q . ') /* ->with(a, b, ' . $q . 'Tso' . $q . ') */ ->willReturn($r);';
         self::assertNotSame([], $this->findViolations($withInComment, 'tests/X.php'));
@@ -571,18 +580,26 @@ final class BlanketGrpcStubGuardTest extends TestCase
      */
     private function withPinsMethodLiteral(array $statementTokens): bool
     {
-        foreach ($this->withCallOffsets($statementTokens) as $open) {
-            $close = $this->matchingCloseParen($statementTokens, $open);
-            if ($close === null) {
-                continue;
-            }
-            $args = $this->splitTopLevelArguments($statementTokens, $open + 1, $close);
-            if (count($args) >= 3 && $this->isMethodLiteral($args[2])) {
-                return true;
-            }
+        $terminal = array_merge(
+            $this->methodCallOpenParenIndices($statementTokens, 'willReturn'),
+            $this->methodCallOpenParenIndices($statementTokens, 'willThrowException'),
+        );
+        $limit = $terminal === [] ? count($statementTokens) : min($terminal);
+        $withs = array_values(array_filter(
+            $this->withCallOffsets($statementTokens),
+            static fn(int $open): bool => $open < $limit,
+        ));
+        if ($withs === []) {
+            return false;
         }
+        $open = $withs[count($withs) - 1];
+        $close = $this->matchingCloseParen($statementTokens, $open);
+        if ($close === null) {
+            return false;
+        }
+        $args = $this->splitTopLevelArguments($statementTokens, $open + 1, $close);
 
-        return false;
+        return count($args) >= 3 && $this->isMethodLiteral($args[2]);
     }
 
     /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
