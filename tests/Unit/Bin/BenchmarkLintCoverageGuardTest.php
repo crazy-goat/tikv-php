@@ -300,6 +300,64 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         self::assertNull(self::benchmarkNamespaceViolation($contents));
     }
 
+    public function testGuardRejectsBenchmarkFileWithTwoUnbracketedNamespaces(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\n"
+            . "namespace CrazyGoat\\TiKV\\Benchmarks\\One;\n"
+            . "class A {}\n"
+            . "namespace CrazyGoat\\TiKV\\Other;\n"
+            . "class B {}\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A second unbracketed namespace outside Benchmarks must fail the guard (issue #1180).');
+    }
+
+    public function testGuardRejectsBenchmarkFileWithOtherUnbracketedNamespaceFirst(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\n"
+            . "namespace CrazyGoat\\TiKV\\Other;\n"
+            . "class A {}\n"
+            . "namespace CrazyGoat\\TiKV\\Benchmarks\\One;\n"
+            . "class B {}\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A second unbracketed namespace in Benchmarks must still fail the guard when another namespace exists (issue #1180).');
+    }
+
+    public function testGuardRejectsBenchmarkFileWithTwoBracketedNamespaces(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\n"
+            . "namespace CrazyGoat\\TiKV\\Benchmarks\\One {\n"
+            . "    class A {}\n"
+            . "}\n"
+            . "namespace CrazyGoat\\TiKV\\Other {\n"
+            . "    class B {}\n"
+            . "}\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A bracketed namespace outside Benchmarks must fail the guard even with one inside Benchmarks (issue #1180).');
+    }
+
+    public function testGuardRejectsBenchmarkFileWithOtherBracketedNamespaceFirst(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\n"
+            . "namespace CrazyGoat\\TiKV\\Other {\n"
+            . "    class A {}\n"
+            . "}\n"
+            . "namespace CrazyGoat\\TiKV\\Benchmarks\\One {\n"
+            . "    class B {}\n"
+            . "}\n";
+
+        self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A bracketed namespace in Benchmarks must fail the guard when another bracketed namespace exists (issue #1180).');
+    }
+
+    public function testGuardAcceptsBenchmarkFileWithSingleBracketedBenchmarksNamespace(): void
+    {
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\n"
+            . "namespace CrazyGoat\\TiKV\\Benchmarks\\One {\n"
+            . "    class A {}\n"
+            . "}\n";
+
+        self::assertNull(self::benchmarkNamespaceViolation($contents), 'A single bracketed Benchmarks namespace must pass the guard.');
+    }
+
     public function testGuardRejectsFakeNamespaceInBlockCommentWithRealNamespaceOutsideBenchmarks(): void
     {
         $contents = "<?php\n\n/*\nnamespace CrazyGoat\\TiKV\\Benchmarks\\Fake;\n*/\n\nnamespace CrazyGoat\\TiKV\\Other;\n";
@@ -325,6 +383,8 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
     {
         $tokens = token_get_all($contents);
         $count = count($tokens);
+        $declarations = 0;
+        $violation = 'Benchmark files must declare exactly one CrazyGoat\\TiKV\\Benchmarks\\... namespace (issue #1145, #1180).';
 
         for ($i = 0; $i < $count; $i++) {
             $token = $tokens[$i];
@@ -332,6 +392,7 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
                 continue;
             }
 
+            $declarations++;
             $name = '';
             $j = $i + 1;
             while ($j < $count) {
@@ -353,16 +414,20 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
 
             $terminator = $tokens[$j] ?? null;
             if (
-                $terminator === ';'
-                && preg_match('/^CrazyGoat\\\\TiKV\\\\Benchmarks\\\\[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*$/', $name) === 1
+                ($terminator !== ';' && $terminator !== '{')
+                || preg_match('/^CrazyGoat\\\\TiKV\\\\Benchmarks\\\\[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*$/', $name) !== 1
             ) {
-                return null;
+                return $violation;
             }
 
             $i = $j;
         }
 
-        return 'Benchmark files must declare a CrazyGoat\\TiKV\\Benchmarks\\... namespace (issue #1145).';
+        if ($declarations !== 1) {
+            return $violation;
+        }
+
+        return null;
     }
 
     private function read(string $path): string
