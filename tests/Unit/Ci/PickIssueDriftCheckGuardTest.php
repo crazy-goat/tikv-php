@@ -23,7 +23,7 @@ final class PickIssueDriftCheckGuardTest extends TestCase
 
     public function testTheDriftCheckStillFetchesUpstreamMainAndDiffsTheLocalCopy(): void
     {
-        $step = $this->lintJob();
+        $step = $this->driftStep();
 
         self::assertStringContainsString(
             self::UPSTREAM_URL,
@@ -42,7 +42,7 @@ final class PickIssueDriftCheckGuardTest extends TestCase
 
     public function testTheFailureMessageTellsHowToSyncTheFile(): void
     {
-        $step = $this->lintJob();
+        $step = $this->driftStep();
 
         foreach ([
             'Sync duty: copy standard/pick-issue.sh from crazy-goat/.github main over bin/pick-issue.sh exactly',
@@ -68,10 +68,7 @@ final class PickIssueDriftCheckGuardTest extends TestCase
     {
         $step = $this->driftStep();
 
-        $curlLines = array_values(array_filter(
-            preg_split('/\R/', $step) ?: [],
-            static fn(string $line): bool => preg_match('/^\s*(?:if ! )?curl\b/', $line) === 1,
-        ));
+        $curlLines = $this->curlInvocationLines($step);
 
         self::assertCount(
             1,
@@ -99,7 +96,7 @@ final class PickIssueDriftCheckGuardTest extends TestCase
                 $step,
                 sprintf(
                     'The pick-issue.sh fetch failure message lost %s, so a transient fetch '
-                    . 'failure is no longer distinct from drift (issue #1150).',
+                    . 'failure is no longer distinct from drift (issue #1150, #1163).',
                     var_export($instruction, true),
                 ),
             );
@@ -163,6 +160,52 @@ final class PickIssueDriftCheckGuardTest extends TestCase
             'docs/helpers/faq.md must record the upstream-only failure as a recurring pitfall '
             . '(issue #1091).',
         );
+    }
+
+    public function testTheCurlLineFilterCountsCurlOutsideACommandStart(): void
+    {
+        $step = implode("\n", [
+            'echo "A moved upstream path returns HTTP 404, which curl --retry does not retry."',
+            'if ! curl -fsSL -o "$RUNNER_TEMP/pick-issue-upstream.sh" \\',
+            '  https://example.test/pick-issue.sh; then',
+            '  exit 1',
+            'fi',
+            'echo ok && curl -fsSL https://example.test/second.sh',
+            'out=$(curl -fsSL https://example.test/third.sh)',
+            'bash -c "curl -fsSL https://example.test/fourth.sh"',
+        ]);
+
+        self::assertCount(
+            4,
+            $this->curlInvocationLines($step),
+            'The curl line filter must count a curl after &&, in $() and in bash -c, and must '
+            . 'ignore a curl named only inside an echo message.',
+        );
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function curlInvocationLines(string $step): array
+    {
+        $lines = [];
+
+        foreach (preg_split('/\R/', $step) ?: [] as $line) {
+            if (preg_match('/^\s*#/', $line) === 1) {
+                continue;
+            }
+
+            $searchable = $line;
+            if (preg_match('/^\s*(?:echo|printf)\b/', $line) === 1) {
+                $searchable = preg_replace('/"(?:[^"\\\\]|\\\\.)*"|\'[^\']*\'/', '', $line) ?? $line;
+            }
+
+            if (preg_match('/(?<![\w-])curl\b/', $searchable) === 1) {
+                $lines[] = $line;
+            }
+        }
+
+        return $lines;
     }
 
     private function driftStep(): string
