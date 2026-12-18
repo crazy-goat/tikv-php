@@ -149,6 +149,8 @@ final class LintFinderScopeGuardTest extends TestCase
         yield '*.cache' => ['<rule ref="x"><exclude-pattern>*.cache</exclude-pattern></rule>'];
         yield '*.CACHE' => ['<rule ref="x"><exclude-pattern>*.CACHE</exclude-pattern></rule>'];
         yield 'single cache file' => ['<rule ref="x"><exclude-pattern>StoreEntry.php</exclude-pattern></rule>'];
+        yield 'CDATA *.cache' => ['<rule ref="x"><exclude-pattern><![CDATA[*.cache]]></exclude-pattern></rule>'];
+        yield 'entity-encoded *.cache' => ['<rule ref="x"><exclude-pattern>&#42;.cache</exclude-pattern></rule>'];
     }
 
     #[DataProvider('cacheMatchingExcludePatternProvider')]
@@ -230,7 +232,18 @@ final class LintFinderScopeGuardTest extends TestCase
      */
     private static function phpcsRulesetViolations(string $ruleset): array
     {
-        if (preg_match_all('#<exclude-pattern\b[^>]*>(.*?)</exclude-pattern>#is', $ruleset, $matches) < 1) {
+        $previous = libxml_use_internal_errors(true);
+        $document = new \DOMDocument();
+        $loaded = $document->loadXML($ruleset);
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+
+        if (!$loaded) {
+            return ['The PHPCS ruleset is not valid XML (issue #714).'];
+        }
+
+        $nodes = $document->getElementsByTagName('exclude-pattern');
+        if ($nodes->length < 1) {
             return [];
         }
 
@@ -240,8 +253,8 @@ final class LintFinderScopeGuardTest extends TestCase
         }
 
         $violations = [];
-        foreach ($matches[1] as $rawPattern) {
-            $pattern = trim($rawPattern);
+        foreach ($nodes as $node) {
+            $pattern = trim($node->textContent);
             $verdict = null;
             foreach ($cachePaths as $path) {
                 $verdict = self::phpcsPatternMatch($pattern, $path);
