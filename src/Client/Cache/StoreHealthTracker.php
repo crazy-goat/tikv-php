@@ -184,7 +184,7 @@ final class StoreHealthTracker
 
         $wasUnhealthy = $this->unhealthy[$storeId] ?? false;
         $this->unhealthy[$storeId] = true;
-        $this->unhealthyUntilMs[$storeId] = $now + $this->cooldownMs;
+        $this->unhealthyUntilMs[$storeId] = $this->cooldownEndMs($now);
 
         if ($wasUnhealthy) {
             // A failed half-open probe starts a fresh cooldown without
@@ -260,6 +260,19 @@ final class StoreHealthTracker
     private function nowMs(): int
     {
         return ($this->clockMs)();
+    }
+
+    /**
+     * Saturation arithmetic for the cooldown end so a huge cooldown cannot
+     * overflow the int sum to float (#1130).
+     */
+    private function cooldownEndMs(int $nowMs): int
+    {
+        if ($this->cooldownMs > 0 && $nowMs > PHP_INT_MAX - $this->cooldownMs) {
+            return PHP_INT_MAX;
+        }
+
+        return $nowMs + $this->cooldownMs;
     }
 
     /**
