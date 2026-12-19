@@ -436,6 +436,15 @@ final class LintFinderScopeGuardTest extends TestCase
         );
     }
 
+    public function testGuardRejectsInvalidXmlRuleset(): void
+    {
+        self::assertSame(
+            ['The PHPCS ruleset is not valid XML (issue #714).'],
+            self::phpcsRulesetViolations('<rule><exclude-pattern>'),
+            'The PHPCS ruleset guard must report malformed XML as an invalid ruleset.',
+        );
+    }
+
     public function testGuardRejectsEscapedSlashCacheExcludePattern(): void
     {
         $ruleset = '<rule ref="x"><exclude-pattern>src\/Client\/Cache</exclude-pattern></rule>';
