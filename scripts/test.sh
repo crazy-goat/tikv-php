@@ -46,13 +46,13 @@ fi
 # so the exit code is captured instead of letting the failure propagate.
 print_section "Running Unit Tests..."
 UNIT_EXIT=0
-vendor/bin/phpunit --testsuite Unit --testdox --fail-on-empty-test-suite --no-coverage || UNIT_EXIT=$?
+php -d memory_limit=512M vendor/bin/phpunit --testsuite Unit --testdox --fail-on-empty-test-suite --no-coverage || UNIT_EXIT=$?
 
 # Run Integration tests (if any). The same pattern keeps `set -e` from
 # aborting the script and from swallowing the suite's exit code.
 print_section "Running Integration Tests..."
 INTEGRATION_EXIT=0
-vendor/bin/phpunit --testsuite Integration --testdox --fail-on-empty-test-suite --no-coverage || INTEGRATION_EXIT=$?
+php -d memory_limit=512M vendor/bin/phpunit --testsuite Integration --testdox --fail-on-empty-test-suite --no-coverage || INTEGRATION_EXIT=$?
 
 # Summary
 echo ""

@@ -42,7 +42,7 @@ test: test-unit test-e2e
 # Run unit tests only (no TiKV required)
 test-unit:
 	@echo "Running unit tests..."
-	$(COMPOSE) run --rm php-client vendor/bin/phpunit --testsuite Unit --testdox --fail-on-empty-test-suite --no-coverage
+	$(COMPOSE) run --rm php-client php -d memory_limit=512M vendor/bin/phpunit --testsuite Unit --testdox --fail-on-empty-test-suite --no-coverage
 
 # Run E2E tests with TiKV cluster
 test-e2e:

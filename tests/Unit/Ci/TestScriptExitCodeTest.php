@@ -16,12 +16,28 @@ use PHPUnit\Framework\TestCase;
  * Integration run exited 0 and the summary claimed that everything passed.
  *
  * These tests copy the real script into a temporary project with a fake
- * `vendor/bin/phpunit`, so they need neither the real suites nor a cluster:
- * the fake exits with the code each test asks for and logs that it ran. The
- * script itself is exercised end to end, including its `set -e` behaviour.
+ * `vendor/bin/phpunit` and a fake `php` wrapper, so they need neither the real
+ * suites nor a cluster: the wrapper records the PHP arguments and runs the
+ * real PHP binary, and the fake PHPUnit exits with the code each test asks for
+ * and logs that it ran. The script itself is exercised end to end, including
+ * its `set -e` behaviour.
  */
 final class TestScriptExitCodeTest extends TestCase
 {
+    private string $phpLog = '';
+
+    public function testBothSuitesRunPhpWithTheExplicitMemoryLimit(): void
+    {
+        $this->runScript(0, 0);
+
+        self::assertSame(
+            "-d memory_limit=512M vendor/bin/phpunit --testsuite Unit --testdox --fail-on-empty-test-suite --no-coverage\n"
+            . "-d memory_limit=512M vendor/bin/phpunit --testsuite Integration --testdox --fail-on-empty-test-suite --no-coverage\n",
+            $this->phpLog,
+            'Both suites must run under php -d memory_limit=512M',
+        );
+    }
+
     public function testBothSuitesPassingExitsZero(): void
     {
         [$exitCode, $output] = $this->runScript(0, 0);
@@ -98,15 +114,21 @@ final class TestScriptExitCodeTest extends TestCase
             $this->createProject($root, $project);
 
             $command = sprintf(
-                'cd %s && STUB_UNIT_EXIT=%d STUB_INTEGRATION_EXIT=%d bash test.sh 2>&1',
+                'cd %s && PATH=%s:$PATH STUB_UNIT_EXIT=%d STUB_INTEGRATION_EXIT=%d STUB_PHP_LOG=%s bash test.sh 2>&1',
                 escapeshellarg($project),
+                escapeshellarg($project . '/fakebin'),
                 $unitExit,
                 $integrationExit,
+                escapeshellarg($project . '/php.log'),
             );
 
             $output = [];
             $exitCode = 0;
             exec($command, $output, $exitCode);
+
+            $log = file_get_contents($project . '/php.log');
+            self::assertIsString($log, 'The fake php wrapper did not record the PHP arguments');
+            $this->phpLog = $log;
 
             return [$exitCode, implode("\n", $output)];
         } finally {
@@ -117,27 +139,38 @@ final class TestScriptExitCodeTest extends TestCase
     private function createProject(string $root, string $project): void
     {
         $bin = $project . '/vendor/bin';
+        $fakeBin = $project . '/fakebin';
         self::assertTrue(mkdir($bin, 0o777, true), 'Unable to create the fake project directory');
+        self::assertTrue(mkdir($fakeBin, 0o777, true), 'Unable to create the fake binary directory');
         self::assertTrue(copy($root . '/scripts/test.sh', $project . '/test.sh'), 'Unable to copy scripts/test.sh');
+
+        $phpWrapper = <<<'BASH'
+            #!/usr/bin/env bash
+            printf '%s\n' "$*" >> "$STUB_PHP_LOG"
+            exec __PHP_BINARY__ "$@"
+            BASH;
+        $phpWrapper = str_replace('__PHP_BINARY__', escapeshellarg(PHP_BINARY), $phpWrapper);
+        $wrapperPath = $fakeBin . '/php';
+        self::assertSame(strlen($phpWrapper), file_put_contents($wrapperPath, $phpWrapper));
+        self::assertTrue(chmod($wrapperPath, 0o755), 'Unable to make the fake php wrapper executable');
 
         $composerJson = "{}\n";
         self::assertSame(strlen($composerJson), file_put_contents($project . '/composer.json', $composerJson));
 
-        $phpunit = <<<'BASH'
-            #!/usr/bin/env bash
-            case " $* " in
-                *" --testsuite Unit "*)
-                    echo "fake phpunit: Unit suite"
-                    exit "${STUB_UNIT_EXIT:-0}"
-                    ;;
-                *" --testsuite Integration "*)
-                    echo "fake phpunit: Integration suite"
-                    exit "${STUB_INTEGRATION_EXIT:-0}"
-                    ;;
-            esac
-            echo "fake phpunit: unexpected invocation: $*" >&2
-            exit 99
-            BASH;
+        $phpunit = <<<'PHP'
+            <?php
+            $args = implode(' ', array_slice($argv, 1));
+            if (str_contains(" {$args} ", ' --testsuite Unit ')) {
+                echo "fake phpunit: Unit suite\n";
+                exit((int) (getenv('STUB_UNIT_EXIT') ?: 0));
+            }
+            if (str_contains(" {$args} ", ' --testsuite Integration ')) {
+                echo "fake phpunit: Integration suite\n";
+                exit((int) (getenv('STUB_INTEGRATION_EXIT') ?: 0));
+            }
+            fwrite(STDERR, "fake phpunit: unexpected invocation: {$args}\n");
+            exit(99);
+            PHP;
 
         $path = $bin . '/phpunit';
         self::assertSame(strlen($phpunit), file_put_contents($path, $phpunit));

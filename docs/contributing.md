@@ -210,7 +210,7 @@ Branch naming conventions:
    ```bash
    # Add test to tests/Unit/, tests/Integration/ or tests/E2E/
    # Run just your new test
-   vendor/bin/phpunit --filter YourTestName
+   php -d memory_limit=512M vendor/bin/phpunit --filter YourTestName
    ```
 
 2. **Implement the feature**
@@ -218,7 +218,7 @@ Branch naming conventions:
 3. **Run tests continuously**:
    ```bash
    # Watch mode (if available)
-   vendor/bin/phpunit --testdox --colors=always
+   php -d memory_limit=512M vendor/bin/phpunit --testdox --colors=always
    ```
 
 4. **Check code quality**:
@@ -400,7 +400,7 @@ Unit tests don't require TiKV:
 make test-unit
 
 # Run specific test
-vendor/bin/phpunit --filter RawKvClientTest
+php -d memory_limit=512M vendor/bin/phpunit --filter RawKvClientTest
 
 # Run the suites CI measures under a coverage driver, then check the floor
 composer test:coverage
@@ -455,7 +455,7 @@ composer test:e2e
 # (start the default V1TTL cluster first)
 make up
 docker compose run --rm --no-deps php-client \
-  vendor/bin/phpunit --testsuite E2E-RawKV --no-coverage
+  php -d memory_limit=512M vendor/bin/phpunit --testsuite E2E-RawKV --no-coverage
 
 # TxnKV uses the V1 cluster override and is run by make test-e2e
 # (do not point the TxnKV container at a V1TTL cluster)
@@ -860,7 +860,7 @@ pass the same IDs and rebuild after changing them:
 ```bash
 export HOST_UID=$(id -u) HOST_GID=$(id -g)
 docker compose build
-docker compose run --rm --no-deps php-client vendor/bin/phpunit --testsuite Unit
+docker compose run --rm --no-deps php-client php -d memory_limit=512M vendor/bin/phpunit --testsuite Unit
 ```
 
 If you built the image before the non-root change, `vendor/` and

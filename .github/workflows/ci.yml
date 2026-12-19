@@ -228,7 +228,7 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress
 
       - name: Run integration tests
-        run: ./vendor/bin/phpunit --testsuite Integration --testdox --fail-on-skipped --fail-on-empty-test-suite --no-coverage
+        run: php -d memory_limit=512M ./vendor/bin/phpunit --testsuite Integration --testdox --fail-on-skipped --fail-on-empty-test-suite --no-coverage
         timeout-minutes: 5
 
   e2e-tests:
