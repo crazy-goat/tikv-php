@@ -354,6 +354,23 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($statement, 'tests/Unit/RawKv/RetryDeadlineTest.php'));
     }
 
+    public function testNestedCallsInArgumentsDoNotChangeTheResult(): void
+    {
+        $q = chr(39);
+
+        $nestedPinnedWith = '$grpc->method(' . $q . 'call' . $q . ')->with($this->anything(), $this->anything(), $this->callback(fn($c) => $c->with($x, $y, ' . $q . 'Tso' . $q . ')))->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($nestedPinnedWith, 'tests/X.php'));
+
+        $nestedUnpinnedWith = '$grpc->method(' . $q . 'call' . $q . ')->with($this->callback(fn($c) => $c->with($x, $y, $z)), $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+        self::assertSame([], $this->findViolations($nestedUnpinnedWith, 'tests/X.php'));
+
+        $nestedWillReturn = '$grpc->method(' . $q . 'call' . $q . ')->willReturnCallback(fn() => $c->willReturn($r));';
+        self::assertSame([], $this->findViolations($nestedWillReturn, 'tests/X.php'));
+
+        $nestedWillThrow = '$grpc->method(' . $q . 'call' . $q . ')->willReturnCallback(fn() => $c->willThrowException($e));';
+        self::assertSame([], $this->findViolations($nestedWillThrow, 'tests/X.php'));
+    }
+
     /** @return list<int> 1-based line numbers of blanket stub statements */
     private function findViolations(string $content, string $relativePath): array
     {
@@ -576,43 +593,51 @@ final class BlanketGrpcStubGuardTest extends TestCase
      */
     private function hasMethodCall(array $tokens, string $method): bool
     {
-        return $this->methodCallOpenParenIndices($tokens, $method) !== [];
+        return $this->directChainCallOpenParenIndices($tokens, $method) !== [];
     }
 
     /**
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
-     * @return list<int> token indices of every `->with(` outside strings and comments
+     * @return list<int> token indices of every direct `->with(` on the stub method chain
      */
     private function withCallOffsets(array $tokens): array
     {
-        return $this->methodCallOpenParenIndices($tokens, 'with');
+        return $this->directChainCallOpenParenIndices($tokens, 'with');
     }
 
     /**
+     * Token indices of the opening parentheses of direct calls on the stub
+     * method chain, skipping the arguments of every call.
+     *
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
-     * @return list<int> token indices of the opening parenthesis of every matching call
+     * @return list<int> token indices of the opening parenthesis of every direct matching call
      */
-    private function methodCallOpenParenIndices(array $tokens, string $method): array
+    private function directChainCallOpenParenIndices(array $tokens, string $method): array
     {
         $result = [];
         $count = count($tokens);
+        $i = $this->nextSignificant($tokens, 0);
 
-        for ($i = 0; $i < $count; $i++) {
-            if ($this->isStringStart($tokens[$i])) {
-                $i = $this->stringSpanEnd($tokens, $i);
-                continue;
-            }
+        while ($i !== null && $i < $count) {
             if (!in_array($tokens[$i]['id'], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true)) {
-                continue;
+                break;
             }
             $nameIndex = $this->nextSignificant($tokens, $i + 1);
-            if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING || $tokens[$nameIndex]['text'] !== $method) {
-                continue;
+            if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING) {
+                break;
             }
             $openIndex = $this->nextSignificant($tokens, $nameIndex + 1);
-            if ($openIndex !== null && $tokens[$openIndex]['id'] === '(') {
+            if ($openIndex === null || $tokens[$openIndex]['id'] !== '(') {
+                break;
+            }
+            if ($tokens[$nameIndex]['text'] === $method) {
                 $result[] = $openIndex;
             }
+            $closeIndex = $this->matchingCloseParen($tokens, $openIndex);
+            if ($closeIndex === null) {
+                break;
+            }
+            $i = $this->nextSignificant($tokens, $closeIndex + 1);
         }
 
         return $result;
@@ -624,8 +649,8 @@ final class BlanketGrpcStubGuardTest extends TestCase
     private function withPinsMethodLiteral(array $statementTokens): bool
     {
         $terminal = array_merge(
-            $this->methodCallOpenParenIndices($statementTokens, 'willReturn'),
-            $this->methodCallOpenParenIndices($statementTokens, 'willThrowException'),
+            $this->directChainCallOpenParenIndices($statementTokens, 'willReturn'),
+            $this->directChainCallOpenParenIndices($statementTokens, 'willThrowException'),
         );
         $limit = $terminal === [] ? count($statementTokens) : min($terminal);
         $withs = array_values(array_filter(
