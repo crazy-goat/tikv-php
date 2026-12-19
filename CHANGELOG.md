@@ -39,6 +39,7 @@ policy now classifies as internal.
 
 ### Tests
 
+- `BlanketGrpcStubGuardTest` now decodes binary-prefixed string literals (`b'...'`, `b"..."`, `B"..."`) and checks the decoded pinned method literal value, so binary-prefixed blanket stubs and escaped method literals are classified correctly (issue #1205). Witness tests cover binary-prefixed calls and pins, escaped literals and a decoded non-identifier value.
 - `BlanketGrpcStubGuardTest` now compares decoded string literal values for `T_CONSTANT_ENCAPSED_STRING` tokens when it checks the allowlisted `alwaysServerBusy()` statement, so single-quoted and double-quoted forms of `call` and `ServerIsBusy` keep the exemption while different values still fail it (issue #1195). Witness tests cover double quotes, mixed quotes, escape sequences and rejected different method names, exception classes and message values.
 - `RawKvScannerTest::testScanWithPermanentRegionErrorStopsAtAttemptCap` and `RetryExecutorTest::testDefaultMaxAttemptsIsApplied` now disable the wall-clock retry deadline, so they measure only the attempt cap and cannot fail on a slow runner (issue #1200).
 - `BenchmarkLintCoverageGuardTest` now scans `benchmarks/` recursively with `RecursiveDirectoryIterator`, so nested benchmark files in subdirectories must declare a `CrazyGoat\TiKV\Benchmarks\...` namespace, and failure messages show the path relative to `benchmarks/`. A witness test creates a nested benchmark file with a wrong namespace and proves the guard rejects it (issue #1194).

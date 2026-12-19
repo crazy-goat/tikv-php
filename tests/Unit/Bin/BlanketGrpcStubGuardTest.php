@@ -107,11 +107,15 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $otherMethod = '$this->grpc->method("callAsync")->willThrowException(new TiKvException("ServerIsBusy"));';
         $otherMessage = '$this->grpc->method("call")->willThrowException(new TiKvException("ServerIsBusy2"));';
         $otherClass = '$this->grpc->method("call")->willThrowException(new OtherException("ServerIsBusy"));';
+        $binarySingle = '$this->grpc->method(b\'call\')->willThrowException(new TiKvException(b\'ServerIsBusy\'));';
+        $binaryDouble = '$this->grpc->method(B"call")->willThrowException(new TiKvException(B"ServerIsBusy"));';
 
         self::assertSame([], $this->findViolations($inHelper($doubleQuoted), $path));
         self::assertSame([], $this->findViolations($inHelper($mixedFirst), $path));
         self::assertSame([], $this->findViolations($inHelper($mixedSecond), $path));
         self::assertSame([], $this->findViolations($inHelper($escaped), $path));
+        self::assertSame([], $this->findViolations($inHelper($binarySingle), $path));
+        self::assertSame([], $this->findViolations($inHelper($binaryDouble), $path));
         self::assertNotSame([], $this->findViolations($inHelper($otherMethod), $path));
         self::assertNotSame([], $this->findViolations($inHelper($otherMessage), $path));
         self::assertNotSame([], $this->findViolations($inHelper($otherClass), $path));
@@ -352,6 +356,25 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($invalid, 'tests/X.php'));
     }
 
+    public function testBinaryPrefixesAndEscapedLiteralsInMethodCallsAndPins(): void
+    {
+        $binaryBlanketSingle = '$grpc->method(b\'call\')->willReturn($r);';
+        $binaryBlanketDouble = '$grpc->method(b"call")->willReturn($r);';
+        $binaryPinned = '$grpc->method(\'call\')->with($a, $b, b\'Tso\')->willReturn($r);';
+        $escapedPinned = '$grpc->method(\'call\')->with($a, $b, "\x54so")->willReturn($r);';
+        $escapedSuffixPinned = '$grpc->method(\'call\')->with($a, $b, "Tso\x32")->willReturn($r);';
+        $invalidEscaped = '$grpc->method(\'call\')->with($a, $b, "Tso\x2d2")->willReturn($r);';
+        $trailingNewline = '$grpc->method(\'call\')->with($a, $b, "Tso\x0a")->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($binaryBlanketSingle, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($binaryBlanketDouble, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($binaryPinned, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($escapedPinned, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($escapedSuffixPinned, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($invalidEscaped, 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($trailingNewline, 'tests/X.php'));
+    }
+
     public function testNullsafeCallsAreDetectedByBothScanners(): void
     {
         $q = chr(39);
@@ -548,6 +571,9 @@ final class BlanketGrpcStubGuardTest extends TestCase
 
     private function stringLiteralValue(string $literal): ?string
     {
+        if ($literal !== '' && ($literal[0] === 'b' || $literal[0] === 'B')) {
+            $literal = substr($literal, 1);
+        }
         $length = strlen($literal);
         if ($length < 2) {
             return null;
@@ -791,8 +817,12 @@ final class BlanketGrpcStubGuardTest extends TestCase
         }
         $token = $significant[0];
 
-        return $token['id'] === T_CONSTANT_ENCAPSED_STRING
-            && preg_match("/^(['\"])[A-Za-z_][A-Za-z0-9_]*\\1$/", $token['text']) === 1;
+        if ($token['id'] !== T_CONSTANT_ENCAPSED_STRING) {
+            return false;
+        }
+        $value = $this->stringLiteralValue($token['text']);
+
+        return $value !== null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*\z/', $value) === 1;
     }
 
     /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
