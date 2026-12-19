@@ -23,17 +23,21 @@ use PHPUnit\Framework\TestCase;
  * semicolons inside `->with(...)` arguments or callback bodies do not
  * truncate a statement, and chained forms with intervening `->with(...)`
  * lines are seen. A stub is exempt when the last `->with(...)` before
- * the terminal call pins the method argument with a string literal in third
- * position (arguments are split on top-level commas only), when it uses
+ * the terminal call pins the method argument with a string literal or a
+ * class constant resolving to a valid method name in third position
+ * (arguments are split on top-level commas only), when it uses
  * `willReturnCallback` (bodies are
  * not inspected — a callback that ignores its `$method` argument escapes
  * by design), or when it uses `willReturnOnConsecutiveCalls` (tracked
  * separately by the issue).
  *
  * The method argument may be a string literal or a class constant
- * (`self::CONST`, `static::CONST`, `SomeClass::CONST`) declared in the
- * same file; the guard resolves the constant to its string value. A
- * non-literal or unresolvable argument (variable, expression or unknown
+ * (`self::CONST`, `static::CONST`, `SomeClass::CONST`) declared on the
+ * referenced class in the same file; the guard resolves the constant to its
+ * string value. A `SomeClass::CONST` reference resolves only the constant
+ * declared on that class in the current namespace, never a same-named
+ * constant declared on another class in the same file. A non-literal or
+ * unresolvable argument (variable, expression, unknown class or ambiguous
  * constant) is reported as a violation, so a stub cannot hide behind it.
  * Constants declared in another file and non-string constants stay
  * unresolved and are reported.
@@ -42,6 +46,13 @@ use PHPUnit\Framework\TestCase;
  * `RetryDeadlineTest`, which throws for RawGet and RawPut alike and
  * carries its justification in its docblock; only that exact statement
  * inside the `alwaysServerBusy()` method body is allow-listed below.
+ *
+ * @phpstan-type ConstantTable array{
+ *     values: array<string, string>,
+ *     classes: list<array{start: int, end: int, owner: string, namespace: string}>,
+ *     namespaces: list<array{start: int, end: int, namespace: string}>
+ * }
+ * @phpstan-type Scope array{owner: string, namespace: string}
  */
 final class BlanketGrpcStubGuardTest extends TestCase
 {
@@ -437,6 +448,90 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($source($callConst, $expression), 'tests/X.php'));
     }
 
+    public function testMethodCallResolvesClassConstantsOnlyFromTheReferencedClass(): void
+    {
+        $q = chr(39);
+        $source = static function (string $statement) use ($q): string {
+            return "class StubMethods\n{\n    public const NAME = " . $q . "call" . $q . ";\n}\n\n"
+                . "class OtherClass\n{\n    public const NAME = " . $q . "getStore" . $q . ";\n    public const CALL = " . $q . "call" . $q . ";\n}\n\n"
+                . "class Local\n{\n    private const NAME = " . $q . "getStore" . $q . ";\n\n"
+                . "    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+
+        $ownClass = '$grpc->method(StubMethods::NAME)->willReturn($r);';
+        $sameNameOtherClass = '$grpc->method(OtherClass::NAME)->willReturn($r);';
+        $selfSameName = '$grpc->method(self::NAME)->willReturn($r);';
+        $otherClassCall = '$grpc->method(OtherClass::CALL)->willReturn($r);';
+        $undeclaredClass = '$grpc->method(MissingClass::NAME)->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($source($ownClass), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($sameNameOtherClass), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($selfSameName), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($otherClassCall), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($undeclaredClass), 'tests/X.php'));
+
+        $localOnly = static function (string $statement) use ($q): string {
+            return "class Local\n{\n    private const NAME = " . $q . "getStore" . $q . ";\n\n"
+                . "    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+        $foreignClassSameName = '$grpc->method(SomeClass::NAME)->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($localOnly($foreignClassSameName), 'tests/X.php'));
+    }
+
+    public function testMethodCallResolvesNamespacedClassConstants(): void
+    {
+        $q = chr(39);
+        $source = static function (string $statement) use ($q): string {
+            return "namespace App;\n\nclass StubMethods\n{\n    public const NAME = " . $q . "call" . $q . ";\n}\n\n"
+                . "class Local\n{\n    private const NAME = " . $q . "getStore" . $q . ";\n\n"
+                . "    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+
+        $unqualified = '$grpc->method(StubMethods::NAME)->willReturn($r);';
+        $qualified = '$grpc->method(App\\StubMethods::NAME)->willReturn($r);';
+        $fullyQualified = '$grpc->method(\\App\\StubMethods::NAME)->willReturn($r);';
+        $relative = '$grpc->method(namespace\\StubMethods::NAME)->willReturn($r);';
+        $otherNamespace = '$grpc->method(Local::NAME)->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($source($unqualified), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($qualified), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($fullyQualified), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($relative), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($otherNamespace), 'tests/X.php'));
+
+        $wrongNamespace = '$grpc->method(Other\\StubMethods::NAME)->willReturn($r);';
+        self::assertNotSame([], $this->findViolations($source($wrongNamespace), 'tests/X.php'));
+    }
+
+    public function testPinnedMethodAcceptsResolvedClassConstantAndRejectsVariablesAndExpressions(): void
+    {
+        $q = chr(39);
+        $source = static function (string $constDeclaration, string $statement): string {
+            return "class X\n{\n    " . $constDeclaration . "\n\n    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+        $methodConst = 'private const METHOD = ' . $q . 'Tso' . $q . ';';
+        $invalidConst = 'private const METHOD = ' . $q . 'Tso-2' . $q . ';';
+
+        $selfPinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, self::METHOD)->willReturn($r);';
+        $staticPinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, static::METHOD)->willReturn($r);';
+        $classPinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, X::METHOD)->willReturn($r);';
+        $variable = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, $method)->willReturn($r);';
+        $expression = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, self::METHOD . ' . $q . $q . ')->willReturn($r);';
+        $callExpression = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, $this->methodName())->willReturn($r);';
+        $missing = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, self::MISSING)->willReturn($r);';
+        $foreign = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, OtherClass::METHOD)->willReturn($r);';
+
+        self::assertSame([], $this->findViolations($source($methodConst, $selfPinned), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($methodConst, $staticPinned), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($methodConst, $classPinned), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($methodConst, $variable), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($methodConst, $expression), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($methodConst, $callExpression), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($methodConst, $missing), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($methodConst, $foreign), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($invalidConst, $selfPinned), 'tests/X.php'));
+    }
+
     public function testNullsafeCallsAreDetectedByBothScanners(): void
     {
         $q = chr(39);
@@ -499,7 +594,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 continue;
             }
             $offset = $tokens[$startIndex]['offset'];
-            if ($this->isBlanketStatement($tokens, $startIndex, $endIndex, $relativePath, $content)) {
+            if ($this->isBlanketStatement($tokens, $startIndex, $endIndex, $relativePath, $content, $constants)) {
                 $lines[] = substr_count(substr($content, 0, $offset), "\n") + 1;
             }
         }
@@ -591,13 +686,27 @@ final class BlanketGrpcStubGuardTest extends TestCase
     }
 
     /**
+     * Collect string class constants declared in the file together with the
+     * token ranges of classes and namespaces, so a reference resolves only
+     * against the class it names.
+     *
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
-     * @return array<string, string> string class constants declared in the file, keyed by name
+     * @return ConstantTable
      */
     private function classStringConstants(array $tokens): array
     {
         $values = [];
         $conflicts = [];
+        /** @var list<array{start: int, end: int, owner: string, namespace: string}> $classRanges */
+        $classRanges = [];
+        /** @var list<array{start: int, end: int, namespace: string}> $namespaceRanges */
+        $namespaceRanges = [];
+        $classStack = [];
+        $namespaceStack = [];
+        $braceDepth = 0;
+        $pendingClass = null;
+        $pendingNamespaceRange = null;
+        $namespace = '';
         $count = count($tokens);
 
         for ($i = 0; $i < $count; $i++) {
@@ -605,29 +714,118 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $i = $this->stringSpanEnd($tokens, $i);
                 continue;
             }
-            if ($tokens[$i]['id'] !== T_CONST) {
+            $token = $tokens[$i];
+            $id = $token['id'];
+
+            if ($id === T_NAMESPACE) {
+                $name = '';
+                $j = $i + 1;
+                for (; $j < $count; $j++) {
+                    if ($this->isStringStart($tokens[$j])) {
+                        $j = $this->stringSpanEnd($tokens, $j);
+                        continue;
+                    }
+                    $part = $tokens[$j];
+                    if ($part['id'] === ';' || $part['id'] === '{') {
+                        break;
+                    }
+                    if (!in_array($part['id'], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                        $name .= $part['text'];
+                    }
+                }
+                if ($j < $count) {
+                    $namespace = ltrim($name, '\\');
+                    if ($tokens[$j]['id'] === ';') {
+                        $namespaceRanges[] = ['start' => $j + 1, 'end' => $count - 1, 'namespace' => $namespace];
+                    } else {
+                        $pendingNamespaceRange = ['start' => $j + 1, 'namespace' => $namespace];
+                    }
+                }
+                continue;
+            }
+
+            if (in_array($id, [T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM], true)) {
+                $previous = $this->previousSignificant($tokens, $i - 1);
+                if ($id === T_CLASS && $previous !== null && $tokens[$previous]['id'] === T_DOUBLE_COLON) {
+                    continue;
+                }
+                $next = $this->nextSignificant($tokens, $i + 1);
+                if ($next !== null && $tokens[$next]['id'] === T_STRING) {
+                    $name = $tokens[$next]['text'];
+                    $pendingClass = $namespace !== '' ? $namespace . '\\' . $name : $name;
+                } else {
+                    $pendingClass = '@anonymous#' . $i;
+                }
+                continue;
+            }
+
+            if ($id === '{') {
+                $braceDepth++;
+                if ($pendingNamespaceRange !== null) {
+                    $namespaceStack[] = [
+                        'start' => $pendingNamespaceRange['start'],
+                        'namespace' => $pendingNamespaceRange['namespace'],
+                        'depth' => $braceDepth,
+                    ];
+                    $pendingNamespaceRange = null;
+                }
+                if ($pendingClass !== null) {
+                    $classStack[] = [
+                        'start' => $i,
+                        'owner' => $pendingClass,
+                        'namespace' => $namespace,
+                        'depth' => $braceDepth,
+                    ];
+                    $pendingClass = null;
+                }
+                continue;
+            }
+
+            if ($id === '}') {
+                if ($classStack !== [] && $classStack[count($classStack) - 1]['depth'] === $braceDepth) {
+                    $entry = array_pop($classStack);
+                    $classRanges[] = [
+                        'start' => $entry['start'],
+                        'end' => $i,
+                        'owner' => $entry['owner'],
+                        'namespace' => $entry['namespace'],
+                    ];
+                }
+                if ($namespaceStack !== [] && $namespaceStack[count($namespaceStack) - 1]['depth'] === $braceDepth) {
+                    $entry = array_pop($namespaceStack);
+                    $namespaceRanges[] = [
+                        'start' => $entry['start'],
+                        'end' => $i,
+                        'namespace' => $entry['namespace'],
+                    ];
+                }
+                $braceDepth--;
+                continue;
+            }
+
+            if ($id !== T_CONST) {
                 continue;
             }
             $equalsIndex = null;
-            $name = null;
+            $constName = null;
             for ($j = $i + 1; $j < $count; $j++) {
                 if ($this->isStringStart($tokens[$j])) {
                     $j = $this->stringSpanEnd($tokens, $j);
                     continue;
                 }
-                $id = $tokens[$j]['id'];
-                if ($id === '=') {
+                $partId = $tokens[$j]['id'];
+                if ($partId === '=') {
                     $equalsIndex = $j;
                     break;
                 }
-                if (in_array($id, [';', '{', '}', '('], true)) {
+                if (in_array($partId, [';', '{', '}', '('], true)) {
                     break;
                 }
-                if ($id === T_STRING) {
-                    $name = $tokens[$j]['text'];
+                if ($partId === T_STRING) {
+                    $constName = $tokens[$j]['text'];
                 }
             }
-            if ($equalsIndex === null || $name === null) {
+            if ($equalsIndex === null || $constName === null) {
                 continue;
             }
             $valueIndex = $this->nextSignificant($tokens, $equalsIndex + 1);
@@ -642,24 +840,117 @@ final class BlanketGrpcStubGuardTest extends TestCase
             if ($value === null) {
                 continue;
             }
-            if (isset($values[$name]) && $values[$name] !== $value) {
-                $conflicts[$name] = true;
+            $owner = $classStack === [] ? '' : $classStack[count($classStack) - 1]['owner'];
+            $key = strtolower($owner) . '::' . $constName;
+            if (isset($values[$key]) && $values[$key] !== $value) {
+                $conflicts[$key] = true;
                 continue;
             }
-            if (!isset($conflicts[$name])) {
-                $values[$name] = $value;
+            if (!isset($conflicts[$key])) {
+                $values[$key] = $value;
             }
         }
-        foreach (array_keys($conflicts) as $name) {
-            unset($values[$name]);
+        foreach (array_keys($conflicts) as $key) {
+            unset($values[$key]);
         }
 
-        return $values;
+        return ['values' => $values, 'classes' => $classRanges, 'namespaces' => $namespaceRanges];
+    }
+
+    /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
+    private function previousSignificant(array $tokens, int $index): ?int
+    {
+        for ($i = $index; $i >= 0; $i--) {
+            if (!$this->isTrivia($tokens[$i])) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param ConstantTable $constants
+     * @return Scope
+     */
+    private function scopeAt(array $constants, int $index): array
+    {
+        $namespace = '';
+        $namespaceStart = -1;
+        foreach ($constants['namespaces'] as $range) {
+            if ($range['start'] <= $index && $index <= $range['end'] && $range['start'] > $namespaceStart) {
+                $namespace = $range['namespace'];
+                $namespaceStart = $range['start'];
+            }
+        }
+        $owner = '';
+        $ownerStart = -1;
+        foreach ($constants['classes'] as $range) {
+            if ($range['start'] < $index && $index < $range['end'] && $range['start'] > $ownerStart) {
+                $owner = $range['owner'];
+                $ownerStart = $range['start'];
+            }
+        }
+
+        return ['owner' => $owner, 'namespace' => $namespace];
     }
 
     /**
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
-     * @param array<string, string> $constants
+     * @return array{classId: int|string, classText: string, name: string, next: int}|null
+     */
+    private function parseClassConstantReference(array $tokens, int $index): ?array
+    {
+        $classTokenIds = [T_STRING, T_STATIC, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE];
+        if (!in_array($tokens[$index]['id'], $classTokenIds, true)) {
+            return null;
+        }
+        $colonIndex = $this->nextSignificant($tokens, $index + 1);
+        if ($colonIndex === null || $tokens[$colonIndex]['id'] !== T_DOUBLE_COLON) {
+            return null;
+        }
+        $nameIndex = $this->nextSignificant($tokens, $colonIndex + 1);
+        if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING) {
+            return null;
+        }
+
+        return [
+            'classId' => $tokens[$index]['id'],
+            'classText' => $tokens[$index]['text'],
+            'name' => $tokens[$nameIndex]['text'],
+            'next' => $nameIndex,
+        ];
+    }
+
+    /**
+     * @param array{classId: int|string, classText: string, name: string, next: int} $reference
+     * @param ConstantTable $constants
+     * @param Scope $scope
+     */
+    private function resolveClassConstantReference(array $reference, array $constants, array $scope): ?string
+    {
+        $classText = $reference['classText'];
+        if (strcasecmp($classText, 'self') === 0 || strcasecmp($classText, 'static') === 0) {
+            $owner = $scope['owner'];
+        } elseif ($reference['classId'] === T_NAME_FULLY_QUALIFIED) {
+            $owner = ltrim($classText, '\\');
+        } elseif ($reference['classId'] === T_NAME_RELATIVE) {
+            $rest = substr($classText, strlen('namespace\\'));
+            $owner = $scope['namespace'] !== '' ? $scope['namespace'] . '\\' . $rest : $rest;
+        } else {
+            $owner = $scope['namespace'] !== '' ? $scope['namespace'] . '\\' . $classText : $classText;
+        }
+        if ($owner === '') {
+            return null;
+        }
+        $key = strtolower($owner) . '::' . $reference['name'];
+
+        return $constants['values'][$key] ?? null;
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @param ConstantTable $constants
      * @return list<int> token indices of the `->` in `->method('call')` and its callAsync twin
      */
     private function methodCallMatches(array $tokens, array $constants): array
@@ -702,26 +993,17 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 continue;
             }
 
-            $classTokenIds = [T_STRING, T_STATIC, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE];
-            if (in_array($argument['id'], $classTokenIds, true)) {
-                $colonIndex = $this->nextSignificant($tokens, $argumentIndex + 1);
-                $nameIndex = $colonIndex === null ? null : $this->nextSignificant($tokens, $colonIndex + 1);
-                $closeIndex = $nameIndex === null ? null : $this->nextSignificant($tokens, $nameIndex + 1);
-                if (
-                    $colonIndex !== null && $tokens[$colonIndex]['id'] === T_DOUBLE_COLON
-                    && $nameIndex !== null && $tokens[$nameIndex]['id'] === T_STRING
-                    && $closeIndex !== null && $tokens[$closeIndex]['id'] === ')'
-                ) {
-                    $name = $tokens[$nameIndex]['text'];
-                    if (!array_key_exists($name, $constants)) {
-                        $matches[] = $i;
+            $reference = $this->parseClassConstantReference($tokens, $argumentIndex);
+            if ($reference !== null) {
+                $closeIndex = $this->nextSignificant($tokens, $reference['next'] + 1);
+                if ($closeIndex !== null && $tokens[$closeIndex]['id'] === ')') {
+                    $value = $this->resolveClassConstantReference($reference, $constants, $this->scopeAt($constants, $i));
+                    if ($value !== null) {
+                        if ($value === 'call' || $value === 'callAsync') {
+                            $matches[] = $i;
+                        }
                         continue;
                     }
-                    $value = $constants[$name];
-                    if ($value === 'call' || $value === 'callAsync') {
-                        $matches[] = $i;
-                    }
-                    continue;
                 }
             }
 
@@ -859,6 +1141,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
 
     /**
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @param ConstantTable $constants
      */
     private function isBlanketStatement(
         array $tokens,
@@ -866,6 +1149,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
         int $endIndex,
         string $relativePath,
         string $content,
+        array $constants,
     ): bool {
         $statementTokens = array_slice($tokens, $startIndex, $endIndex - $startIndex);
 
@@ -876,7 +1160,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
             return false;
         }
 
-        if ($this->withPinsMethodLiteral($statementTokens)) {
+        if ($this->withPinsMethodLiteral($statementTokens, $constants, $this->scopeAt($constants, $startIndex))) {
             return false;
         }
 
@@ -940,8 +1224,10 @@ final class BlanketGrpcStubGuardTest extends TestCase
 
     /**
      * @param list<array{id: int|string, text: string, offset: int}> $statementTokens
+     * @param ConstantTable $constants
+     * @param Scope $scope
      */
-    private function withPinsMethodLiteral(array $statementTokens): bool
+    private function withPinsMethodLiteral(array $statementTokens, array $constants, array $scope): bool
     {
         $terminal = array_merge(
             $this->directChainCallOpenParenIndices($statementTokens, 'willReturn'),
@@ -962,11 +1248,15 @@ final class BlanketGrpcStubGuardTest extends TestCase
         }
         $args = $this->splitTopLevelArguments($statementTokens, $open + 1, $close);
 
-        return count($args) >= 3 && $this->isMethodLiteral($args[2]);
+        return count($args) >= 3 && $this->isMethodLiteral($args[2], $constants, $scope);
     }
 
-    /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
-    private function isMethodLiteral(array $tokens): bool
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @param ConstantTable $constants
+     * @param Scope $scope
+     */
+    private function isMethodLiteral(array $tokens, array $constants, array $scope): bool
     {
         $significant = [];
         foreach ($tokens as $token) {
@@ -974,15 +1264,19 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 $significant[] = $token;
             }
         }
-        if (count($significant) !== 1) {
-            return false;
-        }
-        $token = $significant[0];
+        if (count($significant) === 1 && $significant[0]['id'] === T_CONSTANT_ENCAPSED_STRING) {
+            $value = $this->stringLiteralValue($significant[0]['text']);
 
-        if ($token['id'] !== T_CONSTANT_ENCAPSED_STRING) {
+            return $value !== null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*\z/', $value) === 1;
+        }
+        if (count($significant) !== 3) {
             return false;
         }
-        $value = $this->stringLiteralValue($token['text']);
+        $reference = $this->parseClassConstantReference($significant, 0);
+        if ($reference === null || $reference['next'] !== 2) {
+            return false;
+        }
+        $value = $this->resolveClassConstantReference($reference, $constants, $scope);
 
         return $value !== null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*\z/', $value) === 1;
     }
