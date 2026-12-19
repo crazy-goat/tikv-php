@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\TiKV\Tests\Unit\RawKv;
 
+use Closure;
 use CrazyGoat\Proto\Errorpb\Error;
 use CrazyGoat\Proto\Errorpb\NotLeader;
 use CrazyGoat\Proto\Kvrpcpb\KvPair;
@@ -22,6 +23,7 @@ use CrazyGoat\TiKV\Client\Grpc\TimeoutConfig;
 use CrazyGoat\TiKV\Client\RawKv\RawKvScanner;
 use CrazyGoat\TiKV\Client\Region\Dto\RegionInfo;
 use CrazyGoat\TiKV\Client\Region\RegionResolver;
+use CrazyGoat\TiKV\Client\Retry\BackoffType;
 use CrazyGoat\TiKV\Client\Retry\RetryBudgetExhaustedException;
 use CrazyGoat\TiKV\Client\Retry\RetryExecutor;
 use CrazyGoat\TiKV\Client\Retry\RetryVerdict;
@@ -86,6 +88,7 @@ class RawKvScannerTest extends TestCase
         int $maxScanRows = RawKvScanner::DEFAULT_MAX_SCAN_ROWS,
         int $scanPageSize = RawKvScanner::MAX_SCAN_LIMIT,
         int $retryDeadlineMs = RetryExecutor::DEFAULT_RETRY_DEADLINE_MS,
+        ?Closure $retryClassifier = null,
     ): RawKvScanner {
         return new RawKvScanner(
             $this->pdClient,
@@ -99,6 +102,7 @@ class RawKvScannerTest extends TestCase
             retryDeadlineMs: $retryDeadlineMs,
             maxScanRows: $maxScanRows,
             scanPageSize: $scanPageSize,
+            retryClassifier: $retryClassifier,
         );
     }
 
@@ -1962,9 +1966,12 @@ class RawKvScannerTest extends TestCase
     {
         $region = $this->defaultRegion('a', 'z');
 
-        // Disable the wall-clock deadline so the test measures only the
-        // attempt cap (issue #1200).
-        $this->scanner = $this->makeScanner(retryDeadlineMs: 0);
+        // Disable the wall-clock deadline and backoff sleeps so the test
+        // measures only the attempt cap (issues #1200, #1209).
+        $this->scanner = $this->makeScanner(
+            retryDeadlineMs: 0,
+            retryClassifier: static fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None),
+        );
 
         // The cache keeps serving the same stale region: invalidation
         // cannot help, so the retry loop must terminate at the attempt cap
