@@ -87,6 +87,36 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($inHelper, 'tests/Unit/X.php'));
     }
 
+    public function testAllowlistComparesDecodedStringLiteralValues(): void
+    {
+        $inHelper = static function (string $statement): string {
+            return "class X
+{
+    private function alwaysServerBusy(): void
+    {
+        " . $statement . "
+    }
+}";
+        };
+        $path = 'tests/Unit/RawKv/RetryDeadlineTest.php';
+
+        $doubleQuoted = '$this->grpc->method("call")->willThrowException(new TiKvException("ServerIsBusy"));';
+        $mixedFirst = '$this->grpc->method("call")->willThrowException(new TiKvException(\'ServerIsBusy\'));';
+        $mixedSecond = '$this->grpc->method(\'call\')->willThrowException(new TiKvException("ServerIsBusy"));';
+        $escaped = '$this->grpc->method("\x63all")->willThrowException(new TiKvException("ServerIs\x42usy"));';
+        $otherMethod = '$this->grpc->method("callAsync")->willThrowException(new TiKvException("ServerIsBusy"));';
+        $otherMessage = '$this->grpc->method("call")->willThrowException(new TiKvException("ServerIsBusy2"));';
+        $otherClass = '$this->grpc->method("call")->willThrowException(new OtherException("ServerIsBusy"));';
+
+        self::assertSame([], $this->findViolations($inHelper($doubleQuoted), $path));
+        self::assertSame([], $this->findViolations($inHelper($mixedFirst), $path));
+        self::assertSame([], $this->findViolations($inHelper($mixedSecond), $path));
+        self::assertSame([], $this->findViolations($inHelper($escaped), $path));
+        self::assertNotSame([], $this->findViolations($inHelper($otherMethod), $path));
+        self::assertNotSame([], $this->findViolations($inHelper($otherMessage), $path));
+        self::assertNotSame([], $this->findViolations($inHelper($otherClass), $path));
+    }
+
     public function testSemicolonInsideStringOrClosureDoesNotTruncateAStatement(): void
     {
         $q = chr(39);
@@ -526,8 +556,85 @@ final class BlanketGrpcStubGuardTest extends TestCase
         if (($quote !== "'" && $quote !== '"') || $literal[$length - 1] !== $quote) {
             return null;
         }
+        $body = substr($literal, 1, -1);
+        if ($quote === "'") {
+            return strtr($body, ['\\\\' => '\\', "\\'" => "'"]);
+        }
 
-        return substr($literal, 1, -1);
+        return $this->decodeDoubleQuotedLiteral($body);
+    }
+
+    private function decodeDoubleQuotedLiteral(string $body): string
+    {
+        $result = '';
+        $length = strlen($body);
+        for ($i = 0; $i < $length; $i++) {
+            if ($body[$i] !== '\\' || $i + 1 >= $length) {
+                $result .= $body[$i];
+                continue;
+            }
+            $next = $body[++$i];
+            $simple = [
+                'n' => "\n",
+                'r' => "\r",
+                't' => "\t",
+                'v' => "\v",
+                'e' => "\e",
+                'f' => "\f",
+                '\\' => '\\',
+                '$' => '$',
+                '"' => '"',
+            ];
+            if (isset($simple[$next])) {
+                $result .= $simple[$next];
+                continue;
+            }
+            if ($next === 'x' && $i + 1 < $length && ctype_xdigit($body[$i + 1])) {
+                $hex = $body[++$i];
+                if ($i + 1 < $length && ctype_xdigit($body[$i + 1])) {
+                    $hex .= $body[++$i];
+                }
+                $result .= chr((int) hexdec($hex));
+                continue;
+            }
+            if ($next >= '0' && $next <= '7') {
+                $octal = $next;
+                for ($digits = 1; $digits < 3 && $i + 1 < $length && $body[$i + 1] >= '0' && $body[$i + 1] <= '7'; $digits++) {
+                    $octal .= $body[++$i];
+                }
+                $result .= chr(octdec($octal) & 0xFF);
+                continue;
+            }
+            if ($next === 'u' && $i + 2 < $length && $body[$i + 1] === '{') {
+                $close = strpos($body, '}', $i + 2);
+                if ($close !== false) {
+                    $hex = substr($body, $i + 2, $close - $i - 2);
+                    if ($hex !== '' && ctype_xdigit($hex)) {
+                        $result .= $this->utf8Codepoint((int) hexdec($hex));
+                        $i = $close;
+                        continue;
+                    }
+                }
+            }
+            $result .= '\\' . $next;
+        }
+
+        return $result;
+    }
+
+    private function utf8Codepoint(int $codepoint): string
+    {
+        if ($codepoint < 0x80) {
+            return chr($codepoint);
+        }
+        if ($codepoint < 0x800) {
+            return chr(0xC0 | ($codepoint >> 6)) . chr(0x80 | ($codepoint & 0x3F));
+        }
+        if ($codepoint < 0x10000) {
+            return chr(0xE0 | ($codepoint >> 12)) . chr(0x80 | (($codepoint >> 6) & 0x3F)) . chr(0x80 | ($codepoint & 0x3F));
+        }
+
+        return chr(0xF0 | ($codepoint >> 18)) . chr(0x80 | (($codepoint >> 12) & 0x3F)) . chr(0x80 | (($codepoint >> 6) & 0x3F)) . chr(0x80 | ($codepoint & 0x3F));
     }
 
     /**
@@ -759,9 +866,15 @@ final class BlanketGrpcStubGuardTest extends TestCase
     {
         $shape = [];
         foreach ($tokens as $token) {
-            if (!$this->isTrivia($token)) {
-                $shape[] = $token['id'] . ':' . $token['text'];
+            if ($this->isTrivia($token)) {
+                continue;
             }
+            if ($token['id'] === T_CONSTANT_ENCAPSED_STRING) {
+                $value = $this->stringLiteralValue($token['text']);
+                $shape[] = $token['id'] . ':' . ($value ?? $token['text']);
+                continue;
+            }
+            $shape[] = $token['id'] . ':' . $token['text'];
         }
 
         return $shape;
