@@ -25,6 +25,11 @@ use PHPUnit\Framework\TestCase;
  * the pattern is unanchored and case-insensitive (flag `i`), backticks are
  * the delimiter, only `\,` becomes `,` and `*` becomes `.*`; backslashes
  * are not escaped and `.` is a regex wildcard.
+ *
+ * The required `in()` paths are compared as resolved normalised absolute
+ * paths (issue #1161), so an equivalent expression such as
+ * `dirname(__DIR__ . '/unused') . '/benchmarks'` counts, while a path that
+ * resolves outside the repository does not.
  */
 final class LintFinderScopeGuardTest extends TestCase
 {
@@ -81,6 +86,98 @@ final class LintFinderScopeGuardTest extends TestCase
         self::assertContains(
             "The Finder in() array must contain '/src/Client'.",
             self::finderScopeViolations($mutated),
+        );
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function semanticallyEqualPathProvider(): iterable
+    {
+        yield 'dirname around the path' => ["dirname(__DIR__ . '/unused') . '/benchmarks'"];
+        yield 'parent segment' => ["__DIR__ . '/tests/../benchmarks'"];
+        yield 'dirname levels' => ["dirname(__DIR__ . '/a/b', 2) . '/benchmarks'"];
+    }
+
+    #[DataProvider('semanticallyEqualPathProvider')]
+    public function testGuardAcceptsSemanticallyEqualPathExpressions(string $expression): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "__DIR__ . '/benchmarks'",
+            $expression,
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must replace the required path with an equivalent expression.');
+        self::assertSame(
+            [],
+            self::finderScopeViolations($mutated),
+            sprintf('The guard must accept the equivalent path expression %s (issue #1161).', $expression),
+        );
+    }
+
+    public function testGuardRejectsBenchmarksPathOutsideTheRepository(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "__DIR__ . '/benchmarks'",
+            "dirname(__DIR__) . '/benchmarks'",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must replace the required path with an outside path.');
+        self::assertContains(
+            "The Finder in() array must contain '/benchmarks'.",
+            self::finderScopeViolations($mutated),
+        );
+    }
+
+    public function testGuardKeepsItemsAfterStringsAndCallsWithCommas(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "        __DIR__ . '/src/Client',\n",
+            "        'a,b', dirname(__DIR__, 2) . '/unused', foo(1, 2), __DIR__ . '/src/Client',\n",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must prepend comma-bearing items before the required path.');
+        self::assertSame([], self::finderScopeViolations($mutated));
+    }
+
+    public function testGuardIgnoresCallSyntaxInsideStringLiteralBeforeRealCall(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            '$finder = PhpCsFixer\\Finder::create()',
+            "\$decoy = \"->in(['/decoy']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add a decoy string before the real in() call.');
+        self::assertSame(
+            [],
+            self::finderScopeViolations($mutated),
+            'A string literal containing ->in([ before the real call must not hide the Finder paths (issue #1186).',
+        );
+    }
+
+    public function testGuardRejectsRequiredPathOnlyInsideStringLiteral(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace("        __DIR__ . '/benchmarks',\n", '', $config);
+        $mutated = str_replace(
+            '$finder = PhpCsFixer\\Finder::create()',
+            "\$decoy = \"->in([__DIR__ . '/benchmarks']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
+            $mutated,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must move the required path into a string literal.');
+        self::assertContains(
+            "The Finder in() array must contain '/benchmarks'.",
+            self::finderScopeViolations($mutated),
+            'A required path inside a string literal must not satisfy the Finder guard (issue #1186).',
         );
     }
 
@@ -391,15 +488,17 @@ final class LintFinderScopeGuardTest extends TestCase
         $violations = [];
         $calls = self::finderCalls($config);
 
-        $inItems = array_map(
-            static fn(string $item): string => (string) preg_replace('/\s+/', '', $item),
-            self::inArrayItems($calls),
-        );
+        $root = dirname(__DIR__, 3);
+        $inPaths = [];
+        foreach (LintConfigArrayScanner::itemsAfterCall($config, 'in') ?? [] as $item) {
+            $resolved = ConfigPathResolver::resolve($item, $root);
+            if ($resolved !== null) {
+                $inPaths[] = $resolved;
+            }
+        }
 
         foreach (self::REQUIRED_IN_PATHS as $path) {
-            $singleQuoted = "__DIR__.'" . $path . "'";
-            $doubleQuoted = '__DIR__."' . $path . '"';
-            if (!in_array($singleQuoted, $inItems, true) && !in_array($doubleQuoted, $inItems, true)) {
+            if (!in_array(ConfigPathResolver::normalise($root . $path), $inPaths, true)) {
                 $violations[] = sprintf("The Finder in() array must contain '%s'.", $path);
             }
         }
@@ -536,119 +635,6 @@ final class LintFinderScopeGuardTest extends TestCase
         }
 
         return null;
-    }
-
-    /**
-     * Extract the top-level items of every Finder `->in([...])` array from
-     * parsed method calls. A nested array stays one item, so a path
-     * inside it cannot satisfy a required path (issue #1159).
-     *
-     * @param list<array{name: string, argument: string}> $calls
-     * @return list<string>
-     */
-    private static function inArrayItems(array $calls): array
-    {
-        $items = [];
-        foreach ($calls as $call) {
-            if ($call['name'] !== 'in' || preg_match('/^\s*\[/', $call['argument']) !== 1) {
-                continue;
-            }
-            $bracket = strpos($call['argument'], '[');
-            if ($bracket === false) {
-                continue;
-            }
-            $contents = self::balancedArrayContents($call['argument'], $bracket + 1);
-            if ($contents === null) {
-                break;
-            }
-            foreach (self::splitTopLevelItems($contents) as $item) {
-                $items[] = $item;
-            }
-        }
-
-        return $items;
-    }
-
-    private static function balancedArrayContents(string $text, int $start): ?string
-    {
-        $depth = 1;
-        $length = strlen($text);
-        $quote = null;
-        for ($i = $start; $i < $length; $i++) {
-            $char = $text[$i];
-            if ($quote !== null) {
-                if ($char === '\\') {
-                    $i++;
-                } elseif ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                continue;
-            }
-            if ($char === '[') {
-                $depth++;
-                continue;
-            }
-            if ($char === ']') {
-                $depth--;
-                if ($depth === 0) {
-                    return substr($text, $start, $i - $start);
-                }
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * @return list<string>
-     */
-    private static function splitTopLevelItems(string $contents): array
-    {
-        $items = [];
-        $current = '';
-        $depth = 0;
-        $quote = null;
-        $length = strlen($contents);
-        for ($i = 0; $i < $length; $i++) {
-            $char = $contents[$i];
-            if ($quote !== null) {
-                $current .= $char;
-                if ($char === '\\' && $i + 1 < $length) {
-                    $current .= $contents[++$i];
-                } elseif ($char === $quote) {
-                    $quote = null;
-                }
-                continue;
-            }
-            if ($char === "'" || $char === '"') {
-                $quote = $char;
-                $current .= $char;
-                continue;
-            }
-            if (in_array($char, ['[', '(', '{'], true)) {
-                $depth++;
-            } elseif (in_array($char, [']', ')', '}'], true)) {
-                $depth--;
-            } elseif ($char === ',' && $depth === 0) {
-                $item = trim($current);
-                if ($item !== '') {
-                    $items[] = $item;
-                }
-                $current = '';
-                continue;
-            }
-            $current .= $char;
-        }
-        $item = trim($current);
-        if ($item !== '') {
-            $items[] = $item;
-        }
-
-        return $items;
     }
 
     /**
