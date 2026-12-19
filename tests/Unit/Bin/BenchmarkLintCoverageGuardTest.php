@@ -450,16 +450,40 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
 
     public function testEveryBenchmarkFileDeclaresABenchmarksNamespace(): void
     {
-        $benchmarks = glob(self::ROOT . '/benchmarks/*.php');
-        self::assertIsArray($benchmarks);
-        self::assertNotEmpty($benchmarks, 'benchmarks/ must contain at least one PHP file.');
+        self::assertNotEmpty(self::benchmarkFiles(), 'benchmarks/ must contain at least one PHP file.');
 
-        foreach ($benchmarks as $benchmark) {
-            $contents = file_get_contents($benchmark);
-            self::assertNotFalse($contents, sprintf('Unable to read %s', $benchmark));
+        $violations = self::benchmarkNamespaceViolations();
+        self::assertSame([], $violations, implode("\n", $violations));
+    }
 
-            $violation = self::benchmarkNamespaceViolation($contents);
-            self::assertNull($violation, sprintf('%s: %s', basename($benchmark), (string) $violation));
+    public function testNamespaceGuardScansNestedBenchmarkFiles(): void
+    {
+        $directoryName = 'GuardWitness' . bin2hex(random_bytes(4));
+        $directory = self::ROOT . '/benchmarks/' . $directoryName;
+        $relative = $directoryName . '/NestedBenchmark.php';
+        $file = $directory . '/NestedBenchmark.php';
+
+        self::assertTrue(mkdir($directory, 0o777, true), 'The witness directory must be created.');
+        try {
+            $written = file_put_contents(
+                $file,
+                "<?php\n\ndeclare(strict_types=1);\n\nnamespace CrazyGoat\\TiKV\\Other;\n",
+            );
+            self::assertNotFalse($written, 'The witness benchmark file must be written.');
+
+            self::assertContains($relative, self::benchmarkFiles());
+            $matching = array_values(array_filter(
+                self::benchmarkNamespaceViolations(),
+                static fn(string $violation): bool => str_starts_with($violation, $relative . ': '),
+            ));
+            self::assertCount(1, $matching, 'A nested benchmark file with a wrong namespace must fail the guard.');
+        } finally {
+            if (is_file($file)) {
+                unlink($file);
+            }
+            if (is_dir($directory)) {
+                rmdir($directory);
+            }
         }
     }
 
@@ -561,6 +585,52 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         $contents = "<?php\n\n\$text = <<<'PHP'\nnamespace CrazyGoat\\TiKV\\Benchmarks\\Fake;\nPHP;\n";
 
         self::assertNotNull(self::benchmarkNamespaceViolation($contents), 'A fake namespace inside a heredoc must not satisfy the guard.');
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function benchmarkFiles(): array
+    {
+        $benchmarks = self::ROOT . '/benchmarks';
+        $prefixLength = strlen($benchmarks) + 1;
+        $files = [];
+
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($benchmarks, \FilesystemIterator::SKIP_DOTS),
+        );
+        foreach ($iterator as $file) {
+            if ($file instanceof \SplFileInfo && $file->isFile() && strtolower($file->getExtension()) === 'php') {
+                $files[] = substr($file->getPathname(), $prefixLength);
+            }
+        }
+        sort($files);
+
+        return $files;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function benchmarkNamespaceViolations(): array
+    {
+        $benchmarks = self::ROOT . '/benchmarks';
+        $violations = [];
+
+        foreach (self::benchmarkFiles() as $relative) {
+            $contents = file_get_contents($benchmarks . '/' . $relative);
+            if ($contents === false) {
+                $violations[] = sprintf('%s: unable to read file', $relative);
+                continue;
+            }
+
+            $violation = self::benchmarkNamespaceViolation($contents);
+            if ($violation !== null) {
+                $violations[] = sprintf('%s: %s', $relative, $violation);
+            }
+        }
+
+        return $violations;
     }
 
     private static function benchmarkNamespaceViolation(string $contents): ?string
