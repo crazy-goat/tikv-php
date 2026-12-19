@@ -81,7 +81,7 @@ Read these files to understand the codebase:
 Ensure your `php.ini` has:
 
 ```ini
-memory_limit = 256M
+memory_limit = 512M
 max_execution_time = 300
 ```
 

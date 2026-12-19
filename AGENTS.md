@@ -40,7 +40,7 @@ bin/lint.sh                # check only; runs every step; `composer lint` calls 
 bin/lint.sh --fix          # Rector + php-cs-fixer first, then the checks; `composer lint:fix`
 composer cs | cs-fix | phpstan | rector | rector:fix   # single tools
 
-# Tests
+# Tests (the composer test scripts and CI raise memory_limit: 512M for plain runs, -1 for coverage)
 composer test:unit         # Unit suite, no cluster, no ext-grpc
 composer test:grpc         # Grpc suite, needs ext-grpc, skips are failures
 vendor/bin/phpunit --testsuite Integration
