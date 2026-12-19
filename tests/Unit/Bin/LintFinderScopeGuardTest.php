@@ -445,6 +445,24 @@ final class LintFinderScopeGuardTest extends TestCase
         );
     }
 
+    public function testGuardRejectsEmptyRuleset(): void
+    {
+        self::assertSame(
+            ['The PHPCS ruleset is not valid XML (issue #714).'],
+            self::phpcsRulesetViolations(''),
+            'The PHPCS ruleset guard must report an empty ruleset as invalid XML instead of throwing (issue #1206).',
+        );
+    }
+
+    public function testGuardRejectsWhitespaceOnlyRuleset(): void
+    {
+        self::assertSame(
+            ['The PHPCS ruleset is not valid XML (issue #714).'],
+            self::phpcsRulesetViolations(" \n\t"),
+            'The PHPCS ruleset guard must report a whitespace-only ruleset as invalid XML (issue #1206).',
+        );
+    }
+
     public function testGuardRejectsEscapedSlashCacheExcludePattern(): void
     {
         $ruleset = '<rule ref="x"><exclude-pattern>src\/Client\/Cache</exclude-pattern></rule>';
@@ -651,6 +669,10 @@ final class LintFinderScopeGuardTest extends TestCase
      */
     private static function phpcsRulesetViolations(string $ruleset): array
     {
+        if (trim($ruleset) === '') {
+            return ['The PHPCS ruleset is not valid XML (issue #714).'];
+        }
+
         $previous = libxml_use_internal_errors(true);
         $document = new \DOMDocument();
         $loaded = $document->loadXML($ruleset);
