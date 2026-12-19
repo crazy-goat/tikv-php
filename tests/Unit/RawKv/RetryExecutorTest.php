@@ -332,6 +332,9 @@ class RetryExecutorTest extends TestCase
     public function testDefaultMaxAttemptsIsApplied(): void
     {
         // No maxAttempts argument => DEFAULT_MAX_ATTEMPTS cap is used.
+        // Disable the wall-clock deadline so only the attempt cap is
+        // measured (issue #1200).
+        $executor = $this->executorWithDeadline(0);
         $this->regionCache->method('getByKey')->willReturn($this->defaultRegion());
         $this->regionCache->method('invalidate');
 
@@ -339,7 +342,7 @@ class RetryExecutorTest extends TestCase
 
         $callCount = 0;
         try {
-            $this->executor->execute('key', function () use (&$callCount): never {
+            $executor->execute('key', function () use (&$callCount): never {
                 $callCount++;
                 throw new TiKvException('EpochNotMatch');
             });
