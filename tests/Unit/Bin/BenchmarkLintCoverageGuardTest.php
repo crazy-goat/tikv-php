@@ -458,8 +458,9 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
 
     public function testNamespaceGuardScansNestedBenchmarkFiles(): void
     {
+        $base = sys_get_temp_dir() . '/BenchmarkGuardWitness' . bin2hex(random_bytes(4));
         $directoryName = 'GuardWitness' . bin2hex(random_bytes(4));
-        $directory = self::ROOT . '/benchmarks/' . $directoryName;
+        $directory = $base . '/' . $directoryName;
         $relative = $directoryName . '/NestedBenchmark.php';
         $file = $directory . '/NestedBenchmark.php';
 
@@ -471,9 +472,9 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             );
             self::assertNotFalse($written, 'The witness benchmark file must be written.');
 
-            self::assertContains($relative, self::benchmarkFiles());
+            self::assertContains($relative, self::benchmarkFiles($base));
             $matching = array_values(array_filter(
-                self::benchmarkNamespaceViolations(),
+                self::benchmarkNamespaceViolations($base),
                 static fn(string $violation): bool => str_starts_with($violation, $relative . ': '),
             ));
             self::assertCount(1, $matching, 'A nested benchmark file with a wrong namespace must fail the guard.');
@@ -483,6 +484,9 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             }
             if (is_dir($directory)) {
                 rmdir($directory);
+            }
+            if (is_dir($base)) {
+                rmdir($base);
             }
         }
     }
@@ -590,9 +594,8 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
     /**
      * @return list<string>
      */
-    private static function benchmarkFiles(): array
+    private static function benchmarkFiles(string $benchmarks = self::ROOT . '/benchmarks'): array
     {
-        $benchmarks = self::ROOT . '/benchmarks';
         $prefixLength = strlen($benchmarks) + 1;
         $files = [];
 
@@ -612,12 +615,11 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
     /**
      * @return list<string>
      */
-    private static function benchmarkNamespaceViolations(): array
+    private static function benchmarkNamespaceViolations(string $benchmarks = self::ROOT . '/benchmarks'): array
     {
-        $benchmarks = self::ROOT . '/benchmarks';
         $violations = [];
 
-        foreach (self::benchmarkFiles() as $relative) {
+        foreach (self::benchmarkFiles($benchmarks) as $relative) {
             $contents = file_get_contents($benchmarks . '/' . $relative);
             if ($contents === false) {
                 $violations[] = sprintf('%s: unable to read file', $relative);
