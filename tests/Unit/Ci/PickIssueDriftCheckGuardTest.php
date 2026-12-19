@@ -162,6 +162,50 @@ final class PickIssueDriftCheckGuardTest extends TestCase
         );
     }
 
+    public function testAReindentedOrRenamedStepStillResolves(): void
+    {
+        $workflow = $this->workflowFixture(
+            '    ',
+            [
+                'Checkout' => "      - uses: actions/checkout@v4\n",
+                'Check pick-issue.sh matches the upstream standard' => "      - run: echo pick-issue.sh drift\n",
+                'Lint' => "      - run: bin/lint.sh\n",
+            ],
+        );
+
+        $step = $this->extractDriftStep($workflow);
+        self::assertStringContainsString('echo pick-issue.sh drift', $step);
+
+        $renamedWorkflow = $this->workflowFixture(
+            '  ',
+            [
+                'A renamed unrelated step' => "      - run: echo other\n",
+                'Fetch upstream copy' => "      - run: echo pick-issue.sh drift\n",
+            ],
+        );
+
+        $renamedStep = $this->extractDriftStep($renamedWorkflow);
+        self::assertStringContainsString('echo pick-issue.sh drift', $renamedStep);
+    }
+
+    public function testAMissingDriftStepFailsWithAClearMessage(): void
+    {
+        $workflow = $this->workflowFixture(
+            '  ',
+            [
+                'Checkout' => "      - uses: actions/checkout@v4\n",
+                'Lint' => "      - run: bin/lint.sh\n",
+            ],
+        );
+
+        $this->expectException(\PHPUnit\Framework\AssertionFailedError::class);
+        $this->expectExceptionMessageMatches(
+            '/The CI lint job has no pick-issue\.sh drift step \(issue #1091\).*Found 2 step\(s\): "Checkout", "Lint"\./',
+        );
+
+        $this->extractDriftStep($workflow);
+    }
+
     public function testTheCurlLineFilterCountsCurlOutsideACommandStart(): void
     {
         $step = implode("\n", [
@@ -210,32 +254,152 @@ final class PickIssueDriftCheckGuardTest extends TestCase
 
     private function driftStep(): string
     {
-        $lintJob = $this->lintJob();
-        $matches = [];
-        $found = preg_match(
-            '/^      - name: Check pick-issue\.sh matches the upstream standard\n(.*?)(?=^      - name: |\z)/ms',
-            $lintJob,
-            $matches,
-        );
-
-        self::assertSame(1, $found, 'The CI lint job has no pick-issue.sh drift step (issue #1091).');
-
-        return $matches[1];
+        return $this->driftStepFrom($this->read('.github/workflows/ci.yml'));
     }
 
-    private function lintJob(): string
+    private function driftStepFrom(string $workflow): string
     {
-        $workflow = $this->read('.github/workflows/ci.yml');
-        $matches = [];
-        $found = preg_match(
-            '/^  lint:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\z)/ms',
-            $workflow,
-            $matches,
-        );
+        $lintJob = $this->lintJobFrom($workflow);
+        $expectedName = 'Check pick-issue.sh matches the upstream standard';
+        $steps = $this->lintSteps($lintJob);
 
-        self::assertSame(1, $found, 'The CI workflow has no lint job block (issue #1091).');
+        $candidates = [];
+        foreach ($steps as $step) {
+            if (str_contains($step['body'], 'pick-issue.sh')) {
+                $candidates[] = $step;
+            }
+        }
 
-        return $matches[1];
+        if (count($candidates) > 1) {
+            $named = array_values(array_filter(
+                $candidates,
+                static fn(array $step): bool => $step['name'] === $expectedName,
+            ));
+            if (count($named) === 1) {
+                $candidates = $named;
+            }
+        }
+
+        if (count($candidates) !== 1) {
+            $names = array_map(
+                static fn(array $step): string => sprintf('"%s"', $step['name']),
+                $steps,
+            );
+            self::fail(sprintf(
+                'The CI lint job has no pick-issue.sh drift step (issue #1091): expected one step '
+                . 'whose body mentions pick-issue.sh, usually named "%s". Found %d step(s): %s.',
+                $expectedName,
+                count($steps),
+                $names === [] ? 'none' : implode(', ', $names),
+            ));
+        }
+
+        return $candidates[0]['body'];
+    }
+
+    private function lintJobFrom(string $workflow): string
+    {
+        $lines = preg_split('/\R/', $workflow) ?: [];
+        $body = [];
+        $jobIndent = null;
+
+        foreach ($lines as $line) {
+            if ($jobIndent === null) {
+                if (preg_match('/^( *)lint:\s*$/', $line, $matches) === 1) {
+                    $jobIndent = strlen($matches[1]);
+                }
+                continue;
+            }
+
+            if (trim($line) !== '' && $this->leadingSpaces($line) <= $jobIndent) {
+                break;
+            }
+            $body[] = $line;
+        }
+
+        if ($jobIndent === null) {
+            self::fail('The CI workflow has no lint job block (issue #1091).');
+        }
+
+        return implode("\n", $body);
+    }
+
+    /**
+     * @return list<array{name: string, body: string}>
+     */
+    private function lintSteps(string $lintJob): array
+    {
+        $lines = preg_split('/\R/', $lintJob) ?: [];
+        $steps = [];
+        $name = null;
+        $body = [];
+        $stepIndent = 0;
+
+        foreach ($lines as $line) {
+            if (preg_match('/^( *)- name:\s*(.*)$/', $line, $matches) === 1) {
+                $indent = strlen($matches[1]);
+                if ($name === null || $indent <= $stepIndent) {
+                    if ($name !== null) {
+                        $steps[] = ['name' => $name, 'body' => implode("\n", $body)];
+                    }
+                    $name = trim($matches[2]);
+                    $body = [];
+                    $stepIndent = $indent;
+                    continue;
+                }
+            }
+
+            if ($name === null) {
+                continue;
+            }
+
+            if (trim($line) !== '' && $this->leadingSpaces($line) <= $stepIndent) {
+                $steps[] = ['name' => $name, 'body' => implode("\n", $body)];
+                $name = null;
+                $body = [];
+                continue;
+            }
+
+            $body[] = $line;
+        }
+
+        if ($name !== null) {
+            $steps[] = ['name' => $name, 'body' => implode("\n", $body)];
+        }
+
+        return $steps;
+    }
+
+    private function leadingSpaces(string $line): int
+    {
+        return strlen($line) - strlen(ltrim($line, ' '));
+    }
+
+    /**
+     * @param array<string, string> $steps
+     */
+    private function workflowFixture(string $jobIndent, array $steps): string
+    {
+        $workflow = "jobs:\n"
+            . $jobIndent . "lint:\n"
+            . $jobIndent . "  runs-on: ubuntu-latest\n"
+            . $jobIndent . "  steps:\n";
+
+        foreach ($steps as $name => $tail) {
+            $workflow .= $jobIndent . "    - name: " . $name . "\n" . $jobIndent . "  " . $tail;
+        }
+
+        return $workflow . "  other:\n    runs-on: ubuntu-latest\n";
+    }
+
+    private function extractDriftStep(string $workflow): string
+    {
+        $step = (new \ReflectionMethod(self::class, 'driftStepFrom'))->invoke($this, $workflow);
+        if (!is_string($step)) {
+            self::fail('Expected driftStepFrom() to return the drift step body as a string.');
+        }
+
+        return $step;
     }
 
     private function read(string $file): string
