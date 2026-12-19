@@ -597,10 +597,12 @@ public function testRetryOnEpochNotMatch(): void
 ### Memory Limit for PHPUnit Runs
 
 The generated mock classes make the Unit suite exceed the common `128M` `php.ini`
-`memory_limit`. `composer test`, `composer test:unit`, `composer test:grpc` and the CI
-Unit job pass `-d memory_limit=512M`; `composer test:coverage` and the CI coverage job
-pass `-d memory_limit=-1`. A bare `vendor/bin/phpunit` still uses the `php.ini` value, so
-pass `php -d memory_limit=512M vendor/bin/phpunit ...` when it runs out of memory.
+`memory_limit`. `composer test`, `composer test:unit`, `composer test:grpc`,
+`make test-unit`, `scripts/test.sh`, the CI Unit and Integration jobs and the examples in
+`docs/contributing.md` pass `-d memory_limit=512M`; `composer test:coverage` and the CI
+coverage job pass `-d memory_limit=-1`. A bare `vendor/bin/phpunit` still uses the
+`php.ini` value, so pass `php -d memory_limit=512M vendor/bin/phpunit ...` when it runs
+out of memory.
 
 ### gRPC Extension Test Lane
 
@@ -720,8 +722,8 @@ Xdebug works too: load it with `zend_extension=xdebug.so` and leave `xdebug.mode
 
 `composer test:coverage` also passes `-d memory_limit=-1`: the combined run loads ~2,900 tests
 with generated mock classes and PCOV's own structures, and the common 128M `php.ini` default is
-not enough for it. The plain test scripts pass `-d memory_limit=512M` for the same reason
-(issue #1215).
+not enough for it. The plain test scripts, `make test-unit` and `scripts/test.sh` pass
+`-d memory_limit=512M` for the same reason (issues #1215, #1221).
 
 Coverage is opt-in on the command line: `phpunit.xml` configures no coverage report, so an
 ordinary `vendor/bin/phpunit` run — and every composer test script that does not request a
