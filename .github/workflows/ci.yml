@@ -146,7 +146,7 @@ jobs:
         run: composer install --no-interaction --prefer-dist --no-progress --ignore-platform-req=ext-grpc
 
       - name: Run unit tests
-        run: ./vendor/bin/phpunit --testsuite Unit --testdox --fail-on-skipped --fail-on-empty-test-suite --no-coverage
+        run: php -d memory_limit=512M ./vendor/bin/phpunit --testsuite Unit --testdox --fail-on-skipped --fail-on-empty-test-suite --no-coverage
         timeout-minutes: 5
 
   grpc-unit-tests:
@@ -186,7 +186,7 @@ jobs:
       # job does not install). The matrix job above still runs the Unit suite
       # on every PHP version without coverage.
       - name: Run unit and gRPC unit tests with coverage
-        run: ./vendor/bin/phpunit --testsuite Unit,Grpc --testdox --fail-on-skipped --fail-on-empty-test-suite --coverage-clover=coverage.xml
+        run: php -d memory_limit=-1 ./vendor/bin/phpunit --testsuite Unit,Grpc --testdox --fail-on-skipped --fail-on-empty-test-suite --coverage-clover=coverage.xml
         timeout-minutes: 10
 
       - name: Check coverage floor
