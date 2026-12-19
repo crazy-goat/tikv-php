@@ -491,6 +491,35 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         }
     }
 
+    public function testNamespaceGuardSkipsUpperCasePhpExtension(): void
+    {
+        $base = sys_get_temp_dir() . '/BenchmarkGuardWitness' . bin2hex(random_bytes(4));
+        $directory = $base . '/Fixture';
+        $file = $directory . '/UpperCase.PHP';
+
+        self::assertTrue(mkdir($directory, 0o777, true), 'The witness directory must be created.');
+        try {
+            $written = file_put_contents(
+                $file,
+                "<?php\n\ndeclare(strict_types=1);\n\nnamespace CrazyGoat\\TiKV\\Other;\n",
+            );
+            self::assertNotFalse($written, 'The witness benchmark file must be written.');
+
+            self::assertNotContains('Fixture/UpperCase.PHP', self::benchmarkFiles($base));
+            self::assertSame([], self::benchmarkNamespaceViolations($base));
+        } finally {
+            if (is_file($file)) {
+                unlink($file);
+            }
+            if (is_dir($directory)) {
+                rmdir($directory);
+            }
+            if (is_dir($base)) {
+                rmdir($base);
+            }
+        }
+    }
+
     public function testGuardRejectsBenchmarkFileWithoutNamespace(): void
     {
         $contents = "<?php\n\ndeclare(strict_types=1);\n\nrequire __DIR__ . '/../vendor/autoload.php';\n";
@@ -603,7 +632,7 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             new \RecursiveDirectoryIterator($benchmarks, \FilesystemIterator::SKIP_DOTS),
         );
         foreach ($iterator as $file) {
-            if ($file instanceof \SplFileInfo && $file->isFile() && strtolower($file->getExtension()) === 'php') {
+            if ($file instanceof \SplFileInfo && $file->isFile() && $file->getExtension() === 'php') {
                 $files[] = substr($file->getPathname(), $prefixLength);
             }
         }
