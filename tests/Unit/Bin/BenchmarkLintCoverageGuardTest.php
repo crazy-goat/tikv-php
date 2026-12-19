@@ -16,6 +16,11 @@ use PHPUnit\Framework\TestCase;
  * lint run green, so this guard pins all three lists together. The
  * Rector and PHP-CS-Fixer path lists are parsed as array items, so a
  * commented-out path no longer passes and spacing variants still pass.
+ * Array items are read at token level, split on top-level commas only,
+ * and path expressions are resolved to normalised absolute paths (issue
+ * #1161, #1186): `dirname(...)`, concatenation and `.`/`..` segments count
+ * when they resolve to the repository `benchmarks` directory, and a nested
+ * array or call syntax inside a string or heredoc stays opaque.
  */
 final class BenchmarkLintCoverageGuardTest extends TestCase
 {
@@ -107,6 +112,201 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
             self::assertNotSame($fixer, $mutated, 'Fixture must change the Finder benchmarks spacing.');
             self::assertSame([], self::fixerInPathViolations($mutated));
         }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function semanticallyEqualBenchmarksPathProvider(): iterable
+    {
+        yield 'dirname around the benchmarks path' => ["dirname(__DIR__ . '/unused') . '/benchmarks'"];
+        yield 'parent segment' => ["__DIR__ . '/tests/../benchmarks'"];
+        yield 'dirname levels' => ["dirname(__DIR__ . '/a/b', 2) . '/benchmarks'"];
+    }
+
+    #[DataProvider('semanticallyEqualBenchmarksPathProvider')]
+    public function testGuardsAcceptSemanticallyEqualBenchmarksPathExpressions(string $expression): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            "__DIR__ . '/benchmarks'",
+            $expression,
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must replace the Rector benchmarks path.');
+        self::assertSame(
+            [],
+            self::rectorPathViolations($mutatedRector),
+            sprintf('The Rector guard must accept the equivalent path expression %s (issue #1161).', $expression),
+        );
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            "__DIR__ . '/benchmarks'",
+            $expression,
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must replace the Finder benchmarks path.');
+        self::assertSame(
+            [],
+            self::fixerInPathViolations($mutatedFixer),
+            sprintf('The Finder guard must accept the equivalent path expression %s (issue #1161).', $expression),
+        );
+    }
+
+    public function testGuardsRejectBenchmarksPathOutsideTheRepository(): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            "__DIR__ . '/benchmarks'",
+            "dirname(__DIR__) . '/benchmarks'",
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must replace the Rector benchmarks path.');
+        self::assertNotSame([], self::rectorPathViolations($mutatedRector));
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            "__DIR__ . '/benchmarks'",
+            "dirname(__DIR__) . '/benchmarks'",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must replace the Finder benchmarks path.');
+        self::assertNotSame([], self::fixerInPathViolations($mutatedFixer));
+    }
+
+    public function testArrayItemsSplitsOnlyTopLevelCommas(): void
+    {
+        $config = "<?php\n\nreturn x()->withPaths([\n"
+            . "    ['nested', 'items'],\n"
+            . "    dirname(__DIR__, 2) . '/benchmarks',\n"
+            . "    'a,b',\n"
+            . "    foo(1, 2),\n"
+            . "    __DIR__ . '/benchmarks',\n"
+            . "]);\n";
+
+        self::assertSame(
+            [
+                "['nested', 'items']",
+                "dirname(__DIR__, 2) . '/benchmarks'",
+                "'a,b'",
+                'foo(1, 2)',
+                "__DIR__ . '/benchmarks'",
+            ],
+            self::arrayItems($config, 'withPaths'),
+            'arrayItems() must split on top-level commas only and keep nested arrays and calls whole (issue #1161).',
+        );
+    }
+
+    public function testGuardsKeepItemsAfterNestedArraysStringsAndCallsWithCommas(): void
+    {
+        $insert = "['nested', 'x'], dirname(__DIR__, 2) . '/benchmarks', 'a,b', foo(1, 2), __DIR__ . '/benchmarks'";
+
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            "__DIR__ . '/benchmarks'",
+            $insert,
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must prepend comma-bearing items before the Rector benchmarks path.');
+        self::assertSame([], self::rectorPathViolations($mutatedRector));
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            "__DIR__ . '/benchmarks'",
+            $insert,
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must prepend comma-bearing items before the Finder benchmarks path.');
+        self::assertSame([], self::fixerInPathViolations($mutatedFixer));
+    }
+
+    public function testGuardsRejectBenchmarksPathNestedInsideAnotherArray(): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            "__DIR__ . '/benchmarks'",
+            "['x'], [__DIR__ . '/benchmarks']",
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must nest the Rector benchmarks path.');
+        self::assertNotSame([], self::rectorPathViolations($mutatedRector));
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            "__DIR__ . '/benchmarks'",
+            "['x'], [__DIR__ . '/benchmarks']",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must nest the Finder benchmarks path.');
+        self::assertNotSame([], self::fixerInPathViolations($mutatedFixer));
+    }
+
+    public function testGuardsIgnoreCallSyntaxInsideStringLiteralsAndHeredocs(): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace(
+            'return RectorConfig::configure()',
+            "\$decoy = \"->withPaths(['/decoy']);\";\n\nreturn RectorConfig::configure()",
+            $rector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must add a decoy string before the Rector call.');
+        self::assertSame(
+            [],
+            self::rectorPathViolations($mutatedRector),
+            'A string literal containing withPaths([ before the real call must not hide the Rector benchmarks path (issue #1186).',
+        );
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace(
+            '$finder = PhpCsFixer\\Finder::create()',
+            "\$decoy = \"->in(['/decoy']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
+            $fixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must add a decoy string before the Finder call.');
+        self::assertSame(
+            [],
+            self::fixerInPathViolations($mutatedFixer),
+            'A string literal containing ->in([ before the real call must not hide the Finder benchmarks path (issue #1186).',
+        );
+
+        $config = "<?php\n\n\$decoy = <<<'PHP'\n->withPaths(['/fake'])\n]\nPHP;\n\nreturn x()->in([\n    __DIR__ . '/a',\n    <<<'TXT'\n    a ] , b\n    TXT,\n    __DIR__ . '/b',\n]);\n";
+        $items = self::arrayItems($config, 'in');
+        self::assertIsArray($items);
+        self::assertCount(3, $items);
+        self::assertSame("__DIR__ . '/a'", $items[0]);
+        self::assertSame("__DIR__ . '/b'", $items[2]);
+    }
+
+    public function testGuardsRejectBenchmarksPathOnlyInsideStringLiteral(): void
+    {
+        $rector = $this->read('rector.php');
+        $mutatedRector = str_replace("        __DIR__ . '/benchmarks',\n", '', $rector);
+        $mutatedRector = str_replace(
+            'return RectorConfig::configure()',
+            "\$decoy = \"->withPaths([__DIR__ . '/benchmarks']);\";\n\nreturn RectorConfig::configure()",
+            $mutatedRector,
+        );
+        self::assertNotSame($rector, $mutatedRector, 'Fixture must move the Rector benchmarks path into a string.');
+        self::assertNotSame(
+            [],
+            self::rectorPathViolations($mutatedRector),
+            'A benchmarks path inside a string literal must not satisfy the Rector guard (issue #1186).',
+        );
+
+        $fixer = $this->read('.php-cs-fixer.dist.php');
+        $mutatedFixer = str_replace("        __DIR__ . '/benchmarks',\n", '', $fixer);
+        $mutatedFixer = str_replace(
+            '$finder = PhpCsFixer\\Finder::create()',
+            "\$decoy = \"->in([__DIR__ . '/benchmarks']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
+            $mutatedFixer,
+        );
+        self::assertNotSame($fixer, $mutatedFixer, 'Fixture must move the Finder benchmarks path into a string.');
+        self::assertNotSame(
+            [],
+            self::fixerInPathViolations($mutatedFixer),
+            'A benchmarks path inside a string literal must not satisfy the Finder guard (issue #1186).',
+        );
     }
 
     /**
@@ -207,13 +407,9 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
      */
     private static function containsBenchmarksPath(array $paths): bool
     {
+        $benchmarks = ConfigPathResolver::normalise(self::ROOT . '/benchmarks');
         foreach ($paths as $path) {
-            $normalised = (string) preg_replace('/\s+/', '', $path);
-
-            if (
-                $normalised === "__DIR__.'/benchmarks'"
-                || $normalised === '__DIR__."/benchmarks"'
-            ) {
+            if (ConfigPathResolver::resolve($path, self::ROOT) === $benchmarks) {
                 return true;
             }
         }
@@ -240,28 +436,16 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
     }
 
     /**
-     * Extract the items of the array passed to `-><name>([...])` after
-     * removing PHP comments, so a commented-out entry is not an item.
+     * Extract the top-level items of every array passed to `-><name>([...])`
+     * at token level, so comments, strings and heredocs stay opaque, nested
+     * arrays and calls stay one item, and commas inside strings or nested
+     * calls do not split an item (issues #1161, #1186).
      *
      * @return list<string>|null
      */
     private static function arrayItems(string $config, string $name): ?array
     {
-        $withoutComments = self::stripComments($config);
-
-        if (preg_match('/->\s*' . preg_quote($name, '/') . '\s*\(\s*\[([^]]*)]\s*\)/', $withoutComments, $matches) !== 1) {
-            return null;
-        }
-
-        $items = [];
-        foreach (explode(',', $matches[1]) as $item) {
-            $item = trim($item);
-            if ($item !== '') {
-                $items[] = $item;
-            }
-        }
-
-        return $items;
+        return LintConfigArrayScanner::itemsAfterCall($config, $name);
     }
 
     public function testEveryBenchmarkFileDeclaresABenchmarksNamespace(): void
