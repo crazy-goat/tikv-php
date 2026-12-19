@@ -375,6 +375,28 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertNotSame([], $this->findViolations($trailingNewline, 'tests/X.php'));
     }
 
+    public function testBinaryPrefixedInterpolatedStringsAreSkippedByTheScanner(): void
+    {
+        $q = chr(39);
+        $stub = '$grpc->method(' . $q . 'call' . $q . ')->willReturn($r);';
+        $call = '$a->method(' . $q . 'call' . $q . ')->willReturn($r)';
+
+        $lowerBraced = '$text = b"x {' . $call . '} y";';
+        $upperBraced = '$text = B"x {' . $call . '} y";';
+        $lowerUnbraced = '$text = b"x $a y";';
+        $upperUnbraced = '$text = B"x $a y";';
+
+        self::assertSame([], $this->findViolations($lowerBraced, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($upperBraced, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($lowerUnbraced, 'tests/X.php'));
+        self::assertSame([], $this->findViolations($upperUnbraced, 'tests/X.php'));
+
+        self::assertSame([2], $this->findViolations($lowerBraced . "\n" . $stub, 'tests/X.php'));
+        self::assertSame([2], $this->findViolations($upperBraced . "\n" . $stub, 'tests/X.php'));
+        self::assertSame([2], $this->findViolations($lowerUnbraced . "\n" . $stub, 'tests/X.php'));
+        self::assertSame([2], $this->findViolations($upperUnbraced . "\n" . $stub, 'tests/X.php'));
+    }
+
     public function testNullsafeCallsAreDetectedByBothScanners(): void
     {
         $q = chr(39);
@@ -476,7 +498,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
     /** @param array{id: int|string, text: string, offset: int} $token */
     private function isStringStart(array $token): bool
     {
-        return in_array($token['id'], ['"', '`', T_START_HEREDOC], true);
+        return in_array($token['id'], ['"', 'b"', 'B"', '`', T_START_HEREDOC], true);
     }
 
     /**
@@ -488,9 +510,10 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $id = $tokens[$index]['id'];
         $count = count($tokens);
 
-        if ($id === '"' || $id === '`') {
+        if (in_array($id, ['"', 'b"', 'B"', '`'], true)) {
+            $endId = $id === 'b"' || $id === 'B"' ? '"' : $id;
             for ($j = $index + 1; $j < $count; $j++) {
-                if ($tokens[$j]['id'] === $id) {
+                if ($tokens[$j]['id'] === $endId) {
                     return $j;
                 }
             }

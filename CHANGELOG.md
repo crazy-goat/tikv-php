@@ -39,6 +39,7 @@ policy now classifies as internal.
 
 ### Tests
 
+- `BlanketGrpcStubGuardTest` now treats binary-prefixed interpolated strings (`b"..."`, `B"..."`) as string span starts with the closing `"` token, so call text inside the string does not start a stub match and statements after the string are still parsed. Witness tests cover lowercase and uppercase prefixes with braced and unbraced interpolation and a following blanket stub (issue #1214).
 - `BlanketGrpcStubGuardTest` now decodes binary-prefixed string literals (`b'...'`, `b"..."`, `B"..."`) and checks the decoded pinned method literal value, so binary-prefixed blanket stubs and escaped method literals are classified correctly (issue #1205). Witness tests cover binary-prefixed calls and pins, escaped literals and a decoded non-identifier value.
 - `LintFinderScopeGuardTest` now reports an empty or blank PHPCS ruleset as invalid XML instead of letting `DOMDocument::loadXML()` throw `ValueError`, with witness tests for `''` and whitespace-only input (issue #1206).
 - `RawKvScannerTest::testScanWithPermanentRegionErrorStopsAtAttemptCap` and `RetryExecutorTest::testDefaultMaxAttemptsIsApplied` now pass a zero-sleep `BackoffType::None` classifier, so both attempt-cap tests no longer spend ~17 s in real `EpochNotMatch` backoff sleeps while the default classifier mapping stays covered by `ErrorClassifierTest` (issue #1209).
