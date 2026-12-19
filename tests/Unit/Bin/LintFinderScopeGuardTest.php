@@ -140,6 +140,57 @@ final class LintFinderScopeGuardTest extends TestCase
         );
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function stringLiteralWithFinderCallProvider(): iterable
+    {
+        yield 'single-quoted exclude' => ["'->exclude('"];
+        yield 'double-quoted name filter' => ["\"->name('*.phpc')\""];
+        yield 'single-quoted in array start' => ["'->in(['"];
+        yield 'nowdoc exclude' => ["<<<'TXT'\n->exclude('*')\nTXT"];
+        yield 'heredoc interpolated filter' => ["<<<TXT\n{\$finder->path('x')}\nTXT"];
+    }
+
+    #[DataProvider('stringLiteralWithFinderCallProvider')]
+    public function testGuardIgnoresFinderCallsInsideStrings(string $expression): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            'return (new PhpCsFixer\\Config())',
+            "\$note = " . $expression . ";\n\nreturn (new PhpCsFixer\\Config())",
+            $config,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add the string literal before the return statement.');
+        self::assertSame(
+            [],
+            self::finderScopeViolations($mutated),
+            sprintf('Finder call text inside the string literal %s must not count as a call or an in() array (issue #1186).', $expression),
+        );
+    }
+
+    public function testGuardStillRejectsRealCallNextToStringLiteral(): void
+    {
+        $config = self::fixerConfig();
+        $mutated = str_replace(
+            "->name('*.php')",
+            "->name('*.php')->exclude('*')",
+            $config,
+        );
+        $mutated = str_replace(
+            'return (new PhpCsFixer\\Config())',
+            "\$note = '->exclude(';\n\nreturn (new PhpCsFixer\\Config())",
+            $mutated,
+        );
+
+        self::assertNotSame($config, $mutated, 'Fixture must add a real forbidden call next to a string literal.');
+        self::assertContains(
+            'The PHP-CS-Fixer config must not call the Finder filter exclude() (issues #714, #1096).',
+            self::finderScopeViolations($mutated),
+        );
+    }
+
     public function testCommentStrippingKeepsPhpAttributes(): void
     {
         $source = "<?php\n\n#[SomeAttribute]\nfinal class Example {}\n";
@@ -338,12 +389,11 @@ final class LintFinderScopeGuardTest extends TestCase
     private static function finderScopeViolations(string $config): array
     {
         $violations = [];
-
-        $withoutComments = self::stripComments($config);
+        $calls = self::finderCalls($config);
 
         $inItems = array_map(
             static fn(string $item): string => (string) preg_replace('/\s+/', '', $item),
-            self::inArrayItems($withoutComments),
+            self::inArrayItems($calls),
         );
 
         foreach (self::REQUIRED_IN_PATHS as $path) {
@@ -355,20 +405,23 @@ final class LintFinderScopeGuardTest extends TestCase
         }
 
         foreach (self::FORBIDDEN_FILTER_CALLS as $call) {
-            if (preg_match('/->\s*' . preg_quote($call, '/') . '\s*\(/', $withoutComments) === 1) {
-                $violations[] = sprintf(
-                    'The PHP-CS-Fixer config must not call the Finder filter %s() (issues #714, #1096).',
-                    $call,
-                );
+            foreach ($calls as $found) {
+                if ($found['name'] === $call) {
+                    $violations[] = sprintf(
+                        'The PHP-CS-Fixer config must not call the Finder filter %s() (issues #714, #1096).',
+                        $call,
+                    );
+                    break;
+                }
             }
         }
 
-        $nameCalls = [];
-        preg_match_all('/->\s*name\s*\(([^)]*)\)/', $withoutComments, $nameCalls);
-        $normalised = array_map(
-            static fn(string $argument): string => (string) preg_replace('/\s+/', '', $argument),
-            $nameCalls[1],
-        );
+        $normalised = [];
+        foreach ($calls as $call) {
+            if ($call['name'] === 'name') {
+                $normalised[] = (string) preg_replace('/\s+/', '', $call['argument']);
+            }
+        }
         if ($normalised !== ["'*.php'"]) {
             $violations[] = "The Finder must call ->name('*.php') exactly once.";
         }
@@ -377,26 +430,140 @@ final class LintFinderScopeGuardTest extends TestCase
     }
 
     /**
+     * Return the Finder method calls in the token stream. String, heredoc,
+     * nowdoc and encapsed string tokens never produce a call (issue #1186).
+     *
+     * @return list<array{name: string, argument: string}>
+     */
+    private static function finderCalls(string $config): array
+    {
+        $tokens = self::codeTokens($config);
+        $calls = [];
+        $count = count($tokens);
+        $inHeredoc = false;
+        $quote = null;
+        for ($i = 0; $i < $count; $i++) {
+            $token = $tokens[$i];
+            if ($token['id'] === T_START_HEREDOC) {
+                $inHeredoc = true;
+                continue;
+            }
+            if ($token['id'] === T_END_HEREDOC) {
+                $inHeredoc = false;
+                continue;
+            }
+            if ($inHeredoc) {
+                continue;
+            }
+            if ($quote !== null) {
+                if ($token['id'] === null && $token['text'] === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($token['id'] === null && ($token['text'] === '"' || $token['text'] === '`')) {
+                $quote = $token['text'];
+                continue;
+            }
+            if ($token['id'] !== T_OBJECT_OPERATOR) {
+                continue;
+            }
+            $nameIndex = self::nextSignificantToken($tokens, $i + 1);
+            if ($nameIndex === null || $tokens[$nameIndex]['id'] !== T_STRING) {
+                continue;
+            }
+            $parenIndex = self::nextSignificantToken($tokens, $nameIndex + 1);
+            if ($parenIndex === null || $tokens[$parenIndex]['id'] !== null || $tokens[$parenIndex]['text'] !== '(') {
+                continue;
+            }
+            $argument = '';
+            $depth = 0;
+            $closing = null;
+            for ($j = $parenIndex + 1; $j < $count; $j++) {
+                $text = $tokens[$j]['text'];
+                if ($text === '(') {
+                    $depth++;
+                } elseif ($text === ')') {
+                    if ($depth === 0) {
+                        $closing = $j;
+                        break;
+                    }
+                    $depth--;
+                }
+                $argument .= $text;
+            }
+            if ($closing === null) {
+                continue;
+            }
+            $calls[] = ['name' => $tokens[$nameIndex]['text'], 'argument' => $argument];
+            $i = $closing;
+        }
+
+        return $calls;
+    }
+
+    /**
+     * @return list<array{id: int|null, text: string}>
+     */
+    private static function codeTokens(string $source): array
+    {
+        $tokens = [];
+        foreach (token_get_all($source) as $token) {
+            if (is_array($token)) {
+                $text = ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) ? ' ' : $token[1];
+                $tokens[] = ['id' => $token[0], 'text' => $text];
+                continue;
+            }
+            $tokens[] = ['id' => null, 'text' => $token];
+        }
+
+        return $tokens;
+    }
+
+    /**
+     * @param list<array{id: int|null, text: string}> $tokens
+     */
+    private static function nextSignificantToken(array $tokens, int $index): ?int
+    {
+        $count = count($tokens);
+        for ($i = $index; $i < $count; $i++) {
+            $id = $tokens[$i]['id'];
+            if (in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+
+            return $i;
+        }
+
+        return null;
+    }
+
+    /**
      * Extract the top-level items of every Finder `->in([...])` array from
-     * comment-free config text. A nested array stays one item, so a path
+     * parsed method calls. A nested array stays one item, so a path
      * inside it cannot satisfy a required path (issue #1159).
      *
+     * @param list<array{name: string, argument: string}> $calls
      * @return list<string>
      */
-    private static function inArrayItems(string $withoutComments): array
+    private static function inArrayItems(array $calls): array
     {
         $items = [];
-        $offset = 0;
-        while (preg_match('/->\s*in\s*\(\s*\[/', $withoutComments, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
-            $start = $match[0][1] + strlen($match[0][0]);
-            $contents = self::balancedArrayContents($withoutComments, $start);
+        foreach ($calls as $call) {
+            if ($call['name'] !== 'in' || preg_match('/^\s*\[/', $call['argument']) !== 1) {
+                continue;
+            }
+            $bracket = strpos($call['argument'], '[');
+            if ($bracket === false) {
+                continue;
+            }
+            $contents = self::balancedArrayContents($call['argument'], $bracket + 1);
             if ($contents === null) {
                 break;
             }
             foreach (self::splitTopLevelItems($contents) as $item) {
                 $items[] = $item;
             }
-            $offset = $start + strlen($contents) + 1;
         }
 
         return $items;

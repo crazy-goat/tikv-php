@@ -39,6 +39,7 @@ policy now classifies as internal.
 
 ### Tests
 
+- `LintFinderScopeGuardTest` now detects Finder filter, `name()` and `in()` calls in the `token_get_all()` token stream, so `->exclude(`, `->name('*.phpc')` and `->in([` text inside string literals, heredocs and nowdocs no longer reports false violations or hides the real `in()` array (issue #1186). Witness tests cover the string cases and a real forbidden call next to a string literal.
 - `LintFinderScopeGuardTest` now states the full PHPCS matching rule in its class docblock and includes the PCRE compile error text from the `preg_match()` warning in the invalid-regex violation message, with a test that asserts the PCRE error (issue #1174).
 - `BenchmarkLintCoverageGuardTest::benchmarkNamespaceViolation()` now requires exactly one namespace declaration and checks every declaration, so a benchmark file with a valid `Benchmarks\\` namespace plus a second namespace outside it no longer passes the guard. Bracketed namespaces (`namespace ... { ... }`) are accepted when they are the only declaration and rejected when a second namespace exists (issue #1180).
 - `BlanketGrpcStubGuardTest` now counts pinned method literals with underscores and digits (`get_region`, `Tso2`), detects nullsafe `?->` calls in both scanners, and compares the allowlisted survivor statement by significant tokens so whitespace and line breaks keep the exemption (issue #1183). Witness tests cover all three cases in both directions.
