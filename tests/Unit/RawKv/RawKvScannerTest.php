@@ -85,6 +85,7 @@ class RawKvScannerTest extends TestCase
     private function makeScanner(
         int $maxScanRows = RawKvScanner::DEFAULT_MAX_SCAN_ROWS,
         int $scanPageSize = RawKvScanner::MAX_SCAN_LIMIT,
+        int $retryDeadlineMs = RetryExecutor::DEFAULT_RETRY_DEADLINE_MS,
     ): RawKvScanner {
         return new RawKvScanner(
             $this->pdClient,
@@ -95,6 +96,7 @@ class RawKvScannerTest extends TestCase
             serverBusyBudgetMs: 600000,
             regionCache: $this->regionCache,
             logger: new NullLogger(),
+            retryDeadlineMs: $retryDeadlineMs,
             maxScanRows: $maxScanRows,
             scanPageSize: $scanPageSize,
         );
@@ -1959,6 +1961,10 @@ class RawKvScannerTest extends TestCase
     public function testScanWithPermanentRegionErrorStopsAtAttemptCap(): void
     {
         $region = $this->defaultRegion('a', 'z');
+
+        // Disable the wall-clock deadline so the test measures only the
+        // attempt cap (issue #1200).
+        $this->scanner = $this->makeScanner(retryDeadlineMs: 0);
 
         // The cache keeps serving the same stale region: invalidation
         // cannot help, so the retry loop must terminate at the attempt cap
