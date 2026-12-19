@@ -30,6 +30,14 @@ use PHPUnit\Framework\TestCase;
  * by design), or when it uses `willReturnOnConsecutiveCalls` (tracked
  * separately by the issue).
  *
+ * The method argument may be a string literal or a class constant
+ * (`self::CONST`, `static::CONST`, `SomeClass::CONST`) declared in the
+ * same file; the guard resolves the constant to its string value. A
+ * non-literal or unresolvable argument (variable, expression or unknown
+ * constant) is reported as a violation, so a stub cannot hide behind it.
+ * Constants declared in another file and non-string constants stay
+ * unresolved and are reported.
+ *
  * The one deliberate survivor is the `alwaysServerBusy()` helper in
  * `RetryDeadlineTest`, which throws for RawGet and RawPut alike and
  * carries its justification in its docblock; only that exact statement
@@ -397,6 +405,38 @@ final class BlanketGrpcStubGuardTest extends TestCase
         self::assertSame([2], $this->findViolations($upperUnbraced . "\n" . $stub, 'tests/X.php'));
     }
 
+    public function testMethodCallMatchesResolvesClassConstantsAndReportsUnresolvableArguments(): void
+    {
+        $q = chr(39);
+        $source = static function (string $constDeclaration, string $statement): string {
+            return "class X\n{\n    " . $constDeclaration . "\n    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+
+        $callConst = 'private const CALL = ' . $q . 'call' . $q . ';';
+        $callAsyncConst = 'private const CALL_ASYNC = ' . $q . 'callAsync' . $q . ';';
+        $otherConst = 'private const OTHER = ' . $q . 'getStore' . $q . ';';
+
+        $blanketSelf = '$grpc->method(self::CALL)->willReturn($r);';
+        $blanketStatic = '$grpc->method(static::CALL)->willReturn($r);';
+        $blanketClass = '$grpc->method(StubMethods::CALL)->willReturn($r);';
+        $blanketAsync = '$grpc->method(self::CALL_ASYNC)->willReturn($r);';
+        $pinnedSelf = '$grpc->method(self::CALL)->with($a, $b, ' . $q . 'Tso' . $q . ')->willReturn($r);';
+        $otherSelf = '$grpc->method(self::OTHER)->willReturn($r);';
+        $missingSelf = '$grpc->method(self::MISSING)->willReturn($r);';
+        $variable = '$grpc->method($method)->willReturn($r);';
+        $expression = '$grpc->method($this->methodName())->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($source($callConst, $blanketSelf), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callConst, $blanketStatic), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callConst, $blanketClass), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callAsyncConst, $blanketAsync), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($callConst, $pinnedSelf), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($otherConst, $otherSelf), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callConst, $missingSelf), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callConst, $variable), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($callConst, $expression), 'tests/X.php'));
+    }
+
     public function testNullsafeCallsAreDetectedByBothScanners(): void
     {
         $q = chr(39);
@@ -450,9 +490,10 @@ final class BlanketGrpcStubGuardTest extends TestCase
     private function findViolations(string $content, string $relativePath): array
     {
         $tokens = $this->tokenize($content);
+        $constants = $this->classStringConstants($tokens);
         $lines = [];
 
-        foreach ($this->methodCallMatches($tokens) as $startIndex) {
+        foreach ($this->methodCallMatches($tokens, $constants) as $startIndex) {
             $endIndex = $this->statementEndIndex($tokens, $startIndex);
             if ($endIndex === null) {
                 continue;
@@ -551,9 +592,77 @@ final class BlanketGrpcStubGuardTest extends TestCase
 
     /**
      * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return array<string, string> string class constants declared in the file, keyed by name
+     */
+    private function classStringConstants(array $tokens): array
+    {
+        $values = [];
+        $conflicts = [];
+        $count = count($tokens);
+
+        for ($i = 0; $i < $count; $i++) {
+            if ($this->isStringStart($tokens[$i])) {
+                $i = $this->stringSpanEnd($tokens, $i);
+                continue;
+            }
+            if ($tokens[$i]['id'] !== T_CONST) {
+                continue;
+            }
+            $equalsIndex = null;
+            $name = null;
+            for ($j = $i + 1; $j < $count; $j++) {
+                if ($this->isStringStart($tokens[$j])) {
+                    $j = $this->stringSpanEnd($tokens, $j);
+                    continue;
+                }
+                $id = $tokens[$j]['id'];
+                if ($id === '=') {
+                    $equalsIndex = $j;
+                    break;
+                }
+                if (in_array($id, [';', '{', '}', '('], true)) {
+                    break;
+                }
+                if ($id === T_STRING) {
+                    $name = $tokens[$j]['text'];
+                }
+            }
+            if ($equalsIndex === null || $name === null) {
+                continue;
+            }
+            $valueIndex = $this->nextSignificant($tokens, $equalsIndex + 1);
+            if ($valueIndex === null || $tokens[$valueIndex]['id'] !== T_CONSTANT_ENCAPSED_STRING) {
+                continue;
+            }
+            $endIndex = $this->nextSignificant($tokens, $valueIndex + 1);
+            if ($endIndex === null || !in_array($tokens[$endIndex]['id'], [';', ','], true)) {
+                continue;
+            }
+            $value = $this->stringLiteralValue($tokens[$valueIndex]['text']);
+            if ($value === null) {
+                continue;
+            }
+            if (isset($values[$name]) && $values[$name] !== $value) {
+                $conflicts[$name] = true;
+                continue;
+            }
+            if (!isset($conflicts[$name])) {
+                $values[$name] = $value;
+            }
+        }
+        foreach (array_keys($conflicts) as $name) {
+            unset($values[$name]);
+        }
+
+        return $values;
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @param array<string, string> $constants
      * @return list<int> token indices of the `->` in `->method('call')` and its callAsync twin
      */
-    private function methodCallMatches(array $tokens): array
+    private function methodCallMatches(array $tokens, array $constants): array
     {
         $matches = [];
         $count = count($tokens);
@@ -575,17 +684,47 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 continue;
             }
             $argumentIndex = $this->nextSignificant($tokens, $openIndex + 1);
-            if ($argumentIndex === null || $tokens[$argumentIndex]['id'] !== T_CONSTANT_ENCAPSED_STRING) {
+            if ($argumentIndex === null || $tokens[$argumentIndex]['id'] === ')') {
                 continue;
             }
-            $value = $this->stringLiteralValue($tokens[$argumentIndex]['text']);
-            if ($value !== 'call' && $value !== 'callAsync') {
+
+            $argument = $tokens[$argumentIndex];
+            if ($argument['id'] === T_CONSTANT_ENCAPSED_STRING) {
+                $closeIndex = $this->nextSignificant($tokens, $argumentIndex + 1);
+                if ($closeIndex === null || $tokens[$closeIndex]['id'] !== ')') {
+                    $matches[] = $i;
+                    continue;
+                }
+                $value = $this->stringLiteralValue($argument['text']);
+                if ($value === 'call' || $value === 'callAsync') {
+                    $matches[] = $i;
+                }
                 continue;
             }
-            $closeIndex = $this->nextSignificant($tokens, $argumentIndex + 1);
-            if ($closeIndex === null || $tokens[$closeIndex]['id'] !== ')') {
-                continue;
+
+            $classTokenIds = [T_STRING, T_STATIC, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE];
+            if (in_array($argument['id'], $classTokenIds, true)) {
+                $colonIndex = $this->nextSignificant($tokens, $argumentIndex + 1);
+                $nameIndex = $colonIndex === null ? null : $this->nextSignificant($tokens, $colonIndex + 1);
+                $closeIndex = $nameIndex === null ? null : $this->nextSignificant($tokens, $nameIndex + 1);
+                if (
+                    $colonIndex !== null && $tokens[$colonIndex]['id'] === T_DOUBLE_COLON
+                    && $nameIndex !== null && $tokens[$nameIndex]['id'] === T_STRING
+                    && $closeIndex !== null && $tokens[$closeIndex]['id'] === ')'
+                ) {
+                    $name = $tokens[$nameIndex]['text'];
+                    if (!array_key_exists($name, $constants)) {
+                        $matches[] = $i;
+                        continue;
+                    }
+                    $value = $constants[$name];
+                    if ($value === 'call' || $value === 'callAsync') {
+                        $matches[] = $i;
+                    }
+                    continue;
+                }
             }
+
             $matches[] = $i;
         }
 
