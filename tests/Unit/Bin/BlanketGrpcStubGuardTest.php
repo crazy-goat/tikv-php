@@ -34,16 +34,20 @@ use PHPUnit\Framework\TestCase;
  * The method argument may be a string literal or a class constant
  * (`self::CONST`, `static::CONST`, `parent::CONST`, `SomeClass::CONST`)
  * declared on the referenced class in the same file; the guard resolves the
- * constant to its string value. A `SomeClass::CONST` reference resolves only
- * the constant declared on that class in the current namespace, never a
- * same-named constant declared on another class in the same file.
- * `parent::CONST` resolves only through the parent class declared in the
- * same file; an unknown or ambiguous parent stays unresolved. A non-literal
- * or unresolvable argument (variable, expression, unknown class, unknown or
- * ambiguous parent or ambiguous constant) is reported as a violation, so a
- * stub cannot hide behind it. Constants declared in another file,
- * non-string constants, enum cases and `define()` constants stay
- * unresolved and are reported.
+ * constant to its string value. A class name resolves with PHP namespace
+ * rules: a fully qualified name, a `namespace\...` relative name, the current
+ * namespace, or a top-level `use` import and its alias in that namespace
+ * block. A `SomeClass::CONST` reference resolves only the constant declared
+ * on that class, never a same-named constant declared on another class in the
+ * same file. `parent::CONST` resolves only through the parent class declared
+ * in the same file; an unknown or ambiguous parent stays unresolved. A
+ * non-literal or unresolvable argument (variable, expression, unknown class,
+ * unknown or ambiguous parent or ambiguous constant) is reported as a
+ * violation, so a stub cannot hide behind it. Constants declared in another
+ * file, non-string constants, enum cases and `define()` constants stay
+ * unresolved and are reported. Use imports inside a function, closure or
+ * class body are not class imports and are ignored; an import in another
+ * namespace block does not apply.
  *
  * The one deliberate survivor is the `alwaysServerBusy()` helper in
  * `RetryDeadlineTest`, which throws for RawGet and RawPut alike and
@@ -53,9 +57,10 @@ use PHPUnit\Framework\TestCase;
  * @phpstan-type ConstantTable array{
  *     values: array<string, string>,
  *     classes: list<array{start: int, end: int, owner: string, namespace: string, parent: string|null}>,
- *     namespaces: list<array{start: int, end: int, namespace: string}>
+ *     namespaces: list<array{start: int, end: int, namespace: string, block: int}>,
+ *     imports: array<int, array<string, string>>
  * }
- * @phpstan-type Scope array{owner: string, namespace: string, parent: string|null}
+ * @phpstan-type Scope array{owner: string, namespace: string, parent: string|null, aliases: array<string, string>}
  */
 final class BlanketGrpcStubGuardTest extends TestCase
 {
@@ -550,25 +555,117 @@ final class BlanketGrpcStubGuardTest extends TestCase
     {
         $q = chr(39);
         $source = static function (string $statement) use ($q): string {
-            return "namespace App;\n\nclass StubMethods\n{\n    public const NAME = " . $q . "call" . $q . ";\n}\n\n"
+            return "namespace App\\Sub;\n\nclass StubMethods\n{\n"
+                . "    public const NAME = " . $q . "call" . $q . ";\n"
+                . "    public const OTHER = " . $q . "getStore" . $q . ";\n"
+                . "    public const PIN = " . $q . "Tso" . $q . ";\n}\n\n"
+                . "namespace App;\n\nclass StubMethods\n{\n"
+                . "    public const NAME = " . $q . "call" . $q . ";\n"
+                . "    public const OTHER = " . $q . "getStore" . $q . ";\n"
+                . "    public const PIN = " . $q . "Tso" . $q . ";\n}\n\n"
                 . "class Local\n{\n    private const NAME = " . $q . "getStore" . $q . ";\n\n"
                 . "    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
         };
 
         $unqualified = '$grpc->method(StubMethods::NAME)->willReturn($r);';
-        $qualified = '$grpc->method(App\\StubMethods::NAME)->willReturn($r);';
+        $qualified = '$grpc->method(Sub\\StubMethods::NAME)->willReturn($r);';
+        $qualifiedOther = '$grpc->method(Sub\\StubMethods::OTHER)->willReturn($r);';
         $fullyQualified = '$grpc->method(\\App\\StubMethods::NAME)->willReturn($r);';
+        $fullyQualifiedOther = '$grpc->method(\\App\\StubMethods::OTHER)->willReturn($r);';
         $relative = '$grpc->method(namespace\\StubMethods::NAME)->willReturn($r);';
+        $relativeOther = '$grpc->method(namespace\\StubMethods::OTHER)->willReturn($r);';
         $otherNamespace = '$grpc->method(Local::NAME)->willReturn($r);';
+        $qualifiedPinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, Sub\\StubMethods::PIN)->willReturn($r);';
 
         self::assertNotSame([], $this->findViolations($source($unqualified), 'tests/X.php'));
         self::assertNotSame([], $this->findViolations($source($qualified), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($qualifiedOther), 'tests/X.php'));
         self::assertNotSame([], $this->findViolations($source($fullyQualified), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($fullyQualifiedOther), 'tests/X.php'));
         self::assertNotSame([], $this->findViolations($source($relative), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($relativeOther), 'tests/X.php'));
         self::assertSame([], $this->findViolations($source($otherNamespace), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($qualifiedPinned), 'tests/X.php'));
 
         $wrongNamespace = '$grpc->method(Other\\StubMethods::NAME)->willReturn($r);';
         self::assertNotSame([], $this->findViolations($source($wrongNamespace), 'tests/X.php'));
+    }
+
+    public function testMethodCallResolvesUseImportsAndAliasesPerNamespace(): void
+    {
+        $q = chr(39);
+        $source = static function (string $statement) use ($q): string {
+            return "namespace Library;\n\nclass StubMethods\n{\n"
+                . "    public const NAME = " . $q . "call" . $q . ";\n"
+                . "    public const OTHER = " . $q . "getStore" . $q . ";\n"
+                . "    public const PIN = " . $q . "Tso" . $q . ";\n}\n\n"
+                . "namespace Tests;\n\nuse Library\\StubMethods;\nuse Library\\StubMethods as Alias;\n\n"
+                . "class Local\n{\n    public function test(): void\n    {\n        " . $statement . "\n    }\n}";
+        };
+
+        $importedBlanket = '$grpc->method(StubMethods::NAME)->willReturn($r);';
+        $importedOther = '$grpc->method(StubMethods::OTHER)->willReturn($r);';
+        $aliasBlanket = '$grpc->method(Alias::NAME)->willReturn($r);';
+        $aliasOther = '$grpc->method(Alias::OTHER)->willReturn($r);';
+        $aliasPinned = '$grpc->method(' . $q . 'call' . $q . ')->with($a, $b, Alias::PIN)->willReturn($r);';
+        $unknownAlias = '$grpc->method(NoImport::OTHER)->willReturn($r);';
+        $fullyQualifiedOther = '$grpc->method(\\Library\\StubMethods::OTHER)->willReturn($r);';
+        $relativeUnresolved = '$grpc->method(Library\\StubMethods::OTHER)->willReturn($r);';
+
+        self::assertNotSame([], $this->findViolations($source($importedBlanket), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($importedOther), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($aliasBlanket), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($aliasOther), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($aliasPinned), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($unknownAlias), 'tests/X.php'));
+        self::assertSame([], $this->findViolations($source($fullyQualifiedOther), 'tests/X.php'));
+        self::assertNotSame([], $this->findViolations($source($relativeUnresolved), 'tests/X.php'));
+
+        $twoNamespaceBlocks = "namespace Library;\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n"
+            . "namespace Tests;\n\nuse Library\\StubMethods;\n\n"
+            . "class Local\n{\n    public function test(): void\n    {\n        " . $importedOther . "\n    }\n}\n\n"
+            . "namespace Other;\n\n"
+            . "class Foreign\n{\n    public function test(): void\n    {\n        " . $importedOther . "\n    }\n}";
+        self::assertCount(1, $this->findViolations($twoNamespaceBlocks, 'tests/X.php'));
+        $withoutImport = str_replace("use Library\\StubMethods;\n\n", '', $twoNamespaceBlocks);
+        self::assertCount(2, $this->findViolations($withoutImport, 'tests/X.php'));
+
+        $grouped = "namespace Library;\n\nuse Library\\StubMethods;\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n"
+            . "namespace Tests;\n\nuse Library\\{StubMethods as First, StubMethods as Second};\n\n"
+            . "class Local\n{\n    public function test(): void\n    {\n        "
+            . '$grpc->method(First::OTHER)->willReturn($r);' . "\n        "
+            . '$grpc->method(Second::OTHER)->willReturn($r);' . "\n    }\n}";
+        self::assertSame([], $this->findViolations($grouped, 'tests/X.php'));
+
+        $bracketed = "namespace Library {\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n}\n\n"
+            . "namespace Tests {\n\nuse Library\\StubMethods as Alias;\n\n"
+            . "class Local\n{\n    public function test(): void\n    {\n        "
+            . '$grpc->method(Alias::OTHER)->willReturn($r);' . "\n    }\n}\n\n}";
+        self::assertSame([], $this->findViolations($bracketed, 'tests/X.php'));
+
+        $importedParent = "namespace Library;\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n"
+            . "namespace Tests;\n\nuse Library\\StubMethods as Alias;\n\n"
+            . "class Local extends Alias\n{\n    public function test(): void\n    {\n        "
+            . '$grpc->method(parent::OTHER)->willReturn($r);' . "\n    }\n}";
+        self::assertSame([], $this->findViolations($importedParent, 'tests/X.php'));
+
+        $closureBeforeImport = "namespace Library;\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n"
+            . "namespace Tests;\n\n\$f = function () use (\$r) { return 1; };\n\n"
+            . "use Library\\StubMethods as Alias;\n\n"
+            . "class Local\n{\n    public function test(): void\n    {\n        " . $aliasOther . "\n    }\n}";
+        self::assertSame([], $this->findViolations($closureBeforeImport, 'tests/X.php'));
+
+        $closureAfterImport = "namespace Library;\n\nclass StubMethods\n{\n"
+            . "    public const OTHER = " . $q . "getStore" . $q . ";\n}\n\n"
+            . "namespace Tests;\n\nuse Library\\StubMethods as Alias;\n\n"
+            . "\$f = function () use (\$r) { return 1; };\n\n"
+            . "class Local\n{\n    public function test(): void\n    {\n        " . $aliasOther . "\n    }\n}";
+        self::assertSame([], $this->findViolations($closureAfterImport, 'tests/X.php'));
     }
 
     public function testPinnedMethodAcceptsResolvedClassConstantAndRejectsVariablesAndExpressions(): void
@@ -767,8 +864,10 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $conflicts = [];
         /** @var list<array{start: int, end: int, owner: string, namespace: string, parent: string|null}> $classRanges */
         $classRanges = [];
-        /** @var list<array{start: int, end: int, namespace: string}> $namespaceRanges */
+        /** @var list<array{start: int, end: int, namespace: string, block: int}> $namespaceRanges */
         $namespaceRanges = [];
+        /** @var array<int, array<string, string>> $imports */
+        $imports = [];
         /** @var list<array{start: int, owner: string, namespace: string, parent: string|null, depth: int}> $classStack */
         $classStack = [];
         $namespaceStack = [];
@@ -778,6 +877,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
         $pendingParent = null;
         $pendingNamespaceRange = null;
         $namespace = '';
+        $namespaceBlock = -1;
         $count = count($tokens);
 
         for ($i = 0; $i < $count; $i++) {
@@ -806,11 +906,27 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 }
                 if ($j < $count) {
                     $namespace = ltrim($name, '\\');
+                    $namespaceBlock++;
+                    $imports[$namespaceBlock] = [];
                     if ($tokens[$j]['id'] === ';') {
-                        $namespaceRanges[] = ['start' => $j + 1, 'end' => $count - 1, 'namespace' => $namespace];
+                        $namespaceRanges[] = ['start' => $j + 1, 'end' => $count - 1, 'namespace' => $namespace, 'block' => $namespaceBlock];
                     } else {
-                        $pendingNamespaceRange = ['start' => $j + 1, 'namespace' => $namespace];
+                        $pendingNamespaceRange = ['start' => $j + 1, 'namespace' => $namespace, 'block' => $namespaceBlock];
                     }
+                }
+                continue;
+            }
+
+            if ($id === T_USE) {
+                $next = $this->nextSignificant($tokens, $i + 1);
+                if ($next !== null && $tokens[$next]['id'] === '(') {
+                    continue;
+                }
+                $topLevelDepth = $namespaceStack === [] ? 0 : $namespaceStack[count($namespaceStack) - 1]['depth'];
+                if ($classStack === [] && $braceDepth === $topLevelDepth) {
+                    [$aliases, $end] = $this->parseUseStatement($tokens, $i);
+                    $imports[$namespaceBlock] = array_merge($imports[$namespaceBlock] ?? [], $aliases);
+                    $i = $end;
                 }
                 continue;
             }
@@ -842,7 +958,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                     }
                     $parentIndex = $this->nextSignificant($tokens, $j + 1);
                     if ($parentIndex !== null && in_array($tokens[$parentIndex]['id'], [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE], true)) {
-                        $pendingParent = $this->resolveTypeName($tokens[$parentIndex]['id'], $tokens[$parentIndex]['text'], $namespace);
+                        $pendingParent = $this->resolveTypeName($tokens[$parentIndex]['id'], $tokens[$parentIndex]['text'], $namespace, $imports[$namespaceBlock] ?? []);
                     }
                     break;
                 }
@@ -855,6 +971,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                     $namespaceStack[] = [
                         'start' => $pendingNamespaceRange['start'],
                         'namespace' => $pendingNamespaceRange['namespace'],
+                        'block' => $pendingNamespaceRange['block'],
                         'depth' => $braceDepth,
                     ];
                     $pendingNamespaceRange = null;
@@ -890,6 +1007,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                         'start' => $entry['start'],
                         'end' => $i,
                         'namespace' => $entry['namespace'],
+                        'block' => $entry['block'],
                     ];
                 }
                 $braceDepth--;
@@ -947,7 +1065,137 @@ final class BlanketGrpcStubGuardTest extends TestCase
             unset($values[$key]);
         }
 
-        return ['values' => $values, 'classes' => $classRanges, 'namespaces' => $namespaceRanges];
+        return ['values' => $values, 'classes' => $classRanges, 'namespaces' => $namespaceRanges, 'imports' => $imports];
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $tokens
+     * @return array{array<string, string>, int} aliases and the index of the terminating semicolon
+     */
+    private function parseUseStatement(array $tokens, int $useIndex): array
+    {
+        $count = count($tokens);
+        $parts = [];
+        $end = $useIndex;
+        for ($j = $useIndex + 1; $j < $count; $j++) {
+            if ($this->isStringStart($tokens[$j])) {
+                $j = $this->stringSpanEnd($tokens, $j);
+                continue;
+            }
+            $end = $j;
+            if ($tokens[$j]['id'] === ';') {
+                break;
+            }
+            if (!$this->isTrivia($tokens[$j])) {
+                $parts[] = $tokens[$j];
+            }
+        }
+        if ($parts === [] || in_array($parts[0]['id'], [T_FUNCTION, T_CONST], true)) {
+            return [[], $end];
+        }
+
+        $openBrace = null;
+        foreach ($parts as $index => $part) {
+            if ($part['id'] === '{') {
+                $openBrace = $index;
+                break;
+            }
+        }
+
+        $aliases = [];
+        if ($openBrace === null) {
+            foreach ($this->splitUseItems($parts) as $item) {
+                $this->addUseAlias($aliases, '', $item);
+            }
+
+            return [$aliases, $end];
+        }
+
+        $closeBrace = null;
+        for ($j = $openBrace + 1; $j < count($parts); $j++) {
+            if ($parts[$j]['id'] === '}') {
+                $closeBrace = $j;
+                break;
+            }
+        }
+        if ($closeBrace === null) {
+            return [[], $end];
+        }
+        $prefix = '';
+        for ($j = 0; $j < $openBrace; $j++) {
+            if ($parts[$j]['id'] !== T_NS_SEPARATOR) {
+                $prefix .= $parts[$j]['text'];
+            }
+        }
+        $prefix = trim($prefix, '\\');
+        foreach ($this->splitUseItems(array_slice($parts, $openBrace + 1, $closeBrace - $openBrace - 1)) as $item) {
+            $this->addUseAlias($aliases, $prefix, $item);
+        }
+
+        return [$aliases, $end];
+    }
+
+    /**
+     * @param list<array{id: int|string, text: string, offset: int}> $parts
+     * @return list<list<array{id: int|string, text: string, offset: int}>>
+     */
+    private function splitUseItems(array $parts): array
+    {
+        $items = [];
+        $current = [];
+        foreach ($parts as $part) {
+            if ($part['id'] === ',') {
+                if ($current !== []) {
+                    $items[] = $current;
+                }
+                $current = [];
+                continue;
+            }
+            if ($part['id'] === '{' || $part['id'] === '}') {
+                continue;
+            }
+            $current[] = $part;
+        }
+        if ($current !== []) {
+            $items[] = $current;
+        }
+
+        return $items;
+    }
+
+    /**
+     * @param array<string, string> $aliases
+     * @param list<array{id: int|string, text: string, offset: int}> $item
+     */
+    private function addUseAlias(array &$aliases, string $prefix, array $item): void
+    {
+        $name = '';
+        $alias = null;
+        $afterAs = false;
+        foreach ($item as $part) {
+            if ($part['id'] === T_FUNCTION || $part['id'] === T_CONST) {
+                return;
+            }
+            if ($part['id'] === T_AS) {
+                $afterAs = true;
+                continue;
+            }
+            if ($afterAs) {
+                $alias = $part['text'];
+                continue;
+            }
+            $name .= $part['text'];
+        }
+        $name = trim($name, '\\');
+        if ($name === '') {
+            return;
+        }
+        $full = $prefix === '' ? $name : $prefix . '\\' . $name;
+        if ($alias === null) {
+            $separator = strrpos($name, '\\');
+            $alias = $separator === false ? $name : substr($name, $separator + 1);
+        }
+        $aliases[strtolower($alias)] = $full;
     }
 
     /** @param list<array{id: int|string, text: string, offset: int}> $tokens */
@@ -970,12 +1218,15 @@ final class BlanketGrpcStubGuardTest extends TestCase
     {
         $namespace = '';
         $namespaceStart = -1;
+        $block = -1;
         foreach ($constants['namespaces'] as $range) {
             if ($range['start'] <= $index && $index <= $range['end'] && $range['start'] > $namespaceStart) {
                 $namespace = $range['namespace'];
                 $namespaceStart = $range['start'];
+                $block = $range['block'];
             }
         }
+        $aliases = $constants['imports'][$block] ?? [];
         $owner = '';
         $ownerStart = -1;
         $parent = null;
@@ -987,7 +1238,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
             }
         }
 
-        return ['owner' => $owner, 'namespace' => $namespace, 'parent' => $parent];
+        return ['owner' => $owner, 'namespace' => $namespace, 'parent' => $parent, 'aliases' => $aliases];
     }
 
     /**
@@ -1042,7 +1293,7 @@ final class BlanketGrpcStubGuardTest extends TestCase
                 return null;
             }
         } else {
-            $owner = $this->resolveTypeName($reference['classId'], $classText, $scope['namespace']);
+            $owner = $this->resolveTypeName($reference['classId'], $classText, $scope['namespace'], $scope['aliases']);
         }
         if ($owner === '') {
             return null;
@@ -1052,7 +1303,10 @@ final class BlanketGrpcStubGuardTest extends TestCase
         return $constants['values'][$key] ?? null;
     }
 
-    private function resolveTypeName(int|string $classId, string $classText, string $namespace): string
+    /**
+     * @param array<string, string> $aliases
+     */
+    private function resolveTypeName(int|string $classId, string $classText, string $namespace, array $aliases): string
     {
         if ($classId === T_NAME_FULLY_QUALIFIED) {
             return ltrim($classText, '\\');
@@ -1061,6 +1315,14 @@ final class BlanketGrpcStubGuardTest extends TestCase
             $rest = substr($classText, strlen('namespace\\'));
 
             return $namespace !== '' ? $namespace . '\\' . $rest : $rest;
+        }
+
+        $separator = strpos($classText, '\\');
+        $first = $separator === false ? $classText : substr($classText, 0, $separator);
+        $rest = $separator === false ? '' : substr($classText, $separator);
+        $aliasKey = strtolower($first);
+        if (isset($aliases[$aliasKey])) {
+            return $aliases[$aliasKey] . $rest;
         }
 
         return $namespace !== '' ? $namespace . '\\' . $classText : $classText;
