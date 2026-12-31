@@ -178,7 +178,7 @@ final class KeyOrderComparisonRule implements Rule
             $message = sprintf(
                 '%s() on a key array without exactly SORT_STRING orders numeric strings numerically, '
                 . 'while TiKV orders keys bytewise ("20" sorts before "100" numerically) — '
-                . 'pass SORT_STRING or use CrazyGoat\TiKV\Client\Util\KeyOrder instead (issue #900).',
+                . ('pass SORT_STRING or use ' . \CrazyGoat\TiKV\Client\Util\KeyOrder::class . ' instead (issue #900).'),
                 $function,
             );
         }

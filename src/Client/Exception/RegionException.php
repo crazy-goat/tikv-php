@@ -103,7 +103,7 @@ final class RegionException extends TiKvException
                 ucwords($kind->value, '_'),
             );
 
-            if ($error->$method()) {
+            if ($error->{$method}()) {
                 return $kind;
             }
         }

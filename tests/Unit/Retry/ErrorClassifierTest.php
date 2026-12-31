@@ -99,7 +99,7 @@ class ErrorClassifierTest extends TestCase
         // RegionException::fromRegionError() detect the kind.
         $setter = 'set' . str_replace('_', '', ucwords($kind->value, '_'));
         $error->setMessage($message);
-        $error->$setter(new ($this->errorClassForKind($kind))());
+        $error->{$setter}(new ($this->errorClassForKind($kind))());
 
         $exception = RegionException::fromRegionError($error);
         $this->assertVerdict($expected, ErrorClassifier::classify($exception));

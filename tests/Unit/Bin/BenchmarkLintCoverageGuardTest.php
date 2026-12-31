@@ -259,7 +259,7 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
 
         $fixer = $this->read('.php-cs-fixer.dist.php');
         $mutatedFixer = str_replace(
-            '$finder = PhpCsFixer\\Finder::create()',
+            '$finder = ' . \PhpCsFixer\Finder::class . '::create()',
             "\$decoy = \"->in(['/decoy']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
             $fixer,
         );
@@ -297,7 +297,7 @@ final class BenchmarkLintCoverageGuardTest extends TestCase
         $fixer = $this->read('.php-cs-fixer.dist.php');
         $mutatedFixer = str_replace("        __DIR__ . '/benchmarks',\n", '', $fixer);
         $mutatedFixer = str_replace(
-            '$finder = PhpCsFixer\\Finder::create()',
+            '$finder = ' . \PhpCsFixer\Finder::class . '::create()',
             "\$decoy = \"->in([__DIR__ . '/benchmarks']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
             $mutatedFixer,
         );

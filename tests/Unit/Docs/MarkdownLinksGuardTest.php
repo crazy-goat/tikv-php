@@ -227,8 +227,7 @@ final class MarkdownLinksGuardTest extends TestCase
                 continue;
             }
 
-            $withoutCode = preg_replace('/`+[^`]*`+/', '', $line);
-            $withoutCode ??= $line;
+            $withoutCode = preg_replace('/`+[^`]*`+/', '', $line) ?? $line;
 
             if (preg_match('/^\s{0,3}\[[^\]]+\]:\s*(\S+)/', $withoutCode, $matches) === 1) {
                 $links[] = ['line' => $index + 1, 'target' => $this->stripAngleBrackets($matches[1])];
@@ -415,8 +414,7 @@ final class MarkdownLinksGuardTest extends TestCase
                 return $placeholder;
             },
             $heading,
-        );
-        $heading ??= '';
+        ) ?? '';
 
         // Inline markup is gone from the rendered heading text, but the
         // content of a code span is literal text.

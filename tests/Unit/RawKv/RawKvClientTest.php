@@ -523,7 +523,7 @@ class RawKvClientTest extends TestCase
         $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$grpcCloses): void {
+            ->willReturnCallback(static function () use (&$grpcCloses): never {
                 ++$grpcCloses;
                 throw new \RuntimeException('grpc boom');
             });
@@ -551,7 +551,7 @@ class RawKvClientTest extends TestCase
         $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$pdCloses): void {
+            ->willReturnCallback(static function () use (&$pdCloses): never {
                 ++$pdCloses;
                 throw new \RuntimeException('pd boom');
             });
@@ -567,14 +567,14 @@ class RawKvClientTest extends TestCase
         $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$grpcCloses): void {
+            ->willReturnCallback(static function () use (&$grpcCloses): never {
                 ++$grpcCloses;
                 throw new \RuntimeException('grpc boom');
             });
         $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$pdCloses): void {
+            ->willReturnCallback(static function () use (&$pdCloses): never {
                 ++$pdCloses;
                 throw new \RuntimeException('pd boom');
             });
@@ -590,14 +590,14 @@ class RawKvClientTest extends TestCase
         $grpcCloses = 0;
         $this->grpc->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$grpcCloses): void {
+            ->willReturnCallback(static function () use (&$grpcCloses): never {
                 ++$grpcCloses;
                 throw new \RuntimeException('grpc boom');
             });
         $pdCloses = 0;
         $this->pdClient->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$pdCloses): void {
+            ->willReturnCallback(static function () use (&$pdCloses): never {
                 ++$pdCloses;
                 throw new \RuntimeException('pd boom');
             });
@@ -624,7 +624,7 @@ class RawKvClientTest extends TestCase
         $this->expectException(ClientClosedException::class);
         $this->expectExceptionMessage('Client is closed');
 
-        $this->client->$method(...$args);
+        $this->client->{$method}(...$args);
     }
 
     /** @return iterable<string, array{string, array<mixed>}> */
@@ -960,7 +960,7 @@ class RawKvClientTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Invalid range in ' . $method);
 
-        $this->client->$method(...$args);
+        $this->client->{$method}(...$args);
     }
 
     /** @return iterable<string, array{string, array<mixed>}> */

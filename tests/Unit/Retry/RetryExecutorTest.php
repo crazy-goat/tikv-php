@@ -95,7 +95,7 @@ class RetryExecutorTest extends TestCase
         // best case (1+2+4=7) the next attempt adds 8-16 ms and crosses 10,
         // so the budget is always exhausted.
         $lastError = null;
-        $operation = function () use (&$lastError): void {
+        $operation = function () use (&$lastError): never {
             $lastError = new TiKvException('test error');
             throw $lastError;
         };
@@ -132,7 +132,7 @@ class RetryExecutorTest extends TestCase
 
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::RegionMiss);
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('test error');
         };
 
@@ -266,7 +266,7 @@ class RetryExecutorTest extends TestCase
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
         $lastError = null;
-        $operation = function () use (&$lastError): void {
+        $operation = function () use (&$lastError): never {
             $lastError = new TiKvException('server busy');
             throw $lastError;
         };
@@ -302,7 +302,7 @@ class RetryExecutorTest extends TestCase
 
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::ServerBusy);
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('server busy');
         };
 
@@ -327,7 +327,7 @@ class RetryExecutorTest extends TestCase
 
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('test error');
         };
 
@@ -348,7 +348,7 @@ class RetryExecutorTest extends TestCase
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
         $lastError = new TiKvException('last error message');
-        $operation = function () use ($lastError): void {
+        $operation = function () use ($lastError): never {
             throw $lastError;
         };
 
@@ -389,7 +389,7 @@ class RetryExecutorTest extends TestCase
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
         $rawKey = 'user_email:alice@example.com';
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('test error');
         };
 
@@ -425,7 +425,7 @@ class RetryExecutorTest extends TestCase
         // Use None backoff (sleepMs=0) so the loop iterates without delay
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('test error');
         };
 
@@ -453,7 +453,7 @@ class RetryExecutorTest extends TestCase
         $classifier = fn(TiKvException $e): RetryVerdict => RetryVerdict::retry(BackoffType::None);
         $rawKey = 'user_email:alice@example.com';
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('test error');
         };
 
@@ -494,7 +494,7 @@ class RetryExecutorTest extends TestCase
             maxAttempts: 2,
         );
 
-        $operation = function (): void {
+        $operation = function (): never {
             throw new TiKvException('CustomError');
         };
 
@@ -568,7 +568,7 @@ class RetryExecutorTest extends TestCase
 
         $attempts = 0;
         try {
-            $executor->execute('retry_key', function () use (&$attempts): void {
+            $executor->execute('retry_key', function () use (&$attempts): never {
                 $attempts++;
                 // "RegionNotFound" matches the message-fallback classifier → BackoffType::RegionMiss.
                 throw new TiKvException('RegionNotFound oh no');
@@ -597,7 +597,7 @@ class RetryExecutorTest extends TestCase
             // real backoff (issue #241). Total backoff stays at 0 so the
             // 30-attempt cap kicks in, giving us a deterministic number of
             // retries (DEFAULT_MAX_ATTEMPTS - 1 = 29 attempts to retry).
-            $executor->execute('retry_key', function (): void {
+            $executor->execute('retry_key', function (): never {
                 throw new TiKvException('DataIsNotReady something');
             });
         } catch (RetryBudgetExhaustedException) {
@@ -687,7 +687,7 @@ class RetryExecutorTest extends TestCase
         $attempts = 0;
         $startMs = (int) (microtime(true) * 1000);
         try {
-            $executor->execute('epoch_key', function () use (&$attempts): void {
+            $executor->execute('epoch_key', function () use (&$attempts): never {
                 $attempts++;
                 throw new TiKvException('EpochNotMatch something');
             });
@@ -734,7 +734,7 @@ class RetryExecutorTest extends TestCase
             // Mirror real usage: the retried closure re-resolves the region
             // on every attempt (cache miss → PD GetRegion) — exactly one
             // PD call per attempt is the upper bound.
-            $executor->execute('epoch_key', function () use (&$attempts, $resolver): void {
+            $executor->execute('epoch_key', function () use (&$attempts, $resolver): never {
                 $attempts++;
                 $resolver->getRegionInfo('epoch_key');
                 throw new TiKvException('EpochNotMatch something');

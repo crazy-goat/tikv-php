@@ -35,7 +35,7 @@ final class KeyErrorDescriber
         // matching the historical RegionErrorHandler message format).
         foreach (['getRetryable' => 'retryable', 'getAbort' => 'abort'] as $method => $name) {
             if (method_exists($keyError, $method)) {
-                $v = $keyError->$method();
+                $v = $keyError->{$method}();
                 if ($v !== '' && $v !== null) {
                     $parts[] = "{$name}: " . ServerText::sanitise((string) $v);
                 }
@@ -45,7 +45,7 @@ final class KeyErrorDescriber
         // Message variant fields: variant name is the detail.
         foreach (self::MESSAGE_FIELDS as $method) {
             if (method_exists($keyError, $method)) {
-                $value = $keyError->$method();
+                $value = $keyError->{$method}();
                 if ($value !== null) {
                     $parts[] = substr($method, 3);
                 }
