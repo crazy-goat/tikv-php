@@ -576,7 +576,7 @@ class TxnKvClientTest extends TestCase
         $grpcCloses = 0;
         $grpc->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$grpcCloses): void {
+            ->willReturnCallback(static function () use (&$grpcCloses): never {
                 ++$grpcCloses;
                 throw new \RuntimeException('grpc boom');
             });
@@ -596,7 +596,7 @@ class TxnKvClientTest extends TestCase
         $pdCloses = 0;
         $pdClient->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$pdCloses): void {
+            ->willReturnCallback(static function () use (&$pdCloses): never {
                 ++$pdCloses;
                 throw new \RuntimeException('pd boom');
             });
@@ -624,7 +624,7 @@ class TxnKvClientTest extends TestCase
         $pdCloses = 0;
         $pdClient->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$pdCloses): void {
+            ->willReturnCallback(static function () use (&$pdCloses): never {
                 ++$pdCloses;
                 throw new \RuntimeException('pd boom');
             });
@@ -633,7 +633,7 @@ class TxnKvClientTest extends TestCase
         $grpcCloses = 0;
         $grpc->expects($this->once())
             ->method('close')
-            ->willReturnCallback(static function () use (&$grpcCloses): void {
+            ->willReturnCallback(static function () use (&$grpcCloses): never {
                 ++$grpcCloses;
                 throw new \RuntimeException('grpc boom');
             });

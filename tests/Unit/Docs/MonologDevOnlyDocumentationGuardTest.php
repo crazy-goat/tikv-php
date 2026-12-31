@@ -192,7 +192,7 @@ final class MonologDevOnlyDocumentationGuardTest extends TestCase
                 'The example reached its banner, so the guard did not stop it before the first '
                 . 'Monolog use.',
             );
-            self::assertStringNotContainsString('Class "Monolog\\Logger" not found', $text);
+            self::assertStringNotContainsString('Class "' . \Monolog\Logger::class . '" not found', $text);
         } finally {
             exec('rm -rf ' . escapeshellarg($workspace));
         }

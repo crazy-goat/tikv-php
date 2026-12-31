@@ -64,7 +64,7 @@ final class KeyRedactor implements KeyRedactorInterface
 
     private const SALT_BYTES = 32;
 
-    private static ?KeyRedactor $sharedInstance = null;
+    private static ?self $sharedInstance = null;
 
     /** @var (callable(string): string)|null */
     private $customRedactor;
@@ -96,7 +96,7 @@ final class KeyRedactor implements KeyRedactorInterface
     /**
      * The process-global instance behind the static API.
      */
-    public static function shared(): KeyRedactor
+    public static function shared(): self
     {
         return self::$sharedInstance ??= new self();
     }

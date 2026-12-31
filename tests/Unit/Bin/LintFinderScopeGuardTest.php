@@ -61,7 +61,7 @@ final class LintFinderScopeGuardTest extends TestCase
             $config,
         );
         $mutated = str_replace(
-            'return (new PhpCsFixer\\Config())',
+            'return (new ' . \PhpCsFixer\Config::class . '())',
             "\$unused = __DIR__ . '/src/Client';\n\nreturn (new PhpCsFixer\\Config())",
             $mutated,
         );
@@ -150,7 +150,7 @@ final class LintFinderScopeGuardTest extends TestCase
     {
         $config = self::fixerConfig();
         $mutated = str_replace(
-            '$finder = PhpCsFixer\\Finder::create()',
+            '$finder = ' . \PhpCsFixer\Finder::class . '::create()',
             "\$decoy = \"->in(['/decoy']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
             $config,
         );
@@ -168,7 +168,7 @@ final class LintFinderScopeGuardTest extends TestCase
         $config = self::fixerConfig();
         $mutated = str_replace("        __DIR__ . '/benchmarks',\n", '', $config);
         $mutated = str_replace(
-            '$finder = PhpCsFixer\\Finder::create()',
+            '$finder = ' . \PhpCsFixer\Finder::class . '::create()',
             "\$decoy = \"->in([__DIR__ . '/benchmarks']);\";\n\n\$finder = PhpCsFixer\\Finder::create()",
             $mutated,
         );
@@ -254,7 +254,7 @@ final class LintFinderScopeGuardTest extends TestCase
     {
         $config = self::fixerConfig();
         $mutated = str_replace(
-            'return (new PhpCsFixer\\Config())',
+            'return (new ' . \PhpCsFixer\Config::class . '())',
             "\$note = " . $expression . ";\n\nreturn (new PhpCsFixer\\Config())",
             $config,
         );
@@ -276,7 +276,7 @@ final class LintFinderScopeGuardTest extends TestCase
             $config,
         );
         $mutated = str_replace(
-            'return (new PhpCsFixer\\Config())',
+            'return (new ' . \PhpCsFixer\Config::class . '())',
             "\$note = '->exclude(';\n\nreturn (new PhpCsFixer\\Config())",
             $mutated,
         );

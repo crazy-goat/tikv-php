@@ -550,8 +550,7 @@ class RegionCache implements RegionCacheInterface
      */
     private function evictLru(): void
     {
-        $lruId = array_key_first($this->lruOrder);
-        $lruId ??= array_key_first($this->entriesById);
+        $lruId = array_key_first($this->lruOrder) ?? array_key_first($this->entriesById);
         if ($lruId === null) {
             return;
         }

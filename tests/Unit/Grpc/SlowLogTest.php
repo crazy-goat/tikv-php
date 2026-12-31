@@ -82,7 +82,7 @@ class SlowLogTest extends TestCase
                 $logger,
                 SlowLogOperation::Write,
                 'user:1',
-                static function (): void {
+                static function (): never {
                     usleep(20_000);
                     throw new \RuntimeException('boom');
                 },
